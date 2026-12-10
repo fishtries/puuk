@@ -32,11 +32,10 @@ static UILabel *PuukMenuLabel(NSString *text, UIFontTextStyle style,
 
 static UIViewController *PuukCreateMenuPreview(NSString *title, NSString *subtitle,
                                                NSString *detail, NSString *symbol,
-                                               UIImage *artwork, CGFloat availableWidth)
+                                               UIImage *artwork, CGFloat width)
 {
     const CGFloat artworkSize = 76;
     const CGFloat padding = 14;
-    const CGFloat width = MIN(360, availableWidth - 32);
     UIViewController *controller = [UIViewController new];
     controller.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
     UIView *card = controller.view;

@@ -67,7 +67,7 @@ describe('patch-react-native-menu', () => {
     expect(spec).toContain('puukPreview?: {');
     expect(patched).toContain('#import "PuukMenuPreview.h"');
     expect(patched).toContain('PuukCreateMenuPreview(');
-    expect(patched).toContain('previewProvider:provider');
+    expect(patched).toContain('previewProvider:[self rowPreviewProviderForWidth:');
     expect(
       fs.readFileSync(path.join(path.dirname(fabricFile), 'PuukMenuPreview.h')),
     ).toEqual(
@@ -76,21 +76,23 @@ describe('patch-react-native-menu', () => {
     expect(patched).toContain(
       '[self addInteraction:_rowContextMenuInteraction]',
     );
-    expect(patched).toContain(
-      '[self updateRowContextMenu:newViewProps.shouldOpenOnLongPress]',
-    );
+    expect(spec).toContain('puukTrackMenu?: boolean;');
+    expect(patched).toContain('trackMenu:newViewProps.puukTrackMenu dragURL:url');
+    expect(patched).toContain('[[PuukTrackContextMenu alloc] initWithSource:self');
+    expect(patched).toContain('_trackMenu.dragURL = url;');
+    expect(patched).toContain('[_trackMenu detach];');
     expect(patched).toContain('_view.userInteractionEnabled = !enabled;');
-    expect(patched).toContain('willDisplayMenuForConfiguration:');
-    expect(patched).toContain('newViewProps.puukDragUrl.c_str()');
-    expect(patched).toContain('[self addInteraction:_rowDragInteraction]');
-    const menuLifecycle = patched.slice(patched.indexOf('willDisplayMenuForConfiguration:'),
-      patched.indexOf('- (void)updateRowDragWithURLString:'));
-    expect(menuLifecycle).toMatch(/_rowDragInteraction.enabled = NO;\s*\[self onOpenMenu\]/);
-    expect(menuLifecycle).toMatch(/_rowDragInteraction.enabled = YES;\s*\[self onCloseMenu\]/);
-    expect(patched).toContain('_rowDragInteraction.enabled = (_displayedRowMenu == nil);');
-    expect(patched).toContain('_rowDragInteraction.allowsSimultaneousRecognitionDuringLift = YES;');
-    expect(patched).toContain('[self updateRowDragWithURLString:nil]');
-    expect(patched).toContain('initWithObject:url');
-    expect(patched).toContain('registerObject:url.absoluteString');
+    for (const file of ['PuukTrackContextMenu.h', 'PuukTrackContextMenu.m']) {
+      expect(fs.readFileSync(path.join(path.dirname(fabricFile), file))).toEqual(
+        fs.readFileSync(path.join(rootDir, 'scripts', file)),
+      );
+    }
+    const nativeDir = path.dirname(fabricFile);
+    expect(fs.existsSync(path.join(nativeDir, 'PuukHoldMenu.mm'))).toBe(false);
+    const trackMenu = fs.readFileSync(path.join(nativeDir, 'PuukTrackContextMenu.m'), 'utf8');
+    expect(trackMenu).toContain('[source addInteraction:_menuInteraction]');
+    expect(trackMenu).toContain('[_source addInteraction:_dragInteraction]');
+    expect(trackMenu).not.toContain('_dragInteraction.enabled = NO');
+    expect(trackMenu).not.toContain('UITableView');
   });
 });

@@ -116,6 +116,8 @@ if (fs.existsSync(fabricMenuFile)) {
       .replace('\n#include "PuukRowMenu.inc"\n', '');
     fs.writeFileSync(fabricMenuFile, source, 'utf8');
   }
+  // Remove the previous custom menu implementation from existing installs.
+  source = source.replace('\n#import "PuukHoldMenu.h"', '');
   for (const name of ['PuukHoldMenu.h', 'PuukHoldMenu.mm', 'PuukMenuMovement.h', 'PuukRowMenu.inc']) {
     fs.rmSync(path.join(fabricDir, name), { force: true });
   }
@@ -133,6 +135,9 @@ if (fs.existsSync(fabricMenuFile)) {
     ],
   ]);
 
+  patchMenuFile(nativeSpec, 'puukTrackMenu?: boolean;', [
+    ['puukDragUrl?: string;', 'puukDragUrl?: string;\n\tpuukTrackMenu?: boolean;'],
+  ]);
   patchMenuFile(nativeSpec, 'puukPreview?:', [
     [
       'puukDragUrl?: string;',
@@ -145,10 +150,9 @@ if (fs.existsSync(fabricMenuFile)) {
 	};`,
     ],
   ]);
-  fs.copyFileSync(
-    path.join(__dirname, 'PuukMenuPreview.h'),
-    path.join(fabricDir, 'PuukMenuPreview.h'),
-  );
+  for (const name of ['PuukMenuPreview.h', 'PuukTrackContextMenu.h', 'PuukTrackContextMenu.m']) {
+    fs.copyFileSync(path.join(__dirname, name), path.join(fabricDir, name));
+  }
   // Older installs have the delegate methods inlined at the end of MenuView.mm.
   // Replace that generated section as a unit so its methods match the current header.
   const rowMethods = fs.readFileSync(path.join(__dirname, 'PuukRowMenu.inc'), 'utf8');
@@ -164,34 +168,29 @@ if (fs.existsSync(fabricMenuFile)) {
   if (!patched.includes('#import "PuukMenuPreview.h"')) {
     patched = patched.replace('#import "MenuView.h"', '#import "MenuView.h"\n#import "PuukMenuPreview.h"');
   }
+  if (!patched.includes('#import "PuukTrackContextMenu.h"')) {
+    patched = patched.replace('#import "PuukMenuPreview.h"', '#import "PuukMenuPreview.h"\n#import "PuukTrackContextMenu.h"');
+  }
   patched = patched
     .replace(/<RCTMenuViewViewProtocol(?:, UIContextMenuInteractionDelegate)?(?:, UIDragInteractionDelegate)?>/,
-      '<RCTMenuViewViewProtocol, UIContextMenuInteractionDelegate, UIDragInteractionDelegate>')
-    .replace(/( \* _view;)(?:\n    (?:UIContextMenuInteraction \*_rowContextMenuInteraction|UIDragInteraction \*_rowDragInteraction|NSURL \*_rowDragURL|__weak UIContextMenuConfiguration \*_liftConfiguration|UIContextMenuConfiguration \*_displayedRowMenu);)*/,
+      '<RCTMenuViewViewProtocol, UIContextMenuInteractionDelegate>')
+    .replace(/( \* _view;)(?:\n    (?:UIContextMenuInteraction \*_rowContextMenuInteraction|UIDragInteraction \*_rowDragInteraction|NSURL \*_rowDragURL|__weak UIContextMenuConfiguration \*_liftConfiguration|UIContextMenuConfiguration \*_displayedRowMenu|PuukHoldMenu \*_heldMenu|PuukTrackContextMenu \*_trackMenu);)*/,
       `$1
     UIContextMenuInteraction *_rowContextMenuInteraction;
-    UIDragInteraction *_rowDragInteraction;
-    NSURL *_rowDragURL;
-    UIContextMenuConfiguration *_displayedRowMenu;`);
+    PuukTrackContextMenu *_trackMenu;`);
 
-  if (!patched.includes('[self updateRowDragWithURLString:dragURLString]')) {
-    // Installs predating link dragging may already have the context-menu update.
-    patched = patched.replace(`    if (@available(iOS 14.0, *)) {
-        [self updateRowContextMenu:newViewProps.shouldOpenOnLongPress];
+  // Replace only our generated update immediately preceding the call to super.
+  const update = '    [super updateProps:props oldProps:oldProps];';
+  patched = patched.replace(/    if \(@available\(iOS 14\.0, \*\)\) \{\n        (?:\[self updateRowContextMenu:|const auto &link = newViewProps\.puukDragUrl;)[\s\S]*?\n    }\n(?=    \[super updateProps:)/, '')
+    .replace(update, `    if (@available(iOS 14.0, *)) {
+        const auto &link = newViewProps.puukDragUrl;
+        NSURL *url = link.empty() ? nil : [NSURL URLWithString:@(link.c_str())];
+        [self updateRowContextMenu:newViewProps.shouldOpenOnLongPress trackMenu:newViewProps.puukTrackMenu dragURL:url];
     }
-`, '').replace('    [super updateProps:props oldProps:oldProps];',
-      `    if (@available(iOS 14.0, *)) {
-        [self updateRowContextMenu:newViewProps.shouldOpenOnLongPress];
-        NSString *dragURLString = newViewProps.shouldOpenOnLongPress
-            ? [NSString stringWithUTF8String:newViewProps.puukDragUrl.c_str()]
-            : nil;
-        [self updateRowDragWithURLString:dragURLString];
-    }
-    [super updateProps:props oldProps:oldProps];`);
-  }
-  if (!patched.includes('UIContextMenuConfiguration *_displayedRowMenu;') ||
-      !patched.includes('[self updateRowDragWithURLString:dragURLString]') ||
-      !patched.includes('UIDragInteractionDelegate>')) {
+${update}`);
+  if (!patched.includes('PuukTrackContextMenu *_trackMenu;') ||
+      !patched.includes('[self updateRowContextMenu:newViewProps.shouldOpenOnLongPress trackMenu:newViewProps.puukTrackMenu dragURL:url];') ||
+      !patched.includes('UIContextMenuInteractionDelegate>')) {
     throw new Error('Unable to patch the Fabric row menu interaction.');
   }
   if (patched !== source) fs.writeFileSync(fabricMenuFile, patched, 'utf8');

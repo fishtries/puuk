@@ -1,14 +1,44 @@
-// Fabric renders React children beside the UIButton. Attach the long-press
-// interaction to their parent so UIKit lifts the actual row as its preview.
-- (void)updateRowContextMenu:(BOOL)enabled
+// Fabric renders React children beside the UIButton that owns the UIMenu actions.
+- (UIContextMenuContentPreviewProvider)rowPreviewProviderForWidth:(CGFloat)width
 {
-    if (enabled && !_rowContextMenuInteraction) {
-        _rowContextMenuInteraction = [[UIContextMenuInteraction alloc] initWithDelegate:self];
-        [self addInteraction:_rowContextMenuInteraction];
-    } else if (!enabled && _rowContextMenuInteraction) {
-        _displayedRowMenu = nil;
+    const auto &props = *std::static_pointer_cast<MenuViewProps const>(_props);
+    const auto &preview = props.puukPreview;
+    if (preview.title.empty()) return nil;
+    NSString *title = @(preview.title.c_str());
+    NSString *subtitle = @(preview.subtitle.c_str());
+    NSString *detail = @(preview.detail.c_str());
+    NSString *symbol = @(preview.symbol.c_str());
+    UIImage *artwork = PuukFindMenuArtwork(self);
+    return ^UIViewController *{
+        return PuukCreateMenuPreview(title, subtitle, detail, symbol, artwork, width);
+    };
+}
+
+- (void)updateRowContextMenu:(BOOL)enabled trackMenu:(BOOL)trackMenu dragURL:(NSURL *)url
+{
+    // Track sources share the initial touch between two UIKit interactions.
+    if ((!enabled || trackMenu) && _rowContextMenuInteraction) {
         [self removeInteraction:_rowContextMenuInteraction];
         _rowContextMenuInteraction = nil;
+    }
+    if ((!enabled || !trackMenu) && _trackMenu) {
+        [_trackMenu detach];
+        _trackMenu = nil;
+    }
+    if (enabled && trackMenu) {
+        if (!_trackMenu) {
+            __weak MenuView *weakRow = self;
+            _trackMenu = [[PuukTrackContextMenu alloc] initWithSource:self button:(UIButton *)_view
+                preview:^UIViewController *(CGFloat width) {
+                    UIContextMenuContentPreviewProvider provider = [weakRow rowPreviewProviderForWidth:width];
+                    return provider ? provider() : nil;
+                }
+                opened:^{ [weakRow onOpenMenu]; } closed:^{ [weakRow onCloseMenu]; }];
+        }
+        _trackMenu.dragURL = url;
+    } else if (enabled && !_rowContextMenuInteraction) {
+        _rowContextMenuInteraction = [[UIContextMenuInteraction alloc] initWithDelegate:self];
+        [self addInteraction:_rowContextMenuInteraction];
     }
     _view.userInteractionEnabled = !enabled;
     self.overrideUserInterfaceStyle = enabled ? _view.overrideUserInterfaceStyle : UIUserInterfaceStyleUnspecified;
@@ -16,10 +46,7 @@
 
 - (void)prepareForRecycle
 {
-    if (_rowContextMenuInteraction) {
-        [self updateRowContextMenu:NO];
-    }
-    [self updateRowDragWithURLString:nil];
+    [self updateRowContextMenu:NO trackMenu:NO dragURL:nil];
     [super prepareForRecycle];
 }
 
@@ -29,22 +56,9 @@
     if (@available(iOS 14.0, *)) {
         UIMenu *menu = ((UIButton *)_view).menu;
         if (menu.children.count) {
-            const auto &props = *std::static_pointer_cast<MenuViewProps const>(_props);
-            const auto &preview = props.puukPreview;
-            UIContextMenuContentPreviewProvider provider = nil;
-            if (!preview.title.empty()) {
-                NSString *title = [NSString stringWithUTF8String:preview.title.c_str()];
-                NSString *subtitle = [NSString stringWithUTF8String:preview.subtitle.c_str()];
-                NSString *detail = [NSString stringWithUTF8String:preview.detail.c_str()];
-                NSString *symbol = [NSString stringWithUTF8String:preview.symbol.c_str()];
-                UIImage *artwork = PuukFindMenuArtwork(self);
-                CGFloat width = self.window ? CGRectGetWidth(self.window.bounds) : 360;
-                provider = ^UIViewController *{
-                    return PuukCreateMenuPreview(title, subtitle, detail, symbol, artwork, width);
-                };
-            }
+            CGFloat available = self.window ? CGRectGetWidth(self.window.bounds) : 360;
             return [UIContextMenuConfiguration configurationWithIdentifier:nil
-                                                           previewProvider:provider
+                                                           previewProvider:[self rowPreviewProviderForWidth:MIN(360, available - 32)]
                                                             actionProvider:^UIMenu *(NSArray<UIMenuElement *> *suggestedActions) {
                 return menu;
             }];
@@ -57,10 +71,6 @@
             willDisplayMenuForConfiguration:(UIContextMenuConfiguration *)configuration
                                      animator:(id<UIContextMenuInteractionAnimating>)animator
 {
-    if (interaction != _rowContextMenuInteraction) return;
-    // Once the actions appear, keep the opening touch with UIKit's menu tracker.
-    _displayedRowMenu = configuration;
-    _rowDragInteraction.enabled = NO;
     [self onOpenMenu];
 }
 
@@ -68,41 +78,5 @@
        willEndForConfiguration:(UIContextMenuConfiguration *)configuration
                        animator:(id<UIContextMenuInteractionAnimating>)animator
 {
-    if (interaction != _rowContextMenuInteraction || configuration != _displayedRowMenu) return;
-    _displayedRowMenu = nil;
-    _rowDragInteraction.enabled = YES;
     [self onCloseMenu];
-}
-
-// A shareable row can start a link drag during the lift, before the menu opens.
-- (void)updateRowDragWithURLString:(NSString *)urlString
-{
-    _rowDragURL = urlString.length ? [NSURL URLWithString:urlString] : nil;
-    if (_rowDragURL && !_rowDragInteraction) {
-        _rowDragInteraction = [[UIDragInteraction alloc] initWithDelegate:self];
-        _rowDragInteraction.allowsSimultaneousRecognitionDuringLift = YES;
-        _rowDragInteraction.enabled = (_displayedRowMenu == nil);
-        [self addInteraction:_rowDragInteraction];
-    } else if (!_rowDragURL && _rowDragInteraction) {
-        [self removeInteraction:_rowDragInteraction];
-        _rowDragInteraction = nil;
-    }
-}
-
-- (NSArray<UIDragItem *> *)dragInteraction:(UIDragInteraction *)interaction
-                  itemsForBeginningSession:(id<UIDragSession>)session
-{
-    NSURL *url = _rowDragURL;
-    if (!url) {
-        return @[];
-    }
-    NSItemProvider *provider = [[NSItemProvider alloc] initWithObject:url];
-    [provider registerObject:url.absoluteString visibility:NSItemProviderRepresentationVisibilityAll];
-    return @[[[UIDragItem alloc] initWithItemProvider:provider]];
-}
-
-- (BOOL)dragInteraction:(UIDragInteraction *)interaction
-    sessionAllowsMoveOperation:(id<UIDragSession>)session
-{
-    return NO;
 }
