@@ -1,4 +1,5 @@
 import XCTest
+import Vision
 
 final class MenuGestureTests: XCTestCase {
     let app = XCUIApplication()
@@ -15,6 +16,22 @@ final class MenuGestureTests: XCTestCase {
     override func setUp() {
         super.setUp()
         continueAfterFailure = false
+    }
+
+    func testOpenMenuShowsTrackPreview() throws {
+        app.launch()
+        track.press(forDuration: 0.9)
+        XCTAssertTrue(action("Share").waitForExistence(timeout: 4))
+
+        // These strings appear only inside the presented preview. Check pixels so
+        // an empty card with populated accessibility labels cannot pass.
+        let screenshot = try XCTUnwrap(app.screenshot().image.cgImage)
+        let request = VNRecognizeTextRequest()
+        request.recognitionLanguages = ["en-US"]
+        try VNImageRequestHandler(cgImage: screenshot, options: [:]).perform([request])
+        let text = (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }.joined(separator: " ")
+        XCTAssertTrue(text.contains("Singer"), text)
+        XCTAssertTrue(text.contains("Album name"), text)
     }
 
     // Measure the command in a separate presentation, then replay from the row
