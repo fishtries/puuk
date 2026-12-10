@@ -83,8 +83,7 @@ static char PuukLiftKey;
     if (!window) return nil;
 
     CGRect safe = UIEdgeInsetsInsetRect(window.bounds, window.safeAreaInsets);
-    // Use an item-sized lift under the press, including at the end of a wide row.
-    // A separate content-preview controller lets UIKit relocate the card away from it.
+    // Keep the lift under the finger even at the end of a wide row.
     CGFloat width = MIN(240, CGRectGetWidth(safe) - 16);
     if (width <= 0) return nil;
     UIViewController *controller = _preview(width);
@@ -108,8 +107,11 @@ static char PuukLiftKey;
 {
     UIMenu *menu = _button.menu;
     if (!menu.children.count) return nil;
+    CGFloat width = CGRectGetWidth(_source.window.safeAreaLayoutGuide.layoutFrame);
+    UIViewController *(^makePreview)(CGFloat) = _preview;
     UIContextMenuConfiguration *configuration = [UIContextMenuConfiguration configurationWithIdentifier:_dragURL
-        previewProvider:nil actionProvider:^UIMenu *(NSArray<UIMenuElement *> *suggestedActions) { return menu; }];
+        previewProvider:^UIViewController *{ return width > 0 ? makePreview(width) : nil; }
+        actionProvider:^UIMenu *(NSArray<UIMenuElement *> *suggestedActions) { return menu; }];
     UIDragItem *item = _dragItem;
     UITargetedPreview *lift = [item.localObject isEqual:_dragURL] ? objc_getAssociatedObject(item, &PuukLiftKey) : nil;
     objc_setAssociatedObject(configuration, &PuukLiftKey, lift ?: [self liftAtPoint:location], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
