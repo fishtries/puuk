@@ -1,0 +1,34 @@
+name: HoldMenu
+options:
+  deploymentTarget:
+    iOS: '16.4'
+settings:
+  GENERATE_INFOPLIST_FILE: YES
+targets:
+  MenuFixture:
+    type: application
+    platform: iOS
+    sources:
+      - Fixture.m
+      - ../../scripts/PuukTrackContextMenu.m
+    settings:
+      PRODUCT_BUNDLE_IDENTIFIER: fun.puuk.menu-fixture
+      HEADER_SEARCH_PATHS: "$(SRCROOT)/../../scripts"
+      INFOPLIST_KEY_UILaunchScreen_Generation: YES
+      INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+  MenuGestureTests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources: [MenuGestureTests.swift]
+    dependencies:
+      - target: MenuFixture
+    settings:
+      PRODUCT_BUNDLE_IDENTIFIER: fun.puuk.menu-gesture-tests
+      TEST_TARGET_NAME: MenuFixture
+schemes:
+  MenuGestureTests:
+    build:
+      targets:
+        MenuFixture: all
+    test:
+      targets: [MenuGestureTests]

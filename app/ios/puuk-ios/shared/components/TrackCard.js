@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useRef } from 'react';
+import React, { createContext, useContext, useRef, useState } from 'react';
 import { StyleSheet, Text, TouchableOpacity, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import TrackRowMenu, { TrackMenuContext } from './TrackRowMenu';
@@ -43,6 +43,7 @@ export default React.memo(function TrackCard({
   const swipeFromEdges = useContext(TrackSwipeEdgesContext);
   const translate = useTranslation();
   const swipeRef = useRef(null);
+  const [menuVisible, setMenuVisible] = useState(false);
   const title = musicLabel(track.title, translate) || translate('unknownTrack');
   const artist = musicLabel(track.artist, translate) || translate('unknownArtist');
   const activeTrack = player?.currentTrack;
@@ -105,7 +106,13 @@ export default React.memo(function TrackCard({
           {info}
         </TouchableOpacity>
       ) : (
-        <TrackRowMenu {...menuProps} track={track} menuStyle={styles.hitArea} {...buttonProps}>
+        <TrackRowMenu
+          {...menuProps}
+          track={track}
+          menuStyle={styles.hitArea}
+          onMenuVisibilityChange={setMenuVisible}
+          {...buttonProps}
+        >
           {info}
         </TrackRowMenu>
       )}
@@ -168,7 +175,7 @@ export default React.memo(function TrackCard({
   return (
     <TrackCardSwipe
       ref={swipeRef}
-      enabled={swipeEnabled}
+      enabled={swipeEnabled && !menuVisible}
       fromEdges={swipeFromEdges}
       leading={swipeRemove ? [swipeRemove, playlist] : [playlist, heart]}
       trailing={[next]}

@@ -26,6 +26,7 @@ export default function TrackRowMenu({
   actions,
   onSelect,
   onOpenFallback,
+  onMenuVisibilityChange,
   ...rowProps
 }) {
   const translate = useTranslation();
@@ -123,9 +124,11 @@ export default function TrackRowMenu({
         symbol: 'music.note',
       }}
       previewArtwork={previewArtwork}
+      trackMenu
       accessibilityActionName="track_actions"
       accessibilityActionLabel={translate('trackOptions')}
       onOpenFallback={openFallback}
+      onMenuVisibilityChange={onMenuVisibilityChange}
       onSelect={selectAction}
       dragUrl={dragUrl}
     />

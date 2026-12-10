@@ -21,10 +21,12 @@ export default function EntityPreviewMenu({
   actions,
   onSelect,
   onOpenFallback,
+  onMenuVisibilityChange,
   onPress,
   onPressIn,
   accessibilityActionLabel,
   accessibilityActionName = 'menu_actions',
+  trackMenu = false,
   dragUrl,
   ...rowProps
 }) {
@@ -57,6 +59,7 @@ export default function EntityPreviewMenu({
       themeVariant="dark"
       shouldOpenOnLongPress
       puukPreview={preview}
+      puukTrackMenu={trackMenu}
       puukDragUrl={dragUrl}
       onTouchStartCapture={({ nativeEvent }) => {
         // Pressability can emit another press-in when the same finger slides back into the row.
@@ -64,7 +67,9 @@ export default function EntityPreviewMenu({
       }}
       onOpenMenu={() => {
         menuWasShown.current = true;
+        onMenuVisibilityChange?.(true);
       }}
+      onCloseMenu={onMenuVisibilityChange && (() => onMenuVisibilityChange(false))}
       onPressAction={({ nativeEvent: { event } }) => {
         if (event === 'open') onPress?.();
         else onSelect?.(event);

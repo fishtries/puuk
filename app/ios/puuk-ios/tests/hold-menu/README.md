@@ -1,0 +1,18 @@
+# Жесты системного MenuView
+
+Тестовый экран использует тот же `PuukTrackContextMenu` и тот же предпросмотр, что и строка трека в Puuk. Команды показывает UIKit. XCUITest проверяет выбор команды одним удержанием при движении вверх и вниз, строку без ссылки и перенос одним удержанием в текстовое поле. Счётчик открытий позволяет проверить, что меню появилось до отпускания.
+
+На Mac с Xcode, XcodeGen и установленным симулятором iPhone выполните из этой папки
+
+```sh
+xcodegen generate
+device=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; print(next(d["udid"] for group in json.load(sys.stdin)["devices"].values() for d in group if d["name"].startswith("iPhone")))')
+xcodebuild test -project HoldMenu.xcodeproj -scheme MenuGestureTests \
+  -destination "platform=iOS Simulator,id=$device" -parallel-testing-enabled NO
+```
+
+Отдельный тест повторяет смену направления из видео. Одно касание идёт от строки к «Artist», возвращается к «Share» и отпускается на «Edit». Для него нужен локальный Appium с драйвером XCUITest на порту 4723. Передайте путь к собранному тестовому приложению и UDID симулятора.
+
+```sh
+node reverse-gesture.mjs /path/to/MenuFixture.app "$device"
+```
