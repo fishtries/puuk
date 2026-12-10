@@ -83,15 +83,22 @@ static char PuukLiftKey;
     if (!window) return nil;
 
     CGRect safe = UIEdgeInsetsInsetRect(window.bounds, window.safeAreaInsets);
-    // Use an item-sized lift under the press, including at the end of a wide row.
-    // A separate content-preview controller lets UIKit relocate the card away from it.
-    CGFloat width = MIN(240, CGRectGetWidth(safe) - 16);
+    CGFloat width = CGRectGetWidth(safe);
     if (width <= 0) return nil;
     UIViewController *controller = _preview(width);
     if (!controller || controller.preferredContentSize.height <= 0) return nil;
     UIView *card = controller.view;
     card.bounds = (CGRect){CGPointZero, controller.preferredContentSize};
     [card layoutIfNeeded];
+
+    // The lift is offscreen. Draw its artwork and labels before UIKit snapshots it.
+    UIGraphicsImageRendererFormat *format = [UIGraphicsImageRendererFormat preferredFormat];
+    format.scale = window.traitCollection.displayScale;
+    UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:card.bounds.size format:format];
+    UIImage *image = [renderer imageWithActions:^(UIGraphicsImageRendererContext *context) {
+        [card.layer renderInContext:context.CGContext];
+    }];
+    UIImageView *snapshot = [[UIImageView alloc] initWithImage:image];
 
     CGPoint center = [source convertPoint:point toView:window];
     CGFloat halfWidth = CGRectGetWidth(card.bounds) / 2;
@@ -100,7 +107,7 @@ static char PuukLiftKey;
     parameters.backgroundColor = UIColor.clearColor;
     parameters.visiblePath = [UIBezierPath bezierPathWithRoundedRect:card.bounds cornerRadius:card.layer.cornerRadius];
     UIDragPreviewTarget *target = [[UIDragPreviewTarget alloc] initWithContainer:window center:center];
-    return [[UITargetedDragPreview alloc] initWithView:card parameters:parameters target:target];
+    return [[UITargetedDragPreview alloc] initWithView:snapshot parameters:parameters target:target];
 }
 
 - (UIContextMenuConfiguration *)contextMenuInteraction:(UIContextMenuInteraction *)interaction
