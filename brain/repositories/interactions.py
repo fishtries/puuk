@@ -230,3 +230,193 @@ def get_user_dislike_ids(user_id: int) -> set[str]:
     dislikes = {row["track_id"] for row in cursor.fetchall()}
     conn.close()
     return dislikes
+
+
+# --- Импорты из бота и архив («From the vault») ---
+
+def _vault_artist_key(track: dict) -> str | None:
+    artists = track.get("artists")
+    if isinstance(artists, list):
+        for credit in artists:
+            if isinstance(credit, dict):
+                if credit.get("id") is not None and str(credit["id"]).strip():
+                    return f"id:{credit['id']}"
+                name = str(credit.get("name") or "").strip().casefold()
+                if name and name not in {"unknown", "unknown artist"}:
+                    return f"name:{name}"
+    artist = str(track.get("artist") or "").strip().casefold()
+    if artist and artist not in {"unknown", "unknown artist"}:
+        return f"name:{artist}"
+    return None
+
+
+def _diversify_vault_tracks(candidates: list[dict], limit: int) -> list[dict]:
+    """Selects up to `limit` tracks preferring distinct adjacent artists (max 2 per artist)."""
+    if limit <= 0 or not candidates:
+        return []
+    remaining = list(candidates)
+    selected: list[dict] = []
+    artist_counts: dict[str, int] = {}
+
+    while remaining and len(selected) < limit:
+        prev_artist = _vault_artist_key(selected[-1]) if selected else None
+        under_cap = [
+            item for item in remaining
+            if (key := _vault_artist_key(item)) is None or artist_counts.get(key, 0) < 2
+        ]
+        pool = under_cap or remaining
+        if prev_artist is not None:
+            diff_artist = [item for item in pool if _vault_artist_key(item) != prev_artist]
+            if diff_artist:
+                pool = diff_artist
+        chosen = pool[0]
+        selected.append(chosen)
+        key = _vault_artist_key(chosen)
+        if key is not None:
+            artist_counts[key] = artist_counts.get(key, 0) + 1
+        remaining.remove(chosen)
+    return selected
+
+
+def get_user_bot_imports(
+    user_id: int,
+    *,
+    role: str = "user",
+    limit: int | None = None,
+) -> tuple[list[dict], int]:
+    """Returns tracks imported via the Telegram bot for `user_id` and their total count."""
+    conn = get_connection()
+    try:
+        non_admin_clause = " OR t.added_by_user_id = ?" if role != "admin" else ""
+        where_sql = f"""
+            COALESCE(t.audio_review_blocked, 0) = 0
+            AND (
+                (t.added_by_user_id = ? AND EXISTS (
+                    SELECT 1 FROM telegram_track_imports tti WHERE tti.track_id = t.id
+                ))
+                OR EXISTS (
+                    SELECT 1 FROM user_favorites uf
+                    WHERE uf.user_id = ? AND uf.track_id = t.id AND uf.provenance = 'import'
+                )
+                OR EXISTS (
+                    SELECT 1 FROM telegram_playlist_imports tpi
+                    JOIN playlist_tracks pt ON pt.playlist_id = tpi.playlist_id
+                    WHERE tpi.user_id = ? AND pt.track_id = t.id
+                )
+                {non_admin_clause}
+            )
+        """
+        params: list = [user_id, user_id, user_id]
+        if role != "admin":
+            params.append(user_id)
+
+        total = conn.execute(
+            f"SELECT COUNT(*) FROM tracks t WHERE {where_sql}",
+            params,
+        ).fetchone()[0]
+
+        limit_sql = " LIMIT ?" if limit is not None else ""
+        query_params = [*params, limit] if limit is not None else params
+        rows = conn.execute(
+            f"""
+            SELECT {TRACK_SUMMARY_COLUMNS}, a.title AS album
+            FROM tracks t
+            LEFT JOIN albums a ON a.id = t.album_id
+            WHERE {where_sql}
+            ORDER BY
+                COALESCE((SELECT MAX(tti2.rowid) FROM telegram_track_imports tti2 WHERE tti2.track_id = t.id), 0) DESC,
+                COALESCE(t.file_mtime_ns, 0) DESC,
+                t.rowid DESC
+            {limit_sql}
+            """,
+            query_params,
+        ).fetchall()
+        return hydrate_track_credits([dict(row) for row in rows], conn=conn), int(total)
+    finally:
+        conn.close()
+
+
+def get_user_vault_tracks(
+    user_id: int,
+    *,
+    limit: int = 12,
+    recent_exclude: int = 20,
+    stale_days: int = 14,
+) -> list[dict]:
+    """Returns liked or previously played tracks that have not been played recently."""
+    if limit <= 0:
+        return []
+    conn = get_connection()
+    try:
+        recent_rows = conn.execute(
+            """
+            SELECT uh.track_id
+            FROM user_history uh
+            WHERE uh.user_id = ? AND uh.hidden = 0
+            GROUP BY uh.track_id
+            ORDER BY MAX(julianday(uh.played_at)) DESC, MAX(uh.id) DESC
+            LIMIT ?
+            """,
+            (user_id, max(0, recent_exclude)),
+        ).fetchall()
+        recent_ids = {row["track_id"] for row in recent_rows}
+
+        fetch_cap = max(limit * 4, 60) + len(recent_ids)
+        rows = conn.execute(
+            f"""
+            WITH play_stats AS (
+                SELECT
+                    track_id,
+                    MAX(played_at) AS last_played_at,
+                    MAX(julianday(played_at)) AS last_played_jd,
+                    COUNT(*) AS play_count
+                FROM user_history
+                WHERE user_id = ? AND hidden = 0
+                GROUP BY track_id
+            ),
+            fav_stats AS (
+                SELECT track_id, added_at AS favorited_at
+                FROM user_favorites
+                WHERE user_id = ?
+            ),
+            candidate_ids AS (
+                SELECT track_id FROM play_stats
+                UNION
+                SELECT track_id FROM fav_stats
+            )
+            SELECT
+                {TRACK_SUMMARY_COLUMNS},
+                a.title AS album,
+                ps.last_played_at AS played_at,
+                fs.favorited_at AS favorited_at,
+                COALESCE(ps.play_count, 0) AS play_count,
+                CASE WHEN fs.track_id IS NOT NULL THEN 1 ELSE 0 END AS is_fav,
+                CASE
+                    WHEN ps.last_played_jd IS NULL OR (julianday('now') - ps.last_played_jd) >= ?
+                    THEN 1 ELSE 0
+                END AS is_stale
+            FROM candidate_ids c
+            JOIN tracks t ON t.id = c.track_id
+            LEFT JOIN albums a ON a.id = t.album_id
+            LEFT JOIN play_stats ps ON ps.track_id = t.id
+            LEFT JOIN fav_stats fs ON fs.track_id = t.id
+            LEFT JOIN user_dislikes ud ON ud.user_id = ? AND ud.track_id = t.id
+            WHERE ud.track_id IS NULL
+              AND COALESCE(t.audio_review_blocked, 0) = 0
+            ORDER BY
+                is_stale DESC,
+                is_fav DESC,
+                COALESCE(ps.last_played_jd, 0) ASC,
+                play_count DESC,
+                COALESCE(fs.favorited_at, '') ASC,
+                t.id ASC
+            LIMIT ?
+            """,
+            (user_id, user_id, stale_days, user_id, fetch_cap),
+        ).fetchall()
+
+        filtered = [dict(row) for row in rows if row["id"] not in recent_ids]
+        hydrated = hydrate_track_credits(filtered, conn=conn)
+        return _diversify_vault_tracks(hydrated, limit)
+    finally:
+        conn.close()

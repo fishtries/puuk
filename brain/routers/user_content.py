@@ -10,7 +10,12 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 
 import db
 from auth import get_current_user
-from repositories.interactions import get_history_plays, set_history_visibility
+from repositories.interactions import (
+    get_history_plays,
+    get_user_bot_imports,
+    get_user_vault_tracks,
+    set_history_visibility,
+)
 
 router = APIRouter()
 
@@ -133,6 +138,44 @@ def get_history(request: Request, limit: int = 50, current_user: dict = Depends(
     raw_history = db.get_user_history(current_user["id"], limit=limit)
     fav_ids = db.get_favorite_track_ids(current_user["id"])
     return [{**serialize_track(r, base_url, fav_ids, include_lyrics=False), "history_id": r["history_id"]} for r in raw_history]
+
+
+@router.get("/history/vault", summary="Треки из архива, которые давно не включались")
+def get_vault_tracks(
+    request: Request,
+    limit: int = Query(12, ge=1, le=50),
+    recent_exclude: int = Query(20, ge=0, le=100),
+    stale_days: int = Query(14, ge=0, le=365),
+    current_user: dict = Depends(get_current_user),
+):
+    base_url = get_base_url(request)
+    raw_tracks = get_user_vault_tracks(
+        current_user["id"],
+        limit=limit,
+        recent_exclude=recent_exclude,
+        stale_days=stale_days,
+    )
+    fav_ids = db.get_favorite_track_ids(current_user["id"])
+    return [serialize_track(r, base_url, fav_ids, include_lyrics=False) for r in raw_tracks]
+
+
+@router.get("/bot-imports", summary="Треки, загруженные пользователем через Telegram-бота")
+def get_bot_imports(
+    request: Request,
+    limit: int = Query(500, ge=1, le=2000),
+    current_user: dict = Depends(get_current_user),
+):
+    base_url = get_base_url(request)
+    raw_tracks, total = get_user_bot_imports(
+        current_user["id"],
+        role=current_user.get("role") or "user",
+        limit=limit,
+    )
+    fav_ids = db.get_favorite_track_ids(current_user["id"])
+    return {
+        "total": total,
+        "tracks": [serialize_track(r, base_url, fav_ids, include_lyrics=False) for r in raw_tracks],
+    }
 
 
 @router.get("/history/plays", summary="Все прослушивания от новых к старым")

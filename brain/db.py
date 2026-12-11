@@ -30,6 +30,8 @@ from repositories.interactions import (
     add_history,
     set_track_rating,
     get_user_history,
+    get_user_bot_imports,
+    get_user_vault_tracks,
     add_dislike,
     remove_dislike,
     get_user_dislike_ids,
