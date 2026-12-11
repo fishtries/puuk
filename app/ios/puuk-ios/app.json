@@ -24,6 +24,7 @@
       "bundleIdentifier": "com.fishtries.puuk",
       "buildNumber": "1",
       "infoPlist": {
+        "CADisableMinimumFrameDurationOnPhone": true,
         "CFBundleLocalizations": ["en", "ru"],
         "UIBackgroundModes": [
           "audio"

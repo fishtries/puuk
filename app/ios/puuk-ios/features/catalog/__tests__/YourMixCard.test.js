@@ -1,8 +1,7 @@
 import React from 'react';
 import TestRenderer, { act } from 'react-test-renderer';
-import { TouchableOpacity, Text } from 'react-native';
+import { AccessibilityInfo, AppState, TouchableOpacity, Text } from 'react-native';
 import YourMixCard from '../YourMixCard';
-import { cancelAnimation, withRepeat } from 'react-native-reanimated';
 
 jest.mock('react-native-reanimated', () => {
   const { View, Text } = require('react-native');
@@ -16,17 +15,9 @@ jest.mock('react-native-reanimated', () => {
     useSharedValue: (init) => require('react').useRef({ value: init }).current,
     useAnimatedStyle: (fn) => fn(),
     withSpring: (to) => to,
-    withTiming: (to) => to,
-    withSequence: (...args) => args[0],
-    withRepeat: jest.fn((anim) => anim),
-    cancelAnimation: jest.fn(),
-    Easing: {
-      inOut: () => () => {},
-      sin: () => {},
-      quad: () => {},
-      ease: () => {},
-    },
+    FadeOutUp: { duration: () => ({}) },
     FadeInDown: {
+      delay: () => ({ duration: () => ({}) }),
       duration: () => ({
         springify: () => ({}),
       }),
@@ -47,13 +38,6 @@ jest.mock('expo-haptics', () => ({
   },
 }));
 
-jest.mock('expo-blur', () => {
-  const { View } = require('react-native');
-  return {
-    BlurView: (props) => <View {...props} testID="blur-view" />,
-  };
-});
-
 jest.mock('expo-linear-gradient', () => {
   const { View } = require('react-native');
   return {
@@ -66,18 +50,44 @@ describe('YourMixCard', () => {
     jest.clearAllMocks();
   });
 
-  test('runs animation loops only while visible and cancels them on hide and unmount', () => {
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  test('animates only on the active home screen with motion enabled', async () => {
+    let setMotion;
+    let setAppState;
+    const removeMotion = jest.fn();
+    const removeAppState = jest.fn();
+    jest.spyOn(AccessibilityInfo, 'isReduceMotionEnabled').mockResolvedValue(false);
+    jest.spyOn(AccessibilityInfo, 'addEventListener').mockImplementation((_, cb) => {
+      setMotion = cb;
+      return { remove: removeMotion };
+    });
+    jest.spyOn(AppState, 'addEventListener').mockImplementation((_, cb) => {
+      setAppState = cb;
+      return { remove: removeAppState };
+    });
     let renderer;
-    act(() => { renderer = TestRenderer.create(<YourMixCard isVisible={false} />); });
-    expect(withRepeat).not.toHaveBeenCalled();
-    act(() => { renderer.update(<YourMixCard isVisible />); });
-    expect(withRepeat).toHaveBeenCalledTimes(11);
-    act(() => { renderer.update(<YourMixCard isVisible={false} />); });
-    expect(cancelAnimation).toHaveBeenCalledTimes(11);
-    act(() => { renderer.update(<YourMixCard isVisible />); });
-    expect(withRepeat).toHaveBeenCalledTimes(22);
-    act(() => { renderer.unmount(); });
-    expect(cancelAnimation).toHaveBeenCalledTimes(22);
+    await act(async () => { renderer = TestRenderer.create(<YourMixCard isVisible={false} />); });
+    const animating = () => renderer.root.findAllByProps({ testID: 'your-mix-aurora-motion' }).length > 0;
+    act(() => setAppState('active'));
+    expect(animating()).toBe(false);
+    act(() => renderer.update(<YourMixCard isVisible />));
+    expect(animating()).toBe(true);
+    act(() => setMotion(true));
+    expect(animating()).toBe(false);
+    act(() => setMotion(false));
+    expect(animating()).toBe(true);
+    act(() => setAppState('background'));
+    expect(animating()).toBe(false);
+    act(() => setAppState('active'));
+    expect(animating()).toBe(true);
+    act(() => renderer.update(<YourMixCard isVisible={false} />));
+    expect(animating()).toBe(false);
+    act(() => renderer.unmount());
+    expect(removeMotion).toHaveBeenCalled();
+    expect(removeAppState).toHaveBeenCalled();
   });
 
   test('renders "your mix" title text matching web design and sketch', () => {
@@ -125,76 +135,52 @@ describe('YourMixCard', () => {
     expect(button.props.disabled).toBe(false);
   });
 
-  test('renders top-to-bottom base gradient with sunset flame palette', () => {
-    let renderer;
-    act(() => {
-      renderer = TestRenderer.create(<YourMixCard onPress={() => {}} />);
-    });
 
-    const root = renderer.root;
-    const baseGradient = root.findByProps({ testID: 'your-mix-base-gradient' });
-    expect(baseGradient).toBeDefined();
-    expect(baseGradient.props.start).toEqual({ x: 0.5, y: 0 });
-    expect(baseGradient.props.end).toEqual({ x: 0.5, y: 1 });
-    expect(baseGradient.props.colors[0]).toBe('#FF4A0A');
-    expect(
-      baseGradient.props.colors[baseGradient.props.colors.length - 1],
-    ).toBe('#000000');
-  });
+  test.each(['electronic', 'hip-hop', 'pop', 'ambient', 'latin'])(
+    'selects %s without starting playback, then toggles back to your mix',
+    async id => {
+      const play = jest.fn();
+      const start = jest.fn();
+      let tree;
+      await act(async () => {
+        tree = TestRenderer.create(<YourMixCard onPress={start} onPlayGenre={play} />);
+      });
+      const pill = () => tree.root.findByProps({ testID: `mood-${id}` });
+      const hero = () => tree.root.findByProps({ testID: 'your-mix-card' });
+      act(() => pill().props.onPress());
+      expect(pill().props.accessibilityState.selected).toBe(true);
+      expect(play).not.toHaveBeenCalled();
+      await act(async () => hero().props.onPress());
+      expect(play).toHaveBeenCalledWith({ kind: 'family', id });
+      expect(start).not.toHaveBeenCalled();
+      act(() => pill().props.onPress());
+      expect(pill().props.accessibilityState.selected).toBe(false);
+      await act(async () => hero().props.onPress());
+      expect(start).toHaveBeenCalledTimes(1);
+      act(() => tree.unmount());
+    },
+  );
 
-  test('renders animated gradient overlay flowing top to bottom', () => {
-    let renderer;
-    act(() => {
-      renderer = TestRenderer.create(<YourMixCard onPress={() => {}} />);
-    });
-
-    const root = renderer.root;
-    const animGradient = root.findByProps({
-      testID: 'your-mix-animated-gradient',
-    });
-    expect(animGradient).toBeDefined();
-    expect(animGradient.props.start).toEqual({ x: 0.5, y: 0 });
-    expect(animGradient.props.end).toEqual({ x: 0.5, y: 1 });
-    expect(animGradient.props.colors[0]).toBe('#FFA040');
-  });
-
-  test('renders volumetric god rays and celestial light shafts via SVG', () => {
-    let renderer;
-    act(() => {
-      renderer = TestRenderer.create(<YourMixCard onPress={() => {}} />);
-    });
-
-    const root = renderer.root;
-    const godRays = root.findByProps({ testID: 'your-mix-god-rays' });
-    expect(godRays).toBeDefined();
-    expect(godRays.props.pointerEvents).toBe('none');
-  });
-
-  test('renders floating luminous embers and particles', () => {
-    let renderer;
-    act(() => {
-      renderer = TestRenderer.create(<YourMixCard onPress={() => {}} />);
-    });
-
-    const root = renderer.root;
-    const particlesContainer = root.findByProps({
-      testID: 'your-mix-particles',
-    });
-    expect(particlesContainer).toBeDefined();
-    expect(particlesContainer.props.pointerEvents).toBe('none');
-    const groups = particlesContainer.props.children;
-    expect(groups).toHaveLength(3);
-    expect(groups.flatMap(group => group.props.children)).toHaveLength(25);
-  });
-
-  test('does not render any blob, orb or blur view elements', () => {
-    let renderer;
-    act(() => {
-      renderer = TestRenderer.create(<YourMixCard onPress={() => {}} />);
-    });
-
-    const root = renderer.root;
-    const blurViews = root.findAll((n) => n.props.testID === 'blur-view');
-    expect(blurViews.length).toBe(0);
+  test('keeps a personalized genre playable across ranking changes and clears it when unavailable', async () => {
+    const play = jest.fn();
+    const rock = { id: 'rock', name_en: 'Rock', kind: 'family' };
+    const defaults = ['electronic', 'hip-hop', 'pop', 'ambient', 'latin'].map(id => ({ id }));
+    const render = rankedMoods => (
+      <YourMixCard onPress={jest.fn()} onPlayGenre={play} rankedMoods={rankedMoods} />
+    );
+    let tree;
+    await act(async () => { tree = TestRenderer.create(render([rock, ...defaults])); });
+    const rockPill = () => tree.root.findByProps({ testID: 'mood-rock' });
+    expect(rockPill().props.accessibilityLabel).toBe('Rock');
+    expect(tree.root.findAllByProps({ testID: 'mood-latin' })).toHaveLength(0);
+    act(() => rockPill().props.onPress());
+    act(() => tree.update(render([...defaults, rock])));
+    expect(rockPill().props.accessibilityState.selected).toBe(true);
+    await act(async () => tree.root.findByProps({ testID: 'your-mix-card' }).props.onPress());
+    expect(play).toHaveBeenCalledWith({ kind: 'family', id: 'rock' });
+    act(() => tree.update(render([])));
+    expect(tree.root.findAllByProps({ testID: 'mood-rock' })).toHaveLength(0);
+    expect(tree.root.findAllByType(Text).some(node => node.props.children === 'your mix')).toBe(true);
+    act(() => tree.unmount());
   });
 });

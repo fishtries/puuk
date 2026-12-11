@@ -1,0 +1,215 @@
+import { volume, blur, highlights, overhead, compose } from './shaders';
+
+const vertex = `
+attribute vec2 position;
+varying highp vec2 uv;
+void main(){
+  uv = position * .5 + .5;
+  gl_Position = vec4(position, 0., 1.);
+}`;
+
+// Header light relative to the amber and pink reference palettes.
+const sky = [
+  [1, 1, 1], [1, 1, 1], [1, 1.15, 1.3],
+  [0.7, 1, 2.3], [1, 2.1, 1.5], [0.11, 2.5, 2.2],
+  [0.26, 1.13, 1.85], [0.96, 2.58, 0.7], [0.13, 2.6, 2.15],
+  [1.18, 0.84, 0.55], [1.22, 2.06, 0.65], [1.17, 0.82, 1.43], [0.81, 2.65, 0.39],
+];
+
+function ease(x) {
+  // cubic-bezier(.49, 0, .51, 1), as in the native renderer.
+  let t = x;
+  for (let i = 0; i < 4; i++) {
+    t -= (t * (1.47 + t * (-1.41 + 0.94 * t)) - x) / (1.47 - 2.82 * t * (1 - t));
+  }
+  return t * t * (3 - 2 * t);
+}
+
+// Idle frames reuse the same weight vector and GPU uniforms. Never mutate
+// these vectors: a tap may also retain one as its starting state.
+const resting = sky.map((_, index) => sky.map((_, i) => Number(i === index)));
+
+export function createWave(initial) {
+  let target = initial;
+  let start = -2400;
+  let origin = resting[initial];
+  return (time, selected) => {
+    let weights = resting[target];
+    if (time - start < 2400) {
+      const progress = ease((time - start) / 2400);
+      weights = origin.map((weight, i) =>
+        weight * (1 - progress) + (i === target ? progress : 0),
+      );
+    }
+    if (selected !== target) {
+      // Continue from the visible surface even if the previous tap is still settling.
+      origin = weights;
+      start = time;
+      target = selected;
+    }
+    return weights;
+  };
+}
+
+// Integrate speed instead of scaling elapsed time: pausing at any point
+// must keep the folds where they are. Genre transitions use real time.
+export function createMotionClock() {
+  let lastTime = 0;
+  let elapsed = 0;
+  let speed;
+  const smoothingMs = 320;
+  return (now, isPlaying) => {
+    const target = isPlaying ? 1 : 0.35;
+    const delta = now - lastTime;
+    lastTime = now;
+    speed ??= target;
+    const decay = Math.exp(-delta / smoothingMs);
+    elapsed += target * delta + (speed - target) * smoothingMs * (1 - decay);
+    speed = target + (speed - target) * decay;
+    return elapsed;
+  };
+}
+
+export function createRenderer(gl, initial) {
+  const motionClock = createMotionClock();
+  const wave = createWave(initial);
+  function shader(type, source) {
+    const object = gl.createShader(type);
+    gl.shaderSource(object, source);
+    gl.compileShader(object);
+    if (!gl.getShaderParameter(object, gl.COMPILE_STATUS)) {
+      throw new Error(gl.getShaderInfoLog(object));
+    }
+    return object;
+  }
+  const triangle = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, triangle);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+  const vs = shader(gl.VERTEX_SHADER, vertex);
+  function program(source, names) {
+    const id = gl.createProgram();
+    const fs = shader(gl.FRAGMENT_SHADER, source);
+    gl.attachShader(id, vs);
+    gl.attachShader(id, fs);
+    gl.linkProgram(id);
+    gl.deleteShader(fs);
+    if (!gl.getProgramParameter(id, gl.LINK_STATUS)) {
+      throw new Error(gl.getProgramInfoLog(id));
+    }
+    const position = gl.getAttribLocation(id, 'position');
+    // GLView owns this context. Every program uses the same fullscreen triangle.
+    gl.enableVertexAttribArray(position);
+    gl.vertexAttribPointer(position, 2, gl.FLOAT, false, 0, 0);
+    const uniforms = {};
+    for (const name of names) uniforms[name] = gl.getUniformLocation(id, name);
+    return { id, uniforms };
+  }
+  // Bind each render target to its own texture unit once. Seven units fit
+  // within the WebGL minimum of eight; each pass reads only earlier targets.
+  function target(unit, width, height) {
+    gl.activeTexture(gl.TEXTURE0 + unit);
+    const texture = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, texture);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    const buffer = gl.createFramebuffer();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, buffer);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture, 0);
+    if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
+      throw new Error('Aurora framebuffer unavailable');
+    }
+    return { unit, width, height, buffer };
+  }
+  function destination(target) {
+    gl.bindFramebuffer(gl.FRAMEBUFFER, target.buffer);
+    gl.viewport(0, 0, target.width, target.height);
+  }
+  const draw = () => gl.drawArrays(gl.TRIANGLES, 0, 3);
+  const field = program(volume, ['timeAngle', 'first', 'second', 'genres', 'styles', 'clocks']);
+  const extract = program(highlights, ['source']);
+  const glow = program(blur, ['source', 'direction']);
+  const skyLight = program(overhead, ['farGlow']);
+  const final = program(compose, ['hdr', 'nearGlow', 'farGlow', 'overheadMap', 'skyTint', 'morph', 'phase']);
+  gl.deleteShader(vs);
+  // Trace the light at a bounded resolution and composite at display resolution.
+  const scene = target(0, 288, 304);
+  const bright = target(1, 72, 76);
+  const temp = target(2, 72, 76);
+  const near = target(3, 72, 76);
+  const small = target(4, 24, 26);
+  const far = target(5, 24, 26);
+  // Precompute the 1D overhead illumination once per frame instead of 25 taps per display pixel.
+  const canopy = target(6, 128, 1);
+
+  gl.useProgram(extract.id);
+  gl.uniform1i(extract.uniforms.source, scene.unit);
+  gl.useProgram(skyLight.id);
+  gl.uniform1i(skyLight.uniforms.farGlow, far.unit);
+  gl.useProgram(final.id);
+  gl.uniform1i(final.uniforms.hdr, scene.unit);
+  gl.uniform1i(final.uniforms.nearGlow, near.unit);
+  gl.uniform1i(final.uniforms.farGlow, far.unit);
+  gl.uniform1i(final.uniforms.overheadMap, canopy.unit);
+
+  function soften(input, scratch, output, radius) {
+    destination(scratch);
+    gl.uniform1i(glow.uniforms.source, input.unit);
+    gl.uniform2f(glow.uniforms.direction, radius, 0);
+    draw();
+    // The two passes share the same viewport.
+    gl.bindFramebuffer(gl.FRAMEBUFFER, output.buffer);
+    gl.uniform1i(glow.uniforms.source, scratch.unit);
+    gl.uniform2f(glow.uniforms.direction, 0, radius * 0.95);
+    draw();
+  }
+
+  const phase = (time, period) => ((time % period) / period) * 2 * Math.PI;
+  let previous;
+  return (now, selected, isPlaying) => {
+    const time = motionClock(now, isPlaying);
+    const angle = phase(time, 24000);
+    const w = wave(now, selected);
+    gl.useProgram(field.id);
+    destination(scene);
+    gl.uniform1f(field.uniforms.timeAngle, angle);
+    if (w !== previous) {
+      gl.uniform3f(field.uniforms.first, w[0], w[1], w[2]);
+      gl.uniform3f(field.uniforms.second, w[3], w[4], w[5]);
+      gl.uniform4f(field.uniforms.genres, w[6], w[7], w[8], w[9]);
+      gl.uniform3f(field.uniforms.styles, w[10], w[11], w[12]);
+    }
+    if (w[6] || w[7] || w[10]) {
+      gl.uniform3f(field.uniforms.clocks, phase(time, 28000), phase(time, 32000), phase(time, 44000));
+    }
+    draw();
+    gl.useProgram(extract.id);
+    destination(bright);
+    draw();
+    gl.useProgram(glow.id);
+    soften(bright, temp, near, 0.00667);
+    soften(near, small, far, 0.0533);
+    gl.useProgram(skyLight.id);
+    destination(canopy);
+    draw();
+    gl.useProgram(final.id);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.viewport(0, 0, gl.drawingBufferWidth, gl.drawingBufferHeight);
+    if (w !== previous) {
+      let red = 0, green = 0, blue = 0;
+      for (let i = 0; i < w.length; i++) {
+        red += w[i] * sky[i][0];
+        green += w[i] * sky[i][1];
+        blue += w[i] * sky[i][2];
+      }
+      gl.uniform3f(final.uniforms.skyTint, red, green, blue);
+      gl.uniform1f(final.uniforms.morph, 1 - w[0]);
+      previous = w;
+    }
+    gl.uniform1f(final.uniforms.phase, angle);
+    draw();
+    gl.endFrameEXP();
+  };
+}
