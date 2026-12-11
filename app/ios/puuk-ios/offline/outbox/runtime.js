@@ -107,17 +107,22 @@ export function overlayDislikeIds(dislikes, ratings) {
   return ids;
 }
 
-export async function getLocalRatingIds(session) {
-  const [snapshot, ratings] = await Promise.all([
-    outbox.readRatingSnapshot(session),
-    getRatingOverlay(session),
-  ]);
-  const favorites = new Set(snapshot?.favoriteIds || []);
+export function overlayFavoriteIds(ids, ratings) {
+  const favorites = new Set(ids);
   for (const { trackId, rating, state } of ratings) {
     if (state === 'failed') continue;
     if (state !== 'missing' && rating === 'like') favorites.add(trackId);
     else favorites.delete(trackId);
   }
+  return favorites;
+}
+
+export async function getLocalRatingIds(session) {
+  const [snapshot, ratings] = await Promise.all([
+    outbox.readRatingSnapshot(session),
+    getRatingOverlay(session),
+  ]);
+  const favorites = overlayFavoriteIds(snapshot?.favoriteIds, ratings);
   return { favorites, dislikes: overlayDislikeIds(snapshot?.dislikes || [], ratings) };
 }
 

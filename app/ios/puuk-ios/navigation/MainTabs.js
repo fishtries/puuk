@@ -54,7 +54,9 @@ function useFirstTabFrame(focused) {
   return ready;
 }
 
-function HomeTab({ isCovered, ...props }) {
+const HOME_SCENE_STYLE = { backgroundColor: '#000000' };
+
+const HomeTab = React.memo(function HomeTab({ isCovered, ...props }) {
   const focused = useIsFocused();
   const ready = useFirstTabFrame(focused);
   const insets = useSafeAreaInsets();
@@ -65,7 +67,7 @@ function HomeTab({ isCovered, ...props }) {
     return <TabContentPlaceholder heroHeight={insets.top + APP_HEADER_HEIGHT + 215} covers />;
   }
   return <HomeScreen {...props} isVisible={focused && !isCovered} />;
-}
+});
 
 function LibraryTab(props) {
   const focused = useIsFocused();
@@ -96,6 +98,7 @@ const MainTabsScreen = React.memo(function MainTabsScreen({
   onRefreshTracks,
   syncStatus,
   onRetry,
+  moodRatings,
   genreCatalog,
   genreCatalogLoading,
   genreCatalogError,
@@ -103,6 +106,7 @@ const MainTabsScreen = React.memo(function MainTabsScreen({
   onRetryGenreCatalog,
   onOpenGenreFamily,
   returningGenreId,
+  playingGenre,
   onPlayGenre,
 }) {
   const translate = useTranslation();
@@ -140,39 +144,33 @@ const MainTabsScreen = React.memo(function MainTabsScreen({
       <HomeTab
         {...tabProps}
         isCovered={isModalOpen || isPlayerVisible}
-        tracks={tracks}
         isPlaying={isPlaying}
         currentTrack={currentTrack}
         onPlayTrack={playTrack}
         onPlayTrackList={playTrackList}
         onStartWave={startWave}
+        moodRatings={moodRatings}
+        genreCatalog={genreCatalog}
+        playingGenre={playingGenre}
+        onPlayGenre={onPlayGenre}
         onPressEllipsis={setTrackToManage}
         currentUser={currentUser}
-        onOpenAuthModal={onOpenAuthModal}
-        accentColor={accentColor}
-        onLoadMoreTracks={onLoadMoreTracks}
-        hasMoreTracks={hasMoreTracks}
-        isLoadingMoreTracks={isLoadingMoreTracks}
-        onRefreshTracks={onRefreshTracks}
       />
     ),
     [
       isModalOpen,
       isPlayerVisible,
-      tracks,
       isPlaying,
       currentTrack,
       playTrack,
       playTrackList,
       startWave,
+      moodRatings,
+      genreCatalog,
+      playingGenre,
+      onPlayGenre,
       setTrackToManage,
       currentUser,
-      onOpenAuthModal,
-      accentColor,
-      onLoadMoreTracks,
-      hasMoreTracks,
-      isLoadingMoreTracks,
-      onRefreshTracks,
     ],
   );
 
@@ -351,6 +349,28 @@ const MainTabsScreen = React.memo(function MainTabsScreen({
   };
   const insetScene = { paddingTop: insets.top + APP_HEADER_HEIGHT };
 
+  const homeOptions = useMemo(
+    () => ({
+      sceneStyle: HOME_SCENE_STYLE,
+      tabBarLabel: translate('home'),
+      tabBarIcon: ({ focused, color }) => (
+        <SymbolView
+          name={focused ? 'house.fill' : 'house'}
+          size={24}
+          tintColor={color}
+          fallback={
+            <Ionicons
+              name={focused ? 'home' : 'home-outline'}
+              color={color}
+              size={24}
+            />
+          }
+        />
+      ),
+    }),
+    [translate],
+  );
+
   return (
     <Tab.Navigator
       layout={renderLayout}
@@ -418,24 +438,7 @@ const MainTabsScreen = React.memo(function MainTabsScreen({
     >
       <Tab.Screen
         name="Home"
-        options={{
-          sceneStyle: { backgroundColor: '#000000' },
-          tabBarLabel: translate('home'),
-          tabBarIcon: ({ focused, color }) => (
-            <SymbolView
-              name={focused ? 'house.fill' : 'house'}
-              size={24}
-              tintColor={color}
-              fallback={
-                <Ionicons
-                  name={focused ? 'home' : 'home-outline'}
-                  color={color}
-                  size={24}
-                />
-              }
-            />
-          ),
-        }}
+        options={homeOptions}
       >
         {renderHome}
       </Tab.Screen>

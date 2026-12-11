@@ -157,17 +157,21 @@ export function selectRecentlyListened(
     });
   }
 
-  if (uniqueCandidates.length === 0) return [];
+  const count = uniqueCandidates.length;
+  if (count === 0) return [];
 
-  const targetCount = Math.min(maxItems, uniqueCandidates.length);
+  const targetCount = Math.min(maxItems, count);
   const result = [];
-  const artistCounts = {};
-  const albumCounts = {};
-  const genreCounts = {};
+  const artistCounts = Object.create(null);
+  const albumCounts = Object.create(null);
+  const genreCounts = Object.create(null);
+  const picked = new Uint8Array(count);
+  let prevCandidate = null;
 
-  const remaining = [...uniqueCandidates];
-
-  const pickCandidate = (candidate) => {
+  const pickCandidate = (candidateIdx) => {
+    const candidate = uniqueCandidates[candidateIdx];
+    picked[candidateIdx] = 1;
+    prevCandidate = candidate;
     result.push(candidate.track);
 
     if (candidate.artistKey) {
@@ -182,65 +186,40 @@ export function selectRecentlyListened(
       genreCounts[candidate.genreKey] =
         (genreCounts[candidate.genreKey] || 0) + 1;
     }
-
-    const idx = remaining.findIndex(
-      (c) => c.originalRank === candidate.originalRank,
-    );
-    if (idx !== -1) {
-      remaining.splice(idx, 1);
-    }
   };
 
   // Step 2: The first valid track is ALWAYS first in the result
-  pickCandidate(remaining[0]);
+  pickCandidate(0);
 
-  // Steps 3-6: Pick remaining slots iteratively
-  while (result.length < targetCount && remaining.length > 0) {
-    const prevCandidate = uniqueCandidates.find((c) =>
-      c.track === result[result.length - 1],
-    );
+  // Steps 3-6: Pick remaining slots iteratively in a single linear pass
+  while (result.length < targetCount) {
     const prevArtistKey = prevCandidate?.artistKey || null;
     const prevAlbumKey = prevCandidate?.albumKey || null;
 
-    // 3. Candidates with fewer than 2 already picked tracks from the same artist
-    const underArtistCap = remaining.filter((c) => {
-      if (!c.artistKey) return true;
-      return (artistCounts[c.artistKey] || 0) < MAX_TRACKS_PER_ARTIST;
-    });
-
-    // If no candidate satisfies the cap, relax it to fill remaining spots
-    let pool = underArtistCap.length > 0 ? underArtistCap : remaining;
-
-    // 4. Prefer different primary artist from previous card if available
-    if (prevArtistKey) {
-      const diffArtistPool = pool.filter(
-        (c) => !c.artistKey || c.artistKey !== prevArtistKey,
-      );
-      if (diffArtistPool.length > 0) {
-        pool = diffArtistPool;
-      }
-    }
-
-    // Prefer different album from previous card if available
-    if (prevAlbumKey) {
-      const diffAlbumPool = pool.filter(
-        (c) => !c.albumKey || c.albumKey !== prevAlbumKey,
-      );
-      if (diffAlbumPool.length > 0) {
-        pool = diffAlbumPool;
-      }
-    }
-
-    // 5. Pick candidate with minimum score:
-    // originalRank + 12 * artistCount + 6 * albumCount + 3 * genreCount
-    let bestCandidate = null;
+    let bestIdx = -1;
+    let bestPriority = -1;
     let bestScore = Infinity;
 
-    for (let i = 0; i < pool.length; i++) {
-      const candidate = pool[i];
+    for (let i = 1; i < count; i++) {
+      if (picked[i]) continue;
+      const candidate = uniqueCandidates[i];
       const aCount = candidate.artistKey
         ? artistCounts[candidate.artistKey] || 0
         : 0;
+      const underCap = !candidate.artistKey || aCount < MAX_TRACKS_PER_ARTIST;
+      const diffArtist =
+        !prevArtistKey ||
+        !candidate.artistKey ||
+        candidate.artistKey !== prevArtistKey;
+      const diffAlbum =
+        !prevAlbumKey ||
+        !candidate.albumKey ||
+        candidate.albumKey !== prevAlbumKey;
+      const priority =
+        (underCap ? 4 : 0) + (diffArtist ? 2 : 0) + (diffAlbum ? 1 : 0);
+
+      if (priority < bestPriority) continue;
+
       const alCount = candidate.albumKey
         ? albumCounts[candidate.albumKey] || 0
         : 0;
@@ -254,21 +233,15 @@ export function selectRecentlyListened(
         ALBUM_SCORE_WEIGHT * alCount +
         GENRE_SCORE_WEIGHT * gCount;
 
-      if (
-        score < bestScore ||
-        (score === bestScore && candidate.originalRank < bestCandidate.originalRank)
-      ) {
+      if (priority > bestPriority || score < bestScore) {
+        bestPriority = priority;
         bestScore = score;
-        bestCandidate = candidate;
+        bestIdx = i;
       }
     }
 
-    if (bestCandidate) {
-      pickCandidate(bestCandidate);
-    } else {
-      // Fallback safeguard (should not be reached)
-      pickCandidate(remaining[0]);
-    }
+    if (bestIdx === -1) break;
+    pickCandidate(bestIdx);
   }
 
   return result;

@@ -58,8 +58,10 @@ describe('RecentlyListenedSection', () => {
     const skeleton = root.findByProps({ testID: 'recently-listened-skeleton' });
     expect(skeleton).toBeTruthy();
 
-    const titleText = root.findByProps({ children: 'Recently listened' });
+    const titleText = root.findByProps({ children: 'recently listened' });
     expect(titleText).toBeTruthy();
+    const subtitleText = root.findByProps({ children: 'give it another spin' });
+    expect(subtitleText).toBeTruthy();
   });
 
   test('does not show skeletons if tracks are already present during background loading', () => {

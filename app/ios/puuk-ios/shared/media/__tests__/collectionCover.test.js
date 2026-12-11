@@ -4,6 +4,7 @@ import convert from 'color-convert';
 describe.each([
   ['favorites', require('../../../assets/favorites-cover.jpg'), require('../../../assets/favorites-indexed.json')],
   ['downloads', require('../../../assets/downloads-cover.jpg'), require('../../../assets/downloads-indexed.json')],
+  ['imports', require('../../../assets/imports-cover.jpg'), require('../../../assets/imports-indexed.json')],
 ])('%s collection cover', (collection, original, indexed) => {
   const template = Buffer.from(indexed, 'base64');
   test('peach and missing settings use the original artwork', () => {

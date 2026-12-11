@@ -227,4 +227,29 @@ describe('useRecentlyListened', () => {
     expect(hookResult.tracks).toEqual([]);
     expect(hookResult.isLoading).toBe(false);
   });
+
+  test('preserves tracks reference when revalidation returns identical history', async () => {
+    const makeTracks = () => [
+      { id: 1, title: 'Song 1', artist: 'Artist 1' },
+      { id: 2, title: 'Song 2', artist: 'Artist 2' },
+    ];
+    historyApi.fetchRecentlyListened.mockImplementation(async (opts) => {
+      const list = makeTracks();
+      opts?.onCachedData?.(list);
+      return { data: makeTracks(), fromCache: true, isStale: false };
+    });
+
+    let renderer;
+    await act(async () => {
+      renderer = TestRenderer.create(<TestHarness currentUser={{ id: 1 }} isFocused={true} />);
+    });
+    const firstTracksRef = hookResult.tracks;
+    expect(firstTracksRef).toHaveLength(2);
+
+    await act(async () => {
+      appStateListener?.('active');
+    });
+    expect(hookResult.tracks).toBe(firstTracksRef);
+    act(() => renderer.unmount());
+  });
 });

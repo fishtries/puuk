@@ -80,6 +80,7 @@ const RootNavigator = React.memo(function RootNavigator({
   onRefreshTracks,
   syncStatus,
   onRetry,
+  moodRatings,
   genreCatalog,
   genreCatalogLoading,
   genreCatalogError,
@@ -216,6 +217,7 @@ const RootNavigator = React.memo(function RootNavigator({
             onRefreshTracks={onRefreshTracks}
             syncStatus={syncStatus}
             onRetry={onRetry}
+            moodRatings={moodRatings}
             genreCatalog={genreCatalog}
             genreCatalogLoading={genreCatalogLoading}
             genreCatalogError={genreCatalogError}
@@ -223,6 +225,7 @@ const RootNavigator = React.memo(function RootNavigator({
             onOpenGenreFamily={(item, source) => openGenreFamily(props.navigation, item, source)}
             returningGenreId={pill?.closing ? pill.item.id : undefined}
             onRetryGenreCatalog={onRetryGenreCatalog}
+            playingGenre={playingGenre}
             onPlayGenre={onPlayGenre}
           />
         )}

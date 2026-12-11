@@ -161,6 +161,7 @@ function AppContent() {
     handleToggleLike,
     playerIsLiked,
     getRowLike,
+    favoriteIds,
     handleToggleDislike,
     dislikeIds,
     dislikePending,
@@ -755,6 +756,9 @@ function AppContent() {
     [hasCurrentTrack, playTrack, enqueueTrack, undoEnqueue, showUndo],
   );
 
+  const moodRatings = useMemo(() => ({
+    favorites: favoriteIds, dislikes: dislikeIds,
+  }), [favoriteIds, dislikeIds]);
   const trackCardState = useMemo(() => ({
     currentTrack, isPlaying, accentColor, togglePlayPause, toggleLike: toggleRowFavorite, getLiked: getRowLike, showUndo,
   }), [currentTrack, isPlaying, accentColor, togglePlayPause, toggleRowFavorite, getRowLike, showUndo]);
@@ -1074,6 +1078,7 @@ function AppContent() {
               hasMoreTracks={hasMoreTracks}
               isLoadingMoreTracks={isLoadingMoreTracks}
               onRefreshTracks={refreshTracks}
+              moodRatings={moodRatings}
               genreCatalog={genreCatalog}
               genreCatalogLoading={genreCatalogLoading}
               genreCatalogError={genreCatalogError}

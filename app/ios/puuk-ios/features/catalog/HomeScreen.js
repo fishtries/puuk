@@ -1,198 +1,260 @@
-import { useTranslation } from '../../shared/localization/useLanguage';
-import React, { useRef, useCallback, useEffect, useMemo } from 'react';
+import React, { useRef, useCallback, useEffect, useMemo, useState } from 'react';
 import {
   View,
-  Text,
   StyleSheet,
-  FlatList,
   Platform,
   DeviceEventEmitter,
-  ActivityIndicator,
+  Animated,
 } from 'react-native';
 import { SafeAreaInsetsContext } from 'react-native-safe-area-context';
 import { LinearGradient } from 'expo-linear-gradient';
-import TrackCard from '../../shared/components/TrackCard';
 import YourMixCard from './YourMixCard';
-import GenreMixesSection from './GenreMixesSection';
+import { rankHomeMoods } from './homeMoods';
 import RecentlyListenedSection from './RecentlyListenedSection';
+import CuratedForYouSection from './CuratedForYouSection';
+import PinnedShelfSection from './PinnedShelfSection';
+import FromTheVaultSection from './FromTheVaultSection';
 import { useRecentlyListened } from './useRecentlyListened';
+import { usePinnedCollections } from './usePinnedCollections';
+import { useHomeVault } from './useHomeVault';
 
-const SectionHeader = ({ title }) => (
-  <View style={styles.sectionHeader}>
-    <Text style={styles.sectionTitle}>{title}</Text>
-  </View>
-);
+const SCRIM_COLORS = [
+  'rgba(0, 0, 0, 0.85)',
+  'rgba(0, 0, 0, 0.65)',
+  'rgba(0, 0, 0, 0.35)',
+  'rgba(0, 0, 0, 0.08)',
+  'transparent',
+];
+const SCRIM_LOCATIONS = [0, 0.35, 0.65, 0.88, 1.0];
 
-export default function HomeScreen({
-  tracks = [],
+function areRankedMoodsEqual(prev, next) {
+  if (prev === next) return true;
+  if (!Array.isArray(prev) || !Array.isArray(next) || prev.length !== next.length) {
+    return false;
+  }
+  for (let i = 0; i < prev.length; i++) {
+    if (
+      prev[i]?.id !== next[i]?.id ||
+      prev[i]?.name_en !== next[i]?.name_en ||
+      prev[i]?.name_ru !== next[i]?.name_ru
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+const HeroWaveCard = React.memo(function HeroWaveCard({
+  visibilityRef,
+  account,
+  rankedMoods,
+  onLayout,
+  onPress,
+  onPlayGenre,
+  playingGenre,
+  isVisible,
+}) {
+  const [inViewport, setInViewport] = useState(true);
+
+  useEffect(() => {
+    visibilityRef.current = setInViewport;
+    return () => {
+      if (visibilityRef.current === setInViewport) {
+        visibilityRef.current = null;
+      }
+    };
+  }, [visibilityRef]);
+
+  return (
+    <View onLayout={onLayout}>
+      <YourMixCard
+        key={account}
+        rankedMoods={rankedMoods}
+        onPress={onPress}
+        onPlayGenre={onPlayGenre}
+        playingGenre={playingGenre}
+        isVisible={isVisible}
+        paused={!inViewport}
+      />
+    </View>
+  );
+});
+
+const HomeScreen = React.memo(function HomeScreen({
   isPlaying,
   currentTrack,
   onPlayTrack,
   onPlayTrackList,
   onStartWave,
+  playingGenre,
+  onPlayGenre,
   onAddToPlaylist,
   onPressEllipsis,
-  onLoadMoreTracks,
-  hasMoreTracks,
-  isLoadingMoreTracks,
   currentUser,
   navigation,
-  accentColor,
   genreMixes,
+  genreCatalog,
+  moodRatings,
   isVisible = true,
 }) {
-  const translate = useTranslation();
-  const flatListRef = useRef(null);
+  const scrollViewRef = useRef(null);
+  const scrollY = useRef(new Animated.Value(0)).current;
+  const scrimOpacity = useMemo(
+    () =>
+      scrollY.interpolate({
+        inputRange: [0, 225],
+        outputRange: [0.25, 1],
+        extrapolate: 'clamp',
+      }),
+    [scrollY],
+  );
+  const cardBottom = useRef(Infinity);
+  const cardInViewport = useRef(true);
+  const auroraVisibilityRef = useRef(null);
+  const measureCard = useCallback(({ nativeEvent }) => {
+    cardBottom.current = nativeEvent.layout.height;
+  }, []);
+  const trackCardVisibility = useCallback(({ nativeEvent }) => {
+    const offset = nativeEvent.contentOffset.y;
+    const visible = offset < cardBottom.current;
+    if (visible !== cardInViewport.current) {
+      cardInViewport.current = visible;
+      auroraVisibilityRef.current?.(visible);
+    }
+  }, []);
+  const handleScroll = useMemo(
+    () =>
+      Animated.event([{ nativeEvent: { contentOffset: { y: scrollY } } }], {
+        useNativeDriver: true,
+        listener: trackCardVisibility,
+      }),
+    [scrollY, trackCardVisibility],
+  );
   const insets = React.useContext(SafeAreaInsetsContext);
   const topInset = insets?.top || (Platform.OS === 'ios' ? 44 : 0);
   const headerScrimHeight = topInset + 84;
+  const headerScrimStyle = useMemo(
+    () => [styles.headerScrim, { height: headerScrimHeight, opacity: scrimOpacity }],
+    [headerScrimHeight, scrimOpacity],
+  );
 
   const {
     tracks: recentlyListenedTracks,
+    history,
     isLoading: isRecentlyListenedLoading,
   } = useRecentlyListened({ currentUser });
 
-  const handleEndReached = useCallback(() => {
-    if (
-      hasMoreTracks &&
-      !isLoadingMoreTracks &&
-      typeof onLoadMoreTracks === 'function'
-    ) {
-      onLoadMoreTracks();
-    }
-  }, [hasMoreTracks, isLoadingMoreTracks, onLoadMoreTracks]);
+  const {
+    favoritesCount,
+    favoriteTracks,
+    offlineCount,
+    botImportsCount,
+    botImportTracks,
+  } = usePinnedCollections({
+    currentUser,
+    moodRatings,
+    isVisible,
+  });
+
+  const { tracks: vaultTracks, isLoading: isVaultLoading } = useHomeVault({
+    currentUser,
+    recentlyListenedTracks,
+    history,
+    favorites: favoriteTracks,
+    dislikes: moodRatings?.dislikes,
+  });
 
   useEffect(() => {
-    const sub = DeviceEventEmitter.addListener(
-      'PUUK_SCROLL_TO_TOP_HOME',
-      () => {
-        flatListRef.current?.scrollToOffset({ offset: 0, animated: true });
-      },
-    );
+    const sub = DeviceEventEmitter.addListener('PUUK_SCROLL_TO_TOP_HOME', () => {
+      scrollViewRef.current?.scrollTo({ y: 0, animated: true });
+    });
     return () => sub.remove();
   }, []);
 
-  const renderItem = useCallback(
-    ({ item }) => (
-      <TrackCard
-        track={item}
-        onPress={onPlayTrack}
-        onPressEllipsis={onAddToPlaylist || onPressEllipsis}
-      />
-    ),
-    [onPlayTrack, onAddToPlaylist, onPressEllipsis],
-  );
-
-  const keyExtractor = useCallback(
-    (item, index) => String(item.id || item.track_id || index),
-    [],
-  );
-
   const handleEllipsisTrack = onAddToPlaylist || onPressEllipsis;
-  const hasTracks = tracks.length > 0;
   const hasCurrentTrack = Boolean(currentTrack);
 
-  const waveCard = useMemo(
-    () => <YourMixCard onPress={onStartWave} isVisible={isVisible} />,
-    [onStartWave, isVisible],
-  );
-
-  const genreMixesSection = useMemo(
-    () => (
-      <GenreMixesSection
-        currentUser={currentUser}
-        navigation={navigation}
-        onPlayTrackList={onPlayTrackList}
-        accentColor={accentColor}
-        sections={genreMixes}
-      />
-    ),
-    [currentUser, navigation, onPlayTrackList, accentColor, genreMixes],
-  );
-
-  const ListHeader = useMemo(
-    () => (
-      <>
-        {waveCard}
-        {genreMixesSection}
-        <RecentlyListenedSection
-          tracks={recentlyListenedTracks}
-          isLoading={isRecentlyListenedLoading}
-          currentTrack={currentTrack}
-          isPlaying={isPlaying}
-          onPlayTrack={onPlayTrack}
-          onPressEllipsis={handleEllipsisTrack}
-        />
-        {hasTracks && <SectionHeader title={translate('tracks')} />}
-      </>
-    ),
-    [
-      waveCard,
-      genreMixesSection,
-      recentlyListenedTracks,
-      isRecentlyListenedLoading,
-      currentTrack,
-      isPlaying,
-      onPlayTrack,
-      handleEllipsisTrack,
-      hasTracks,
-    ],
-  );
-
-  const ListFooter = useMemo(
-    () => (
-      <>
-        {isLoadingMoreTracks && (
-          <View style={styles.loadingMoreContainer}>
-            <ActivityIndicator size="small" color="#FFDAB9" />
-          </View>
-        )}
-        <View style={{ height: 120 }} />
-      </>
-    ),
-    [isLoadingMoreTracks],
-  );
+  const prevRankedMoodsRef = useRef(null);
+  const rankedMoods = useMemo(() => {
+    const next = rankHomeMoods(genreCatalog, history, moodRatings);
+    if (areRankedMoodsEqual(prevRankedMoodsRef.current, next)) {
+      return prevRankedMoodsRef.current;
+    }
+    prevRankedMoodsRef.current = next;
+    return next;
+  }, [genreCatalog, history, moodRatings]);
+  const account = currentUser?.id ?? currentUser?.user_id;
 
   return (
     <View style={styles.container} testID="home-screen">
-      <FlatList
-        ref={flatListRef}
-        data={tracks}
-        renderItem={renderItem}
-        keyExtractor={keyExtractor}
-        ListHeaderComponent={ListHeader}
-        ListFooterComponent={ListFooter}
+      <Animated.ScrollView
+        ref={scrollViewRef}
         contentContainerStyle={
           hasCurrentTrack ? styles.scrollContentWithPlayer : styles.scrollContent
         }
         showsVerticalScrollIndicator={false}
-        onEndReached={handleEndReached}
-        onEndReachedThreshold={0.5}
-        initialNumToRender={4}
-        maxToRenderPerBatch={4}
-        windowSize={5}
-        removeClippedSubviews={Platform.OS !== 'android'}
-      />
-      <View
+        onScroll={handleScroll}
+        scrollEventThrottle={64}
+      >
+        <HeroWaveCard
+          visibilityRef={auroraVisibilityRef}
+          account={account}
+          rankedMoods={rankedMoods}
+          onLayout={measureCard}
+          onPress={onStartWave}
+          onPlayGenre={onPlayGenre}
+          playingGenre={playingGenre}
+          isVisible={isVisible}
+        />
+        <View style={styles.sections}>
+          <RecentlyListenedSection
+            tracks={recentlyListenedTracks}
+            isLoading={isRecentlyListenedLoading}
+            currentTrack={currentTrack}
+            isPlaying={isPlaying}
+            onPlayTrack={onPlayTrack}
+            onPressEllipsis={handleEllipsisTrack}
+          />
+          <CuratedForYouSection
+            currentUser={currentUser}
+            navigation={navigation}
+            onPlayTrackList={onPlayTrackList}
+            sections={genreMixes}
+          />
+          <PinnedShelfSection
+            favoritesCount={favoritesCount}
+            offlineCount={offlineCount}
+            botImportsCount={botImportsCount}
+            botImportTracks={botImportTracks}
+            navigation={navigation}
+          />
+          <FromTheVaultSection
+            tracks={vaultTracks}
+            isLoading={isVaultLoading}
+            currentTrack={currentTrack}
+            isPlaying={isPlaying}
+            onPlayTrack={onPlayTrack}
+            onPressEllipsis={handleEllipsisTrack}
+          />
+        </View>
+        <View style={styles.bottomSpacer} />
+      </Animated.ScrollView>
+      <Animated.View
         pointerEvents="none"
-        style={[styles.headerScrim, { height: headerScrimHeight }]}
+        style={headerScrimStyle}
         testID="home-header-scrim"
       >
         <LinearGradient
-          colors={[
-            'rgba(0, 0, 0, 0.85)',
-            'rgba(0, 0, 0, 0.65)',
-            'rgba(0, 0, 0, 0.35)',
-            'rgba(0, 0, 0, 0.08)',
-            'transparent',
-          ]}
-          locations={[0, 0.35, 0.65, 0.88, 1.0]}
+          colors={SCRIM_COLORS}
+          locations={SCRIM_LOCATIONS}
           style={StyleSheet.absoluteFill}
         />
-      </View>
+      </Animated.View>
     </View>
   );
-}
+});
+
+export default HomeScreen;
 
 const styles = StyleSheet.create({
   container: {
@@ -206,6 +268,12 @@ const styles = StyleSheet.create({
     right: 0,
     zIndex: 5,
   },
+  sections: {
+    paddingTop: 12,
+  },
+  bottomSpacer: {
+    height: 120,
+  },
   scrollContent: {
     paddingTop: 0,
     paddingBottom: 70,
@@ -213,26 +281,5 @@ const styles = StyleSheet.create({
   scrollContentWithPlayer: {
     paddingTop: 0,
     paddingBottom: 100,
-  },
-  sectionHeader: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'baseline',
-    paddingHorizontal: 20,
-    marginBottom: 14,
-  },
-  sectionTitle: {
-    fontSize: 22,
-    fontWeight: '700',
-    color: '#ffffff',
-    letterSpacing: -0.3,
-  },
-  libraryList: {
-    paddingHorizontal: 20,
-  },
-  loadingMoreContainer: {
-    paddingVertical: 16,
-    alignItems: 'center',
-    justifyContent: 'center',
   },
 });

@@ -1,12 +1,34 @@
 import React from 'react';
 import TestRenderer, { act } from 'react-test-renderer';
-import { DeviceEventEmitter, TouchableOpacity, Text, FlatList } from 'react-native';
+import { DeviceEventEmitter, Text } from 'react-native';
 import HomeScreen from '../HomeScreen';
 import YourMixCard from '../YourMixCard';
 import { useRecentlyListened } from '../useRecentlyListened';
+import { usePinnedCollections } from '../usePinnedCollections';
+import { useHomeVault } from '../useHomeVault';
 
 jest.mock('../useRecentlyListened', () => ({
   useRecentlyListened: jest.fn(() => ({
+    history: [],
+    tracks: [],
+    isLoading: false,
+    refresh: jest.fn(),
+  })),
+}));
+
+jest.mock('../usePinnedCollections', () => ({
+  usePinnedCollections: jest.fn(() => ({
+    favoritesCount: 259,
+    favoriteTracks: [],
+    offlineCount: 261,
+    botImportsCount: 112,
+    botImportTracks: [],
+    refreshBotImports: jest.fn(),
+  })),
+}));
+
+jest.mock('../useHomeVault', () => ({
+  useHomeVault: jest.fn(() => ({
     tracks: [],
     isLoading: false,
     refresh: jest.fn(),
@@ -31,6 +53,7 @@ jest.mock('react-native-reanimated', () => {
     },
     useSharedValue: (init) => ({ value: init }),
     useAnimatedStyle: (fn) => fn(),
+    useReducedMotion: () => false,
     withSpring: (to) => to,
     withTiming: (to) => to,
     FadeInDown: {
@@ -53,36 +76,89 @@ jest.mock('expo-haptics', () => ({
 }));
 
 describe('HomeScreen', () => {
-  const mockTracks = [
+  const mockRecentTracks = [
     {
-      id: 'tr-1',
-      title: 'Song One',
-      artist: 'Artist One',
-      coverArt: 'https://puuk.app/cov1.jpg',
+      id: 'rec-1',
+      title: 'BANG',
+      artist: 'lil yappa',
+      coverArt: 'https://puuk.app/rec1.jpg',
     },
     {
-      id: 'tr-2',
-      title: 'Song Two',
-      artist: 'Artist Two',
-      coverArt: 'https://puuk.app/cov2.jpg',
+      id: 'rec-2',
+      title: 'Midnight Telemetry',
+      artist: 'Kiasmos',
+      coverArt: 'https://puuk.app/rec2.jpg',
+    },
+  ];
+
+  const mockVaultTracks = [
+    {
+      id: 'vault-1',
+      title: 'selected ambient works',
+      artist: 'aphex twin',
+      coverArt: 'https://puuk.app/v1.jpg',
+    },
+    {
+      id: 'vault-2',
+      title: 'infinity',
+      artist: 'wilkinson',
+      coverArt: 'https://puuk.app/v2.jpg',
+    },
+  ];
+
+  const mockGenreMixes = [
+    {
+      id: 'genre-rock',
+      genre: 'Rock',
+      title: 'Rock for you',
+      tracks: [{ id: 'tr-1', title: 'Rock Song', artist: 'Rocker' }],
+    },
+    {
+      id: 'genre-ambient',
+      genre: 'Ambient',
+      title: 'Ambient for you',
+      tracks: [{ id: 'tr-2', title: 'Space Wind', artist: 'Sky' }],
     },
   ];
 
   beforeEach(() => {
     jest.clearAllMocks();
+    useRecentlyListened.mockReturnValue({
+      history: [],
+      tracks: [],
+      isLoading: false,
+      refresh: jest.fn(),
+    });
+    usePinnedCollections.mockReturnValue({
+      favoritesCount: 259,
+      favoriteTracks: [],
+      offlineCount: 261,
+      botImportsCount: 112,
+      botImportTracks: [],
+      refreshBotImports: jest.fn(),
+    });
+    useHomeVault.mockReturnValue({
+      tracks: [],
+      isLoading: false,
+      refresh: jest.fn(),
+    });
   });
 
   test('reuses the wave card on playback updates and updates its visibility', () => {
     let renderer;
     act(() => {
-      renderer = TestRenderer.create(<HomeScreen tracks={mockTracks} />);
+      renderer = TestRenderer.create(<HomeScreen genreMixes={[]} />);
     });
     const initialRenders = YourMixCard.mock.calls.length;
     expect(initialRenders).toBeGreaterThan(0);
 
     act(() => {
       renderer.update(
-        <HomeScreen tracks={mockTracks} currentTrack={mockTracks[0]} isPlaying />,
+        <HomeScreen
+          genreMixes={[]}
+          currentTrack={mockRecentTracks[0]}
+          isPlaying
+        />,
       );
     });
     expect(YourMixCard).toHaveBeenCalledTimes(initialRenders);
@@ -90,8 +166,8 @@ describe('HomeScreen', () => {
     act(() => {
       renderer.update(
         <HomeScreen
-          tracks={mockTracks}
-          currentTrack={mockTracks[0]}
+          genreMixes={[]}
+          currentTrack={mockRecentTracks[0]}
           isPlaying
           isVisible={false}
         />,
@@ -101,12 +177,25 @@ describe('HomeScreen', () => {
     act(() => renderer.unmount());
   });
 
-  test('renders YourMixCard and tracks list directly below it', () => {
+  test('renders slides 03 & 04 sections in order and omits old Tracks and Genre Mixes sections', () => {
+    useRecentlyListened.mockReturnValue({
+      history: mockRecentTracks,
+      tracks: mockRecentTracks,
+      isLoading: false,
+      refresh: jest.fn(),
+    });
+    useHomeVault.mockReturnValue({
+      tracks: mockVaultTracks,
+      isLoading: false,
+      refresh: jest.fn(),
+    });
+
     let renderer;
     act(() => {
       renderer = TestRenderer.create(
         <HomeScreen
-          tracks={mockTracks}
+          tracks={[{ id: 'cat-1', title: 'Old Catalog Track', artist: 'Someone' }]}
+          genreMixes={mockGenreMixes}
           isPlaying={false}
           currentTrack={null}
           onStartWave={() => {}}
@@ -115,45 +204,39 @@ describe('HomeScreen', () => {
     });
 
     const root = renderer.root;
-    const card = root.findByType(YourMixCard);
-    expect(card).toBeTruthy();
+    expect(root.findByType(YourMixCard)).toBeTruthy();
 
-    const texts = root.findAllByType(Text);
-    const hasSongOne = texts.some((t) => t.props.children === 'Song One');
-    const hasSongTwo = texts.some((t) => t.props.children === 'Song Two');
-    expect(hasSongOne).toBe(true);
-    expect(hasSongTwo).toBe(true);
-  });
+    const texts = root.findAllByType(Text).map((t) => t.props.children);
+    // Removed legacy sections
+    expect(texts).not.toContain('Tracks');
+    expect(texts).not.toContain('Genre Mixes');
+    expect(texts).not.toContain('Old Catalog Track');
 
-  test('passes onPlayTrack when a track row is tapped', () => {
-    const onPlayTrackMock = jest.fn();
-    let renderer;
-    act(() => {
-      renderer = TestRenderer.create(
-        <HomeScreen
-          tracks={mockTracks}
-          isPlaying={false}
-          currentTrack={null}
-          onPlayTrack={onPlayTrackMock}
-          onStartWave={() => {}}
-        />,
-      );
-    });
+    // Present new sections in exact order
+    const recentlyIdx = texts.indexOf('recently listened');
+    const curatedIdx = texts.indexOf('curated for you');
+    const pinnedIdx = texts.indexOf('pinned');
+    const vaultIdx = texts.indexOf('from the vault');
 
-    const root = renderer.root;
-    const touchables = root.findAllByType(TouchableOpacity);
-    // Find the touchable for the first track
-    const firstTrackTouchable = touchables.find((t) => {
-      const textChildren = t.findAllByType(Text);
-      return textChildren.some((child) => child.props.children === 'Song One');
-    });
+    expect(recentlyIdx).toBeGreaterThanOrEqual(0);
+    expect(curatedIdx).toBeGreaterThan(recentlyIdx);
+    expect(pinnedIdx).toBeGreaterThan(curatedIdx);
+    expect(vaultIdx).toBeGreaterThan(pinnedIdx);
 
-    expect(firstTrackTouchable).toBeTruthy();
-    act(() => {
-      firstTrackTouchable.props.onPress();
-    });
-
-    expect(onPlayTrackMock).toHaveBeenCalledWith(mockTracks[0]);
+    expect(texts).toContain('give it another spin');
+    expect(texts).toContain('handpicked for your taste');
+    expect(texts).toContain('your go-to shelf');
+    expect(texts).toContain("haven't played in a while");
+    expect(texts).toContain('rock mix');
+    expect(texts).toContain('ambient mix');
+    expect(texts).toContain('favorites');
+    expect(texts).toContain('offline');
+    expect(texts).toContain('bot imports');
+    expect(texts).toContain('259 tracks');
+    expect(texts).toContain('261 tracks');
+    expect(texts).toContain('112 tracks');
+    expect(texts).toContain('selected ambient works');
+    expect(texts).toContain('infinity');
   });
 
   test('passes onStartWave callback to YourMixCard', () => {
@@ -162,7 +245,7 @@ describe('HomeScreen', () => {
     act(() => {
       renderer = TestRenderer.create(
         <HomeScreen
-          tracks={mockTracks}
+          genreMixes={[]}
           isPlaying={false}
           currentTrack={null}
           onStartWave={onStartWaveMock}
@@ -170,8 +253,7 @@ describe('HomeScreen', () => {
       );
     });
 
-    const root = renderer.root;
-    const card = root.findByType(YourMixCard);
+    const card = renderer.root.findByType(YourMixCard);
     act(() => {
       card.props.onPress();
     });
@@ -183,11 +265,7 @@ describe('HomeScreen', () => {
     let renderer;
     act(() => {
       renderer = TestRenderer.create(
-        <HomeScreen
-          tracks={mockTracks}
-          isPlaying={false}
-          currentTrack={null}
-        />,
+        <HomeScreen genreMixes={[]} isPlaying={false} currentTrack={null} />,
       );
     });
 
@@ -204,102 +282,31 @@ describe('HomeScreen', () => {
     }).not.toThrow();
   });
 
-  test('renders GenreMixesSection with "made for you" under YourMixCard', () => {
-    const mockGenreMixes = [
-      {
-        id: 'genre-rock',
-        genre: 'Rock',
-        title: 'Rock for you',
-        tracks: [{ id: 'tr-1', title: 'Rock Song', artist: 'Rocker' }],
-      },
-      {
-        id: 'genre-ambient',
-        genre: 'Ambient',
-        title: 'Ambient for you',
-        tracks: [{ id: 'tr-2', title: 'Space Wind', artist: 'Sky' }],
-      },
-    ];
-
-    let renderer;
-    act(() => {
-      renderer = TestRenderer.create(
-        <HomeScreen
-          tracks={mockTracks}
-          isPlaying={false}
-          currentTrack={null}
-          genreMixes={mockGenreMixes}
-        />,
-      );
-    });
-
-    const root = renderer.root;
-    const texts = root.findAllByType(Text).map((t) => t.props.children);
-
-    expect(texts).toContain('Genre Mixes');
-    expect(texts).toContain('made for you');
-    expect(texts).toContain('Rock Mix');
-    expect(texts).toContain('Ambient Mix');
-  });
-
   test('renders header dimming scrim with pointerEvents="none"', () => {
     let renderer;
     act(() => {
       renderer = TestRenderer.create(
-        <HomeScreen
-          tracks={mockTracks}
-          isPlaying={false}
-          currentTrack={null}
-        />,
+        <HomeScreen genreMixes={[]} isPlaying={false} currentTrack={null} />,
       );
     });
 
-    const root = renderer.root;
-    const scrim = root.findByProps({ testID: 'home-header-scrim' });
+    const scrim = renderer.root.findByProps({ testID: 'home-header-scrim' });
     expect(scrim).toBeTruthy();
     expect(scrim.props.pointerEvents).toBe('none');
   });
 
-  test('renders RecentlyListenedSection in header when history exists', () => {
-    useRecentlyListened.mockReturnValueOnce({
-      tracks: [
-        { id: 'rec-1', title: 'Recent Song 1', artist: 'Recent Artist 1' },
-      ],
-      isLoading: false,
-      refresh: jest.fn(),
-    });
-
-    let renderer;
-    act(() => {
-      renderer = TestRenderer.create(
-        <HomeScreen
-          tracks={mockTracks}
-          isPlaying={false}
-          currentTrack={null}
-        />,
-      );
-    });
-
-    const root = renderer.root;
-    const section = root.findByProps({ testID: 'recently-listened-section' });
-    expect(section).toBeTruthy();
-
-    const texts = root.findAllByType(Text).map((t) => t.props.children);
-    expect(texts).toContain('Recently listened');
-    expect(texts).toContain('Recent Song 1');
-
-    // Verify ordering in header: Section Header Tracks is rendered after Recently listened
-    const tracksHeader = texts.indexOf('Tracks');
-    const recentlyListenedIndex = texts.indexOf('Recently listened');
-    expect(recentlyListenedIndex).toBeLessThan(tracksHeader);
-  });
-
-  test('tapping RecentlyListened card calls onPlayTrack, ellipsis calls onPressEllipsis', () => {
+  test('tapping recently listened and vault cards calls onPlayTrack and onPressEllipsis', () => {
     const onPlayTrack = jest.fn();
     const onPressEllipsis = jest.fn();
 
-    const recentTrack = { id: 'rec-1', title: 'Recent Song 1', artist: 'Recent Artist 1' };
     useRecentlyListened.mockReturnValue({
-      tracks: [recentTrack],
+      history: [mockRecentTracks[0]],
+      tracks: [mockRecentTracks[0]],
+      isLoading: false,
+      refresh: jest.fn(),
+    });
+    useHomeVault.mockReturnValue({
+      tracks: [mockVaultTracks[0]],
       isLoading: false,
       refresh: jest.fn(),
     });
@@ -308,7 +315,7 @@ describe('HomeScreen', () => {
     act(() => {
       renderer = TestRenderer.create(
         <HomeScreen
-          tracks={mockTracks}
+          genreMixes={[]}
           isPlaying={false}
           currentTrack={null}
           onPlayTrack={onPlayTrack}
@@ -318,40 +325,145 @@ describe('HomeScreen', () => {
     });
 
     const root = renderer.root;
-    const card = root.findByProps({ testID: 'recently-listened-card-rec-1' });
     act(() => {
-      card.props.onPress();
+      root.findByProps({ testID: 'recently-listened-card-rec-1' }).props.onPress();
     });
-    expect(onPlayTrack).toHaveBeenCalledWith(recentTrack);
+    expect(onPlayTrack).toHaveBeenCalledWith(mockRecentTracks[0]);
 
-    const ellipsis = root.findByProps({ testID: 'recently-listened-ellipsis-rec-1' });
     act(() => {
-      ellipsis.props.onPress({ stopPropagation: jest.fn() });
+      root
+        .findByProps({ testID: 'recently-listened-ellipsis-rec-1' })
+        .props.onPress({ stopPropagation: jest.fn() });
     });
-    expect(onPressEllipsis).toHaveBeenCalledWith(recentTrack);
+    expect(onPressEllipsis).toHaveBeenCalledWith(mockRecentTracks[0]);
+
+    act(() => {
+      root.findByProps({ testID: 'from-the-vault-card-vault-1' }).props.onPress();
+    });
+    expect(onPlayTrack).toHaveBeenCalledWith(mockVaultTracks[0]);
+
+    act(() => {
+      root
+        .findByProps({ testID: 'from-the-vault-ellipsis-vault-1' })
+        .props.onPress({ stopPropagation: jest.fn() });
+    });
+    expect(onPressEllipsis).toHaveBeenCalledWith(mockVaultTracks[0]);
   });
 
-  test('pagination triggers onLoadMoreTracks when scrolling near end', () => {
-    const onLoadMoreTracks = jest.fn();
+  test('tapping pinned cards navigates to Favorites, Downloaded, and Bot Imports', () => {
+    const navigate = jest.fn();
+    const botTrack = { id: 'bot-1', title: 'Bot Song', artist: 'Bot Artist' };
+    usePinnedCollections.mockReturnValue({
+      favoritesCount: 10,
+      favoriteTracks: [],
+      offlineCount: 5,
+      botImportsCount: 1,
+      botImportTracks: [botTrack],
+      refreshBotImports: jest.fn(),
+    });
+
     let renderer;
     act(() => {
       renderer = TestRenderer.create(
         <HomeScreen
-          tracks={mockTracks}
+          genreMixes={[]}
+          navigation={{ navigate }}
           isPlaying={false}
           currentTrack={null}
-          hasMoreTracks={true}
-          isLoadingMoreTracks={false}
-          onLoadMoreTracks={onLoadMoreTracks}
         />,
       );
     });
 
     const root = renderer.root;
-    const flatList = root.findByType(FlatList);
     act(() => {
-      flatList.props.onEndReached();
+      root.findByProps({ testID: 'pinned-card-favorites' }).props.onPress();
     });
-    expect(onLoadMoreTracks).toHaveBeenCalledTimes(1);
+    expect(navigate).toHaveBeenCalledWith('Playlist', {
+      playlistId: 'favorites',
+      playlistName: 'Favorites',
+    });
+
+    act(() => {
+      root.findByProps({ testID: 'pinned-card-offline' }).props.onPress();
+    });
+    expect(navigate).toHaveBeenCalledWith('Downloaded');
+
+    act(() => {
+      root.findByProps({ testID: 'pinned-card-bot-imports' }).props.onPress();
+    });
+    expect(navigate).toHaveBeenCalledWith('Playlist', {
+      playlistId: 'bot-imports',
+      playlistName: 'Bot Imports',
+      tracks: [botTrack],
+      isReadOnly: true,
+    });
+  });
+
+  test('scroll visibility updates YourMixCard without re-rendering HomeScreen', () => {
+    let renderer;
+    act(() => {
+      renderer = TestRenderer.create(<HomeScreen genreMixes={[]} isVisible />);
+    });
+
+    const initialHookCalls = useRecentlyListened.mock.calls.length;
+    const scrollView = renderer.root.find(
+      (node) => typeof node.props.onScroll === 'function',
+    );
+    const heroWrapper = renderer.root.find(
+      (node) => typeof node.props.onLayout === 'function',
+    );
+
+    act(() => {
+      heroWrapper.props.onLayout({ nativeEvent: { layout: { height: 420 } } });
+    });
+
+    act(() => {
+      scrollView.props.onScroll({ nativeEvent: { contentOffset: { y: 500 } } });
+    });
+    expect(YourMixCard.mock.lastCall[0].isVisible).toBe(true);
+    expect(YourMixCard.mock.lastCall[0].paused).toBe(true);
+    expect(useRecentlyListened).toHaveBeenCalledTimes(initialHookCalls);
+
+    act(() => {
+      scrollView.props.onScroll({ nativeEvent: { contentOffset: { y: 100 } } });
+    });
+    expect(YourMixCard.mock.lastCall[0].isVisible).toBe(true);
+    expect(YourMixCard.mock.lastCall[0].paused).toBe(false);
+    expect(useRecentlyListened).toHaveBeenCalledTimes(initialHookCalls);
+    act(() => renderer.unmount());
+  });
+
+  test('keeps YourMixCard stable when mood ratings update without changing mood order', () => {
+    const catalog = {
+      families: [
+        { id: 'electronic', track_count: 10 },
+        { id: 'pop', track_count: 10 },
+      ],
+      styles: [{ id: 'synth', parent_id: 'electronic' }],
+      memberships: { '1': ['synth'] },
+    };
+    let renderer;
+    act(() => {
+      renderer = TestRenderer.create(
+        <HomeScreen
+          genreMixes={[]}
+          genreCatalog={catalog}
+          moodRatings={{ favorites: new Set(['1']), dislikes: new Set() }}
+        />,
+      );
+    });
+    const rendersAfterMount = YourMixCard.mock.calls.length;
+
+    act(() => {
+      renderer.update(
+        <HomeScreen
+          genreMixes={[]}
+          genreCatalog={catalog}
+          moodRatings={{ favorites: new Set(['1', '999']), dislikes: new Set() }}
+        />,
+      );
+    });
+    expect(YourMixCard).toHaveBeenCalledTimes(rendersAfterMount);
+    act(() => renderer.unmount());
   });
 });

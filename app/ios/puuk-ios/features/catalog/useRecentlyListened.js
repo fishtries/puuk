@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, useCallback } from 'react';
+import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { AppState } from 'react-native';
 import { useIsFocused } from '@react-navigation/native';
 import {
@@ -15,7 +15,11 @@ import {
   isNetworkError,
 } from '../../shared/api/api';
 import { syncStateManager } from '../../shared/sync/syncState';
+import { areTrackListsEqual } from '../../shared/api/homeSections';
 import { selectRecentlyListened } from './recentlyListenedSelection';
+
+const EMPTY_TRACKS = [];
+const extractUserId = (user) => (user ? (user.id ?? user.user_id ?? user) : null);
 
 export const ERROR_COOLDOWN_MS = 60 * 1000; // 60 seconds
 export const errorCooldowns = new Map(); // namespaceKey => timestamp
@@ -37,7 +41,7 @@ export function clearErrorCooldowns() {
  * @param {Object|null} [options.currentUser]
  * @param {string} [options.serverUrl]
  * @param {boolean} [options.isFocused]
- * @returns {{ tracks: Array<Object>, isLoading: boolean, refresh: Function }}
+ * @returns {{ history: Array<Object>, tracks: Array<Object>, isLoading: boolean, refresh: Function }}
  */
 export function useRecentlyListened(options = {}) {
   const { currentUser: propUser, serverUrl: propServerUrl } = options;
@@ -55,27 +59,27 @@ export function useRecentlyListened(options = {}) {
       ? Boolean(options.isFocused)
       : Boolean(navFocused);
 
-  const [authUser, setAuthUser] = useState(() =>
-    propUser !== undefined ? propUser : getCachedUser(),
+  const [userId, setUserId] = useState(() =>
+    extractUserId(propUser !== undefined ? propUser : getCachedUser()),
   );
   useEffect(() => {
     if (propUser !== undefined) {
-      setAuthUser(propUser);
+      setUserId(extractUserId(propUser));
     }
   }, [propUser]);
 
   useEffect(() => {
     const unsub = addAuthListener((user) => {
-      setAuthUser(user);
+      setUserId(extractUserId(user));
     });
     return unsub;
   }, []);
 
-  const userId = authUser
-    ? (authUser.id ?? authUser.user_id ?? authUser)
-    : null;
-
-  const [tracks, setTracks] = useState([]);
+  const [history, setHistory] = useState(EMPTY_TRACKS);
+  const updateHistory = useCallback((next) => {
+    setHistory((prev) => (areTrackListsEqual(prev, next) ? prev : next));
+  }, []);
+  const tracks = useMemo(() => selectRecentlyListened(history, 20), [history]);
   const [isLoading, setIsLoading] = useState(false);
 
   const tracksRef = useRef(tracks);
@@ -88,7 +92,7 @@ export function useRecentlyListened(options = {}) {
   const loadData = useCallback(
     async (isForced = false) => {
       if (!userId) {
-        setTracks([]);
+        updateHistory(EMPTY_TRACKS);
         setIsLoading(false);
         return;
       }
@@ -120,7 +124,7 @@ export function useRecentlyListened(options = {}) {
           if (abortController.signal.aborted) return;
           if (cached && Array.isArray(cached.data)) {
             const normalized = normalizeHistoryTracks(cached.data, serverUrl);
-            setTracks(selectRecentlyListened(normalized, 20));
+            updateHistory(normalized);
           }
         } catch {
           // ignore in cooldown
@@ -167,14 +171,14 @@ export function useRecentlyListened(options = {}) {
           onCachedData: (cachedList) => {
             if (abortController.signal.aborted) return;
             if (Array.isArray(cachedList) && cachedList.length > 0) {
-              setTracks(selectRecentlyListened(cachedList, 20));
+              updateHistory(cachedList);
               setIsLoading(false);
             }
           },
           onFreshData: (freshList) => {
             if (abortController.signal.aborted) return;
             errorCooldowns.delete(namespaceKey);
-            setTracks(selectRecentlyListened(freshList, 20));
+            updateHistory(freshList);
             setIsLoading(false);
           },
         });
@@ -198,7 +202,7 @@ export function useRecentlyListened(options = {}) {
         }
 
         if (Array.isArray(res.data)) {
-          setTracks(selectRecentlyListened(res.data, 20));
+          updateHistory(res.data);
         }
       } catch (err) {
         if (err?.name === 'AbortError') {
@@ -222,7 +226,7 @@ export function useRecentlyListened(options = {}) {
         }
       }
     },
-    [userId, serverUrl],
+    [userId, serverUrl, updateHistory],
   );
 
   // Account switch / logout effect
@@ -232,8 +236,8 @@ export function useRecentlyListened(options = {}) {
       if (activeAbortRef.current) {
         activeAbortRef.current.abort();
       }
-      setTracks([]);
-      tracksRef.current = [];
+      updateHistory(EMPTY_TRACKS);
+      tracksRef.current = EMPTY_TRACKS;
       prevUserNamespaceRef.current = userNamespace;
 
       if (!userId) {
@@ -245,7 +249,7 @@ export function useRecentlyListened(options = {}) {
         loadData();
       }
     }
-  }, [userId, serverUrl, isFocused, loadData]);
+  }, [userId, serverUrl, isFocused, loadData, updateHistory]);
 
   // Focus effect: check TTL when screen becomes focused
   useEffect(() => {
@@ -287,6 +291,7 @@ export function useRecentlyListened(options = {}) {
   }, [loadData]);
 
   return {
+    history,
     tracks,
     isLoading,
     refresh,

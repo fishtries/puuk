@@ -42,6 +42,7 @@ import {
   getRatingOverlay,
   getLocalDislikeIds,
   overlayDislikeIds,
+  overlayFavoriteIds,
   startOutboxSync,
 } from '../offline/outbox/runtime';
 import {
@@ -227,6 +228,7 @@ export default function usePlayerController({ setTracks }) {
   const translate = useTranslation();
   const ratingOverlayRef = useRef(new Map());
   const favoriteIdsRef = useRef(null);
+  const [favoriteIds, setFavoriteIds] = useState(null);
   const [getRowLike, setRowLikeReader] = useState(() => readTrackLike);
   const serverDislikeIdsRef = useRef(new Set());
   const projectRating = useCallback((track) => {
@@ -2387,6 +2389,7 @@ export default function usePlayerController({ setTracks }) {
     const favorites = favoriteIdsRef.current;
     const overlay = new Map(ratingOverlayRef.current);
     setRowLikeReader(() => (track, fallback) => trackIsLiked(track, favorites, overlay, fallback));
+    setFavoriteIds(overlayFavoriteIds(favorites, overlay.values()));
     const dislikes = overlayDislikeIds(
       serverDislikeIdsRef.current, ratingOverlayRef.current.values(),
     );
@@ -2410,6 +2413,7 @@ export default function usePlayerController({ setTracks }) {
     if (type === 'closed' || type === 'opened') {
       ratingOverlayRef.current.clear();
       favoriteIdsRef.current = null;
+      setFavoriteIds(null);
       setRowLikeReader(() => readTrackLike);
       serverDislikeIdsRef.current = new Set();
       ratingWritesRef.current.clear();
@@ -2818,6 +2822,7 @@ export default function usePlayerController({ setTracks }) {
     handleToggleLike,
     playerIsLiked: optimisticLikes.get(String(getTrackId(currentTrack))) ?? !!currentTrack?.is_liked,
     getRowLike,
+    favoriteIds,
     handleToggleDislike,
     dislikeIds,
     dislikePending,

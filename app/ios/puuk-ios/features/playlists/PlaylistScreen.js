@@ -103,21 +103,31 @@ export default function PlaylistScreen({
     isReadOnly,
   } = route?.params || {};
   const isFavorites = playlistId === 'favorites';
+  const isBotImports = playlistId === 'bot-imports';
+  const isPinnedCollection = isFavorites || isBotImports;
   const favoritesCover = useCollectionCover('favorites');
+  const importsCover = useCollectionCover('imports');
   const hasInitialTracks =
     Array.isArray(initialTracks) && initialTracks.length > 0;
-  const isCustomOrReadOnly = Boolean(isReadOnly || hasInitialTracks);
+  const isCustomOrReadOnly = Boolean(isReadOnly || isBotImports || hasInitialTracks);
   const isRegularPlaylist = !isFavorites && !isCustomOrReadOnly;
   const [playlistDetails, setPlaylistDetails] = useState(null);
   const details = playlistDetails?.playlistId === playlistId ? playlistDetails : null;
-  const playlistName = isFavorites ? translate('favorites')
-    : genreMix ? formatMixTitle(genreMix, translate) : details?.name ?? suppliedPlaylistName;
+  const playlistName = isFavorites
+    ? translate('favorites')
+    : isBotImports
+    ? translate('botImportsTitle')
+    : genreMix
+    ? formatMixTitle(genreMix, translate)
+    : details?.name ?? suppliedPlaylistName;
   const customSubtitle = genreMix ? translate('madeForYou') : suppliedSubtitle;
   const [tracks, setTracks] = useState(hasInitialTracks ? initialTracks : []);
   const [isLoading, setIsLoading] = useState(!hasInitialTracks);
   const coverTrack = tracks[0];
   const coverSource = isFavorites
     ? favoritesCover
+    : isBotImports
+    ? importsCover
     : customCoverArt || ((isRegularPlaylist || hasInitialTracks) && coverTrack?.coverArt);
   const [coverColor] = useTrackCoverColors(
     isRegularPlaylist && coverSource && coverSource === coverTrack?.coverArt ? coverTrack : null,
@@ -338,6 +348,23 @@ export default function PlaylistScreen({
         if (!canUpdate()) return;
         remoteFavorites.current = { session: offlineSession, tracks: data };
         showTracks(projected);
+      } else if (isBotImports) {
+        const response = await authFetch('/api/bot-imports', { signal, retry: 0 });
+        if (response.status === 404) {
+          if (!signal.aborted && revision === snapshotRevision.current) {
+            setTracks([]);
+          }
+          return;
+        }
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const data = await response.json();
+        if (signal.aborted || revision !== snapshotRevision.current) return;
+        const raw = Array.isArray(data?.tracks) ? data.tracks : [];
+        setTracks(
+          raw
+            .map((t) => normalizeTrack(t, { serverUrl: SERVER_URL }))
+            .filter(Boolean),
+        );
       } else {
         const saved = offlineSession
           ? await readCollection(offlineSession, collectionKey).catch(
@@ -496,7 +523,7 @@ export default function PlaylistScreen({
         track={item}
         index={index}
         isFavorites={isFavorites}
-        alignActions={isFavorites || isRegularPlaylist}
+        alignActions={isPinnedCollection || isRegularPlaylist}
         onPlay={playAtIndex}
         onAddToPlaylist={onAddToPlaylist}
         onEditTrack={onEditTrack}
@@ -505,6 +532,7 @@ export default function PlaylistScreen({
     ),
     [
       isFavorites,
+      isPinnedCollection,
       isRegularPlaylist,
       playAtIndex,
       onAddToPlaylist,
@@ -512,7 +540,7 @@ export default function PlaylistScreen({
       removeTrack,
     ],
   );
-  const coverStyle = isFavorites ? styles.favoritesCover : styles.coverImage;
+  const coverStyle = isPinnedCollection ? styles.favoritesCover : styles.coverImage;
   const cover = coverSource ? (
     <CoverImage source={coverSource} version={coverSource === coverTrack?.coverArt ? coverTrack.cover_version : undefined} style={coverStyle} />
   ) : (
@@ -531,7 +559,7 @@ export default function PlaylistScreen({
       trackCount={tracks.length}
       onPlay={() => playAtIndex(0)}
       onShuffle={() => onPlayTrackList(tracks, 0, { shuffle: true })}
-      onDownload={() => updateDownload()}
+      onDownload={isBotImports ? undefined : () => updateDownload()}
       downloadReady={downloadReady}
       downloadPending={downloadPending}
       downloadDisabled={downloadDisabled}
@@ -547,7 +575,7 @@ export default function PlaylistScreen({
       {isRegularPlaylist && (
         <CollectionCoverGradient color={coverColor} testID="playlist-cover-gradient" />
       )}
-      <View style={[styles.header, isFavorites && styles.inset, isRegularPlaylist && styles.regularTopBar]}>
+      <View style={[styles.header, isPinnedCollection && styles.inset, isRegularPlaylist && styles.regularTopBar]}>
         <TouchableOpacity
           onPress={() => navigation.goBack()}
           style={isRegularPlaylist ? styles.regularBackButton : styles.backButton}
@@ -556,7 +584,7 @@ export default function PlaylistScreen({
         >
           <Ionicons name="chevron-back" size={28} color="#fff" />
         </TouchableOpacity>
-        {((!isFavorites && !isRegularPlaylist) || isLoading) && (
+        {((!isPinnedCollection && !isRegularPlaylist) || isLoading) && (
           <Text style={styles.headerTitle} numberOfLines={1}>
             {playlistName}
           </Text>
@@ -575,7 +603,7 @@ export default function PlaylistScreen({
           data={tracks}
           keyExtractor={trackKey}
           contentContainerStyle={styles.listContent}
-          ListHeaderComponent={isFavorites ? (
+          ListHeaderComponent={isPinnedCollection ? (
             <View style={[styles.favoritesHeader, styles.inset]}>
               <View style={styles.favoritesOverview}>
                 {cover}
@@ -604,6 +632,8 @@ export default function PlaylistScreen({
               <Text style={styles.emptyStateText}>
                 {isFavorites
                   ? translate('noFavorites')
+                  : isBotImports
+                  ? translate('noBotImports')
                   : translate('emptyPlaylist')}
               </Text>
             </View>

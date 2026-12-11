@@ -12,6 +12,10 @@ const artwork = {
     original: require('../../assets/downloads-cover.jpg'),
     indexed: () => require('../../assets/downloads-indexed.json'),
   },
+  imports: {
+    original: require('../../assets/imports-cover.jpg'),
+    indexed: () => require('../../assets/imports-indexed.json'),
+  },
 };
 const peach = '#FFDAB9';
 const [peachHue, peachSaturation] = convert.hex.hsv.raw(peach);
