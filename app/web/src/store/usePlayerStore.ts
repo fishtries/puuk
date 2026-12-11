@@ -1010,5 +1010,36 @@ export const usePlayerStore = create<PlayerStoreState>((set, get) => {
         };
       });
     },
+
+    replaceTrackInStore: (trackId: string, updatedTrack: Track) => {
+      invalidateAudioTicket(trackId);
+      const isCurrent = get().currentTrack?.id === trackId;
+      const shouldReplay = isCurrent && desiredPlaying && !exhausted;
+
+      get().updateTrackInStore(trackId, updatedTrack);
+
+      if (!isCurrent) return;
+      ++audioLoadGeneration;
+      clearStall();
+      if (episode) {
+        episode.controller.abort();
+        episode = null;
+      }
+      source = null;
+      exhausted = false;
+      audioEngine.stop();
+
+      const current = get().currentTrack;
+      if (!current) return;
+
+      if (shouldReplay) {
+        set({ currentTime: 0, duration: current.duration || 0, status: 'loading' });
+        void runAudio(current, 0);
+      } else {
+        desiredPlaying = false;
+        set({ currentTime: 0, duration: current.duration || 0, status: 'idle' });
+      }
+      void get().fetchLyrics(trackId);
+    },
   };
 });

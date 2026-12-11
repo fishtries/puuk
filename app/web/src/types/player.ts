@@ -88,6 +88,7 @@ export interface PlayerStoreState {
   loadHistory: () => Promise<void>;
   resetUserData: () => void;
   updateTrackInStore: (trackId: string, updatedTrack: Partial<Track>) => void;
+  replaceTrackInStore: (trackId: string, updatedTrack: Track) => void;
   toggleLoudnessNormalization: () => void;
   setLoudnessNormalizationEnabled: (enabled: boolean) => void;
   refreshTrackLoudness: (trackId: string) => Promise<void>;

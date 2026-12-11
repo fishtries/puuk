@@ -1,4 +1,10 @@
-import { apiClient } from './client.ts';
+import {
+  apiClient,
+  ApiRequestError,
+  assertApiSessionCurrent,
+  authorizedFetch,
+  captureApiSession,
+} from './client.ts';
 import type {
   Album,
   AlbumDetail,
@@ -260,5 +266,92 @@ export async function deleteTrack(trackId: string): Promise<TrackDeletionResult>
   return apiClient<TrackDeletionResult>(`/api/tracks/${trackId}`, {
     method: 'DELETE',
   });
+}
+
+export interface ReplaceTrackAudioOptions {
+  file?: File;
+  url?: string;
+  metadataMode?: 'keep' | 'from_audio';
+  signal?: AbortSignal;
+}
+
+const REPLACE_ERROR_MESSAGES: Record<string, string> = {
+  invalid_replace_source: 'Укажите файл или ссылку для замены трека',
+  invalid_metadata_mode: 'Выбран некорректный режим метаданных',
+  track_not_found: 'Трек не найден в библиотеке',
+  empty_file: 'Выбран пустой аудиофайл',
+  entity_too_large: 'Файл слишком большой (максимум 500 МБ)',
+  invalid_audio: 'Неподдерживаемый или повреждённый аудиофайл',
+  invalid_link: 'Укажите корректную HTTP/HTTPS-ссылку',
+  link_not_single_track: 'Для замены нужна ссылка на один трек, а не на альбом или плейлист',
+  unsupported_link: 'Поддерживаются ссылки YouTube, Spotify, SoundCloud, VK Музыки и прямые аудиофайлы',
+  forbidden_link: 'Ссылка ведёт на недопустимый сетевой адрес',
+  download_rejected: 'Площадка отклонила или не отдала эту запись',
+  download_temporary_error: 'Площадка временно недоступна, попробуйте позже',
+  download_timeout: 'Превышено время ожидания загрузки по ссылке',
+  download_failed: 'Не удалось скачать аудио по ссылке',
+  link_downloader_unavailable: 'Загрузка по ссылке временно недоступна на сервере',
+  delivery_busy: 'Сервер занят доставкой трека, попробуйте через секунду',
+};
+
+export class TrackReplaceError extends ApiRequestError {
+  constructor(status: number, message: string) {
+    super(status);
+    this.message = message;
+  }
+}
+
+export async function replaceTrackAudio(
+  trackId: string,
+  options: ReplaceTrackAudioOptions,
+): Promise<Track> {
+  const session = captureApiSession();
+  const metadataMode = options.metadataMode ?? 'keep';
+  let body: FormData | string;
+  const headers: Record<string, string> = {};
+
+  if (options.file) {
+    const form = new FormData();
+    form.append('file', options.file);
+    form.append('metadata_mode', metadataMode);
+    body = form;
+  } else {
+    headers['Content-Type'] = 'application/json';
+    body = JSON.stringify({
+      url: (options.url ?? '').trim(),
+      metadata_mode: metadataMode,
+    });
+  }
+
+  const response = await authorizedFetch(`/api/tracks/${encodeURIComponent(trackId)}/replace`, {
+    method: 'POST',
+    headers,
+    body,
+    signal: options.signal,
+  });
+  assertApiSessionCurrent(session);
+
+  if (!response.ok) {
+    const payload = await response.json().catch(() => null);
+    assertApiSessionCurrent(session);
+    const code = typeof payload?.detail === 'object' && payload?.detail ? String(payload.detail.code || '') : '';
+    const mapped =
+      REPLACE_ERROR_MESSAGES[code] ??
+      (response.status === 403
+        ? 'Недостаточно прав для замены этого трека'
+        : response.status === 401
+          ? 'Требуется вход'
+          : response.status === 413
+            ? REPLACE_ERROR_MESSAGES.entity_too_large
+            : `Не удалось заменить трек (${response.status})`);
+    throw new TrackReplaceError(response.status, mapped);
+  }
+
+  const data = (await response.json()) as { track?: Track };
+  assertApiSessionCurrent(session);
+  if (!data?.track) {
+    throw new TrackReplaceError(500, 'Сервер вернул некорректный ответ');
+  }
+  return data.track;
 }
 

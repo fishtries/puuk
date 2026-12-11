@@ -6,12 +6,13 @@ import {
   Image as ImageIcon,
   FileText,
   SlidersHorizontal,
+  FileAudio,
   Check,
   AlertCircle,
   Loader2,
   Trash2,
 } from 'lucide-react';
-import { useTagEditorStore } from '../../store/useTagEditorStore';
+import { useTagEditorStore, type TagEditorTab } from '../../store/useTagEditorStore';
 import { ConfirmDeleteModal } from '../playlists/ConfirmDeleteModal';
 import styles from './TagEditorModal.module.css';
 import { useTagEditorForm } from './useTagEditorForm';
@@ -19,9 +20,18 @@ import { TagsTab } from './TagsTab';
 import { CoverTab } from './CoverTab';
 import { LyricsTab } from './LyricsTab';
 import { SpecsTab } from './SpecsTab';
+import { ReplaceTab } from './ReplaceTab';
 
-function TagEditorForm({ initialTrack, onClose }: { initialTrack: import('../../types/track').Track; onClose: () => void }) {
-  const form = useTagEditorForm(initialTrack, onClose);
+function TagEditorForm({
+  initialTrack,
+  initialTab,
+  onClose,
+}: {
+  initialTrack: import('../../types/track').Track;
+  initialTab: TagEditorTab;
+  onClose: () => void;
+}) {
+  const form = useTagEditorForm(initialTrack, onClose, initialTab);
   const { activeTab, setActiveTab, currentTrackData } = form;
 
   return (
@@ -87,9 +97,20 @@ function TagEditorForm({ initialTrack, onClose }: { initialTrack: import('../../
           type="button"
           className={`${styles.tabBtn} ${activeTab === 'specs' ? styles.activeTabBtn : ''}`}
           onClick={() => setActiveTab('specs')}
+          disabled={form.isReplacing}
         >
           <SlidersHorizontal size={15} />
           <span>Свойства</span>
+        </button>
+
+        <button
+          type="button"
+          className={`${styles.tabBtn} ${activeTab === 'replace' ? styles.activeTabBtn : ''}`}
+          onClick={() => setActiveTab('replace')}
+          disabled={form.isReplacing}
+        >
+          <FileAudio size={15} />
+          <span>Замена</span>
         </button>
       </div>
 
@@ -99,6 +120,7 @@ function TagEditorForm({ initialTrack, onClose }: { initialTrack: import('../../
         {activeTab === 'cover' && <CoverTab form={form} />}
         {activeTab === 'lyrics' && <LyricsTab form={form} />}
         {activeTab === 'specs' && <SpecsTab form={form} />}
+        {activeTab === 'replace' && <ReplaceTab form={form} />}
       </div>
 
       {/* Footer */}
@@ -115,7 +137,7 @@ function TagEditorForm({ initialTrack, onClose }: { initialTrack: import('../../
             type="button"
             className={styles.deleteBtn}
             onClick={() => form.setIsDeleteConfirmOpen(true)}
-            disabled={form.isSaving || form.isResyncing || form.isDeleting}
+            disabled={form.isSaving || form.isResyncing || form.isDeleting || form.isReplacing}
             aria-label="Удалить трек из библиотеки"
           >
             <Trash2 size={15} />
@@ -128,19 +150,26 @@ function TagEditorForm({ initialTrack, onClose }: { initialTrack: import('../../
             Отмена
           </button>
 
-          <button type="button" className={styles.saveBtn} onClick={form.handleSave} disabled={form.isSaving}>
-            {form.isSaving ? (
-              <>
-                <Loader2 size={15} className={styles.spinner} />
-                <span>Сохранение...</span>
-              </>
-            ) : (
-              <>
-                <Check size={15} />
-                <span>Сохранить изменения</span>
-              </>
-            )}
-          </button>
+          {activeTab !== 'replace' && (
+            <button
+              type="button"
+              className={styles.saveBtn}
+              onClick={form.handleSave}
+              disabled={form.isSaving || form.isReplacing}
+            >
+              {form.isSaving ? (
+                <>
+                  <Loader2 size={15} className={styles.spinner} />
+                  <span>Сохранение...</span>
+                </>
+              ) : (
+                <>
+                  <Check size={15} />
+                  <span>Сохранить изменения</span>
+                </>
+              )}
+            </button>
+          )}
         </div>
       </div>
 
@@ -160,6 +189,7 @@ function TagEditorForm({ initialTrack, onClose }: { initialTrack: import('../../
 export const TagEditorModal: React.FC = () => {
   const isOpen = useTagEditorStore((state) => state.isOpen);
   const track = useTagEditorStore((state) => state.track);
+  const initialTab = useTagEditorStore((state) => state.initialTab);
   const closeTagEditor = useTagEditorStore((state) => state.closeTagEditor);
 
   useEffect(() => {
@@ -178,7 +208,7 @@ export const TagEditorModal: React.FC = () => {
   return (
     <AnimatePresence>
       <div className={styles.backdrop} onClick={closeTagEditor}>
-        <TagEditorForm key={track.id} initialTrack={track} onClose={closeTagEditor} />
+        <TagEditorForm key={`${track.id}-${initialTab}`} initialTrack={track} initialTab={initialTab} onClose={closeTagEditor} />
       </div>
     </AnimatePresence>
   );

@@ -110,6 +110,7 @@ export function TrackCard({
   const menuActions: TrackAction[] = [
     ...quick.slice(1).reverse(),
     { label: 'Редактировать теги ID3', run: () => useTagEditorStore.getState().openTagEditor(track) },
+    { label: 'Заменить трек', run: () => useTagEditorStore.getState().openTagEditor(track, 'replace') },
     ...extraActions,
   ];
   const full = quick.length * actionWidth;
