@@ -163,7 +163,7 @@ export default function useDownloaded(enabled = true, { includeStorageStatus = t
         index = null;
         snapshot = null;
         pending = null;
-        setData(null);
+        setData((prev) => (owner && prev && prev.session === owner ? prev : null));
       }
       if (!owner) return;
       const changes = pending ?? pendingChanges();

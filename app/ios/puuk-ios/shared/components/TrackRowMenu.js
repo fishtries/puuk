@@ -1,6 +1,6 @@
 import { useTranslation } from '../localization/useLanguage';
 import { musicLabel } from '../localization/musicLabel';
-import React, { createContext, useContext } from 'react';
+import React, { createContext, useCallback, useContext, useMemo } from 'react';
 import { Platform, TouchableOpacity } from 'react-native';
 import EntityPreviewMenu, { hasNativePreviewMenu } from './EntityPreviewMenu';
 import {
@@ -31,84 +31,124 @@ export default function TrackRowMenu({
 }) {
   const translate = useTranslation();
   const handlers = useContext(TrackMenuContext);
-  if (
-    Platform.OS !== 'ios' ||
-    (!handlers && !actions) ||
-    actions?.length === 0
-  ) {
-    return <Row {...rowProps} />;
-  }
+  const enabled =
+    Platform.OS === 'ios' &&
+    Boolean(handlers || actions) &&
+    actions?.length !== 0;
 
-  const openFallback =
-    onOpenFallback ??
-    (handlers?.onOpenFallback && (() => handlers.onOpenFallback(track)));
+  const artists = useMemo(() => {
+    if (!enabled) return [];
+    return getSelectableArtists({
+      artists: normalizeCredits(track.artists, track.artist_id, track.artist),
+    });
+  }, [enabled, track.artists, track.artist_id, track.artist]);
 
-  const trackActions =
-    actions ??
-    [
-      SHARE_LINKS_ENABLED && {
-        id: 'share',
-        title: translate('share'),
-        image: 'square.and.arrow.up',
-      },
-      {
-        id: 'play_next',
-        title: translate('playNext'),
-        image: 'text.line.first.and.arrowtriangle.forward',
-      },
-      {
-        id: 'add_to_playlist',
-        title: translate('addToPlaylist'),
-        image: 'add-to-playlist',
-      },
-      { id: 'edit_track', title: translate('editTrack'), image: 'pencil' },
-    ].filter(Boolean);
+  const hasArtistPress = Boolean(handlers?.onArtistPress);
+  const hasAlbumPress = Boolean(handlers?.onAlbumPress);
 
-  const artists = getSelectableArtists({
-    artists: normalizeCredits(track.artists, track.artist_id, track.artist),
-  });
-  const artistActions = handlers?.onArtistPress
-    ? artists.map((artist) => ({
-        id: `artist:${artist.id}`,
-        title: artist.name,
-      }))
-    : [];
-  const albumAction = track.album_id &&
-    handlers?.onAlbumPress && {
-      id: 'album',
-      title: translate('goToAlbum'),
-      subtitle: musicLabel(track.album, translate) || undefined,
-      image: 'square.stack',
+  const menuActions = useMemo(() => {
+    if (!enabled) return null;
+    const trackActions =
+      actions ??
+      [
+        SHARE_LINKS_ENABLED && {
+          id: 'share',
+          title: translate('share'),
+          image: 'square.and.arrow.up',
+        },
+        {
+          id: 'play_next',
+          title: translate('playNext'),
+          image: 'text.line.first.and.arrowtriangle.forward',
+        },
+        {
+          id: 'add_to_playlist',
+          title: translate('addToPlaylist'),
+          image: 'add-to-playlist',
+        },
+        { id: 'edit_track', title: translate('editTrack'), image: 'pencil' },
+      ].filter(Boolean);
+
+    const artistActions = hasArtistPress
+      ? artists.map((artist) => ({
+          id: `artist:${artist.id}`,
+          title: artist.name,
+        }))
+      : [];
+    const albumAction = track.album_id &&
+      hasAlbumPress && {
+        id: 'album',
+        title: translate('goToAlbum'),
+        subtitle: musicLabel(track.album, translate) || undefined,
+        image: 'square.stack',
+      };
+    const artistAction = artistActions.length > 0 && {
+      id: artistActions.length === 1 ? artistActions[0].id : 'artists',
+      title: translate('goToArtist'),
+      image: 'go-to-artist-singing',
+      ...(artistActions.length > 1 ? { subactions: artistActions } : {}),
     };
-  const artistAction = artistActions.length > 0 && {
-    id: artistActions.length === 1 ? artistActions[0].id : 'artists',
-    title: translate('goToArtist'),
-    image: 'go-to-artist-singing',
-    ...(artistActions.length > 1 ? { subactions: artistActions } : {}),
-  };
-  const menuActions = [
-    ...trackActions,
-    ...[albumAction, artistAction].filter(Boolean),
-  ];
+    return [
+      ...trackActions,
+      ...[albumAction, artistAction].filter(Boolean),
+    ];
+  }, [
+    enabled,
+    actions,
+    SHARE_LINKS_ENABLED,
+    translate,
+    hasArtistPress,
+    hasAlbumPress,
+    artists,
+    track.album_id,
+    track.album,
+  ]);
 
-  const selectAction = (event) => {
-    if (event === 'album') return handlers?.onAlbumPress?.(track.album_id);
-    const artist = artists.find(({ id }) => event === `artist:${id}`);
-    if (artist) return handlers?.onArtistPress?.(artist.id);
-    if (onSelect) return onSelect(event);
-    if (event === 'share') return presentShareEntity(track, 'track');
-    if (event === 'play_next') return handlers?.onPlayNext?.(track);
-    if (event === 'add_to_playlist') return handlers?.onAddToPlaylist?.(track);
-    if (event === 'edit_track') return handlers?.onEditTrack?.(track);
-  };
+  const preview = useMemo(() => {
+    if (!enabled) return null;
+    return {
+      title: musicLabel(track.title, translate) || translate('unknownTrack'),
+      subtitle:
+        musicLabel(track.artist, translate) ||
+        artists.map(({ name }) => name).join(', '),
+      detail: musicLabel(previewAlbumTitle || track.album, translate),
+      symbol: 'music.note',
+    };
+  }, [enabled, track.title, track.artist, track.album, previewAlbumTitle, artists, translate]);
 
-  let dragUrl;
-  if (SHARE_LINKS_ENABLED) {
+  const dragUrl = useMemo(() => {
+    if (!enabled || !SHARE_LINKS_ENABLED) return undefined;
     try {
-      dragUrl = formatTrackShareUrl(track);
+      return formatTrackShareUrl(track);
     } catch {
       // Some local tracks have no shareable catalog ID.
+      return undefined;
     }
+  }, [enabled, SHARE_LINKS_ENABLED, track]);
+
+  const fallbackHandler = handlers?.onOpenFallback;
+  const openFallback = useMemo(() => {
+    if (!enabled) return undefined;
+    if (onOpenFallback) return onOpenFallback;
+    return fallbackHandler ? () => fallbackHandler(track) : undefined;
+  }, [enabled, onOpenFallback, fallbackHandler, track]);
+
+  const selectAction = useCallback(
+    (event) => {
+      if (event === 'album') return handlers?.onAlbumPress?.(track.album_id);
+      const artist = artists.find(({ id }) => event === `artist:${id}`);
+      if (artist) return handlers?.onArtistPress?.(artist.id);
+      if (onSelect) return onSelect(event);
+      if (event === 'share') return presentShareEntity(track, 'track');
+      if (event === 'play_next') return handlers?.onPlayNext?.(track);
+      if (event === 'add_to_playlist') return handlers?.onAddToPlaylist?.(track);
+      if (event === 'edit_track') return handlers?.onEditTrack?.(track);
+    },
+    [handlers, track, artists, onSelect],
+  );
+
+  if (!enabled) {
+    return <Row {...rowProps} />;
   }
 
   return (
@@ -117,12 +157,7 @@ export default function TrackRowMenu({
       menuStyle={menuStyle}
       {...rowProps}
       actions={menuActions}
-      preview={{
-        title: musicLabel(track.title, translate) || translate('unknownTrack'),
-        subtitle: musicLabel(track.artist, translate) || artists.map(({ name }) => name).join(', '),
-        detail: musicLabel(previewAlbumTitle || track.album, translate),
-        symbol: 'music.note',
-      }}
+      preview={preview}
       previewArtwork={previewArtwork}
       trackMenu
       accessibilityActionName="track_actions"

@@ -1,4 +1,4 @@
-import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { authFetch, SERVER_URL } from '../../shared/api/api';
 import { setCachedCatalog } from '../../shared/api/apiCache';
 import { areTrackIdsEqual, getTrackId } from '../../shared/domain/trackAdapter';
@@ -35,7 +35,7 @@ export function LibraryListeningProvider({ userId, children }) {
     if (updated !== favoritesRef.current) setFavorites(updated);
   }), [setFavorites, userId]);
 
-  const toggleFavorite = async (track) => {
+  const toggleFavorite = useCallback(async (track) => {
     const id = getTrackId(track);
     if (userId == null || id == null || pending.current.has(String(id))) return;
     const liked = favoritesRef.current.some((item) => areTrackIdsEqual(item, track));
@@ -66,10 +66,15 @@ export function LibraryListeningProvider({ userId, children }) {
     } finally {
       pending.current.delete(String(id));
     }
-  };
+  }, [setFavorites, userId]);
+
+  const contextValue = useMemo(
+    () => ({ favorites, setFavorites, history, setHistory, toggleFavorite }),
+    [favorites, setFavorites, history, toggleFavorite],
+  );
 
   return (
-    <LibraryListeningContext.Provider value={{ favorites, setFavorites, history, setHistory, toggleFavorite }}>
+    <LibraryListeningContext.Provider value={contextValue}>
       {children}
     </LibraryListeningContext.Provider>
   );

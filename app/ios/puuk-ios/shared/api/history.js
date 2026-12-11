@@ -15,9 +15,12 @@ export const RECENTLY_LISTENED_TTL_MS = 60 * 60 * 1000; // 1 hour
  */
 export function normalizeHistoryTracks(rawTracks, serverUrl) {
   if (!Array.isArray(rawTracks)) return [];
-  return rawTracks
-    .map((item) => normalizeTrack(item, { serverUrl }))
-    .filter(Boolean);
+  const normalized = [];
+  for (let i = 0; i < rawTracks.length; i++) {
+    const item = normalizeTrack(rawTracks[i], { serverUrl });
+    if (item) normalized.push(item);
+  }
+  return normalized;
 }
 
 /**
@@ -40,7 +43,14 @@ export async function fetchRecentlyListened(options = {}) {
   const serverUrl = options.serverUrl || SERVER_URL || '';
   const endpoint = '/api/history?limit=100';
 
-  const mapNormalized = (data) => normalizeHistoryTracks(data, serverUrl);
+  let lastRaw;
+  let lastMapped;
+  const mapNormalized = (data) => {
+    if (data === lastRaw) return lastMapped;
+    lastRaw = data;
+    lastMapped = normalizeHistoryTracks(data, serverUrl);
+    return lastMapped;
+  };
 
   const result = await fetchCatalogWithCache(endpoint, {
     key: RECENTLY_LISTENED_CACHE_KEY,

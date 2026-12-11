@@ -1,5 +1,5 @@
 import { useTranslation } from '../localization/useLanguage';
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import { Image, View, StyleSheet, PixelRatio } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { getOfflineCoverUri } from '../../offline/artwork';
@@ -50,7 +50,24 @@ function parseCoverUri(rawUri) {
   } catch { return null; }
 }
 
-export const isServerCoverUri = (uri) => parseCoverUri(uri)?.origin === new URL(SERVER_URL).origin;
+let cachedServerUrlForOrigin = null;
+let cachedServerOrigin = null;
+function getServerOrigin() {
+  if (cachedServerUrlForOrigin !== SERVER_URL) {
+    cachedServerUrlForOrigin = SERVER_URL;
+    try {
+      cachedServerOrigin = new URL(SERVER_URL).origin;
+    } catch {
+      cachedServerOrigin = null;
+    }
+  }
+  return cachedServerOrigin;
+}
+
+export const isServerCoverUri = (uri) => {
+  const parsed = parseCoverUri(uri);
+  return Boolean(parsed && parsed.origin === getServerOrigin());
+};
 
 export const isServerMediaUri = isServerCoverUri;
 
@@ -92,11 +109,7 @@ export function NeutralPlaceholder({
   );
 }
 
-export const resolveCoverUri = (rawUri, optionsOrLegacyToken = null, legacyOptions = null) => {
-  // Older callers supplied an account token in the second argument.
-  const options = legacyOptions ?? (typeof optionsOrLegacyToken === 'string' ? null : optionsOrLegacyToken);
-  const url = parseCoverUri(rawUri);
-  if (!url) return '';
+function formatParsedCoverUri(url, options) {
   url.searchParams.delete('token');
   const version = typeof options === 'object' ? options?.version ?? options?.artwork_version : options;
   if (version != null && version !== '') url.searchParams.set('v', String(version));
@@ -104,6 +117,14 @@ export const resolveCoverUri = (rawUri, optionsOrLegacyToken = null, legacyOptio
     url.searchParams.set('size', String(options.size));
   }
   return url.toString();
+}
+
+export const resolveCoverUri = (rawUri, optionsOrLegacyToken = null, legacyOptions = null) => {
+  // Older callers supplied an account token in the second argument.
+  const options = legacyOptions ?? (typeof optionsOrLegacyToken === 'string' ? null : optionsOrLegacyToken);
+  const url = parseCoverUri(rawUri);
+  if (!url) return '';
+  return formatParsedCoverUri(url, options);
 };
 
 export async function resolveLockScreenCover(rawUri, { offlineOnly = false } = {}) {
@@ -168,7 +189,10 @@ function CoverImage({
     const unsubscribe =
       typeof addAuthListener === 'function'
         ? addAuthListener(() => {
-            setAuthHeaders(getCachedAuthHeaders());
+            const next = getCachedAuthHeaders();
+            setAuthHeaders((prev) =>
+              prev?.Authorization === next?.Authorization ? prev : next,
+            );
           })
         : () => {};
 
@@ -224,86 +248,127 @@ function CoverImage({
     }
   }, [rawUri, effectiveVersion]);
 
-  // In-memory artwork is already decoded by the native image loader.
-  if (source?.uri?.startsWith('data:image/')) {
-    return <Image source={source} style={style} testID={testID}
-      accessibilityRole={accessibilityRole} accessibilityLabel={accessibilityLabel} onError={onError} {...props} />;
-  }
+  const density = PixelRatio.get();
+  const serverOrigin = getServerOrigin();
+  const isDataUri = Boolean(source?.uri?.startsWith('data:image/'));
+  const resolvedSource = useMemo(() => {
+    if (isDataUri) return { kind: 'data', imageSource: source };
+    if (isArtwork && (!rawUri || typeof rawUri !== 'string' || !rawUri.trim())) {
+      if (defaultSource && defaultSource !== DEFAULT_COVER) {
+        return { kind: 'default-artist', imageSource: defaultSource };
+      }
+      return { kind: 'placeholder' };
+    }
+    if (isArtwork && hasError) {
+      return { kind: 'placeholder' };
+    }
+    const localCover =
+      rawUri && !isArtwork && (hasError || !authHeaders)
+        ? getOfflineCoverUri(rawUri)
+        : null;
+    if (typeof source === 'number') {
+      return { kind: 'image', imageSource: source };
+    }
+    if (localCover) {
+      return { kind: 'image', imageSource: { uri: localCover } };
+    }
+    if (rawUri && !hasError) {
+      const parsed = parseCoverUri(rawUri);
+      if (parsed) {
+        const isServer = parsed.origin === serverOrigin;
+        if (isServer) {
+          if (authHeaders) {
+            const resolvedUri = formatParsedCoverUri(parsed, {
+              version: effectiveVersion,
+              size: coverPreviewSize(style, density, previewWidth),
+            });
+            return {
+              kind: 'image',
+              imageSource: {
+                uri: resolvedUri,
+                headers: authHeaders,
+              },
+            };
+          }
+          if (isArtwork) {
+            return { kind: 'placeholder' };
+          }
+          return { kind: 'image', imageSource: defaultSource };
+        }
+        const uri = formatParsedCoverUri(parsed, null);
+        if (uri) return { kind: 'image', imageSource: { uri } };
+      }
+    }
+    return { kind: 'image', imageSource: defaultSource };
+  }, [
+    isDataUri,
+    source,
+    isArtwork,
+    rawUri,
+    hasError,
+    authHeaders,
+    defaultSource,
+    effectiveVersion,
+    style,
+    density,
+    previewWidth,
+    serverOrigin,
+  ]);
 
-  const renderPlaceholder = (customStyle) => (
-    <NeutralPlaceholder
-      style={customStyle || style}
-      testID={testID || 'artist-placeholder'}
-      accessibilityRole={accessibilityRole || 'image'}
-      accessibilityLabel={accessibilityLabel || undefined}
-      {...props}
-    />
+  const handleError = useCallback(
+    (e) => {
+      setHasError(true);
+      if (onError) onError(e);
+    },
+    [onError],
   );
 
-  // Если это контекст артиста и artwork_url равен null или пуст — показываем нейтральный плейсхолдер
-  if (isArtwork && (!rawUri || typeof rawUri !== 'string' || !rawUri.trim())) {
-    if (defaultSource && defaultSource !== DEFAULT_COVER) {
-      return (
-        <Image
-          source={defaultSource}
-          defaultSource={defaultSource}
-          style={style}
-          testID={testID}
-          accessibilityRole={accessibilityRole}
-          accessibilityLabel={accessibilityLabel}
-          {...props}
-        />
-      );
-    }
-    return renderPlaceholder();
+  // In-memory artwork is already decoded by the native image loader.
+  if (resolvedSource.kind === 'data') {
+    return (
+      <Image
+        source={resolvedSource.imageSource}
+        style={style}
+        testID={testID}
+        accessibilityRole={accessibilityRole}
+        accessibilityLabel={accessibilityLabel}
+        onError={onError}
+        {...props}
+      />
+    );
   }
 
-  // При ошибке загрузки artwork артиста — нейтральный плейсхолдер (контракт 4.5: никогда не подставлять обложку трека)
-  if (isArtwork && hasError) {
-    return renderPlaceholder();
+  if (resolvedSource.kind === 'placeholder') {
+    return (
+      <NeutralPlaceholder
+        style={style}
+        testID={testID || 'artist-placeholder'}
+        accessibilityRole={accessibilityRole || 'image'}
+        accessibilityLabel={accessibilityLabel || undefined}
+        {...props}
+      />
+    );
   }
 
-  const localCover = rawUri && !isArtwork && (hasError || !authHeaders) ? getOfflineCoverUri(rawUri) : null;
-  let imageSource = defaultSource;
-  if (typeof source === 'number') {
-    // Локальный ресурс require(...)
-    imageSource = source;
-  } else if (localCover) {
-    imageSource = { uri: localCover };
-  } else if (rawUri && !hasError) {
-    const isServer = isServerCoverUri(rawUri);
-    if (isServer) {
-      if (authHeaders) {
-        const resolvedUri = resolveCoverUri(rawUri, {
-          version: effectiveVersion, size: coverPreviewSize(style, PixelRatio.get(), previewWidth),
-        });
-        imageSource = {
-          uri: resolvedUri,
-          ...(authHeaders ? { headers: authHeaders } : {}),
-        };
-      } else {
-        // Серверный ресурс требует JWT или тикет. Пока заголовки загружаются,
-        // для артиста отображаем NeutralPlaceholder, для обычных обложек — defaultSource.
-        if (isArtwork) {
-          return renderPlaceholder();
-        }
-        imageSource = defaultSource;
-      }
-    } else {
-      // Внешний URL (iTunes, Deezer и т.д.) — не шлём наш Bearer наружу
-      const uri = resolveCoverUri(rawUri);
-      if (uri) imageSource = { uri };
-    }
+  if (resolvedSource.kind === 'default-artist') {
+    return (
+      <Image
+        source={resolvedSource.imageSource}
+        defaultSource={defaultSource}
+        style={style}
+        testID={testID}
+        accessibilityRole={accessibilityRole}
+        accessibilityLabel={accessibilityLabel}
+        {...props}
+      />
+    );
   }
 
   return (
     <Image
-      source={imageSource}
+      source={resolvedSource.imageSource}
       defaultSource={defaultSource}
-      onError={(e) => {
-        setHasError(true);
-        if (onError) onError(e);
-      }}
+      onError={handleError}
       style={style}
       testID={testID}
       accessibilityRole={accessibilityRole}

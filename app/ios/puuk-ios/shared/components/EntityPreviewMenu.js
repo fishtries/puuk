@@ -1,4 +1,4 @@
-import React, { useRef } from 'react';
+import React, { useCallback, useMemo, useRef } from 'react';
 import { Platform, StyleSheet, TouchableOpacity, View } from 'react-native';
 import Constants from 'expo-constants';
 import { MenuView } from '@react-native-menu/menu';
@@ -13,7 +13,7 @@ export function hasNativePreviewMenu() {
   );
 }
 
-export default function EntityPreviewMenu({
+const EntityPreviewMenu = React.memo(function EntityPreviewMenu({
   as: Row = TouchableOpacity,
   menuStyle,
   preview,
@@ -32,14 +32,64 @@ export default function EntityPreviewMenu({
 }) {
   const translate = useTranslation();
   const menuWasShown = useRef(false);
-  const accessibleRow = onOpenFallback && {
-    accessibilityActions: [
-      { name: accessibilityActionName, label: accessibilityActionLabel ?? translate('actions') },
-    ],
-    onAccessibilityAction: ({ nativeEvent }) => {
-      if (nativeEvent.actionName === accessibilityActionName) onOpenFallback();
+  const accessibleRow = useMemo(
+    () =>
+      onOpenFallback
+        ? {
+            accessibilityActions: [
+              {
+                name: accessibilityActionName,
+                label: accessibilityActionLabel ?? translate('actions'),
+              },
+            ],
+            onAccessibilityAction: ({ nativeEvent }) => {
+              if (nativeEvent.actionName === accessibilityActionName) {
+                onOpenFallback();
+              }
+            },
+          }
+        : undefined,
+    [onOpenFallback, accessibilityActionName, accessibilityActionLabel, translate],
+  );
+
+  const defaultActions = useMemo(
+    () => [{ id: 'open', title: translate('open'), image: 'arrow.up.right' }],
+    [translate],
+  );
+
+  const handleTouchStartCapture = useCallback(({ nativeEvent }) => {
+    // Pressability can emit another press-in when the same finger slides back into the row.
+    if (nativeEvent.touches.length === 1) menuWasShown.current = false;
+  }, []);
+
+  const handleOpenMenu = useCallback(() => {
+    menuWasShown.current = true;
+    onMenuVisibilityChange?.(true);
+  }, [onMenuVisibilityChange]);
+
+  const handleCloseMenu = useMemo(
+    () => (onMenuVisibilityChange ? () => onMenuVisibilityChange(false) : undefined),
+    [onMenuVisibilityChange],
+  );
+
+  const handlePressAction = useCallback(
+    ({ nativeEvent: { event } }) => {
+      if (event === 'open') onPress?.();
+      else onSelect?.(event);
     },
-  };
+    [onPress, onSelect],
+  );
+
+  const handleRowPress = useCallback(
+    (event) => {
+      // VoiceOver activation has no touch identifier or press-in event.
+      if (!menuWasShown.current || event?.nativeEvent?.identifier == null) {
+        onPress?.(event);
+      }
+    },
+    [onPress],
+  );
+
   if (!hasNativePreviewMenu()) {
     return (
       <Row
@@ -54,37 +104,23 @@ export default function EntityPreviewMenu({
 
   return (
     <MenuView
-      actions={actions ?? [{ id: 'open', title: translate('open'), image: 'arrow.up.right' }]}
+      actions={actions ?? defaultActions}
       style={menuStyle}
       themeVariant="dark"
       shouldOpenOnLongPress
       puukPreview={preview}
       puukTrackMenu={trackMenu}
       puukDragUrl={dragUrl}
-      onTouchStartCapture={({ nativeEvent }) => {
-        // Pressability can emit another press-in when the same finger slides back into the row.
-        if (nativeEvent.touches.length === 1) menuWasShown.current = false;
-      }}
-      onOpenMenu={() => {
-        menuWasShown.current = true;
-        onMenuVisibilityChange?.(true);
-      }}
-      onCloseMenu={onMenuVisibilityChange && (() => onMenuVisibilityChange(false))}
-      onPressAction={({ nativeEvent: { event } }) => {
-        if (event === 'open') onPress?.();
-        else onSelect?.(event);
-      }}
+      onTouchStartCapture={handleTouchStartCapture}
+      onOpenMenu={handleOpenMenu}
+      onCloseMenu={handleCloseMenu}
+      onPressAction={handlePressAction}
     >
       <Row
         {...rowProps}
         {...accessibleRow}
         onPressIn={onPressIn}
-        onPress={(event) => {
-          // VoiceOver activation has no touch identifier or press-in event.
-          if (!menuWasShown.current || event?.nativeEvent?.identifier == null) {
-            onPress?.(event);
-          }
-        }}
+        onPress={handleRowPress}
       />
       {previewArtwork && (
         <View
@@ -98,7 +134,9 @@ export default function EntityPreviewMenu({
       )}
     </MenuView>
   );
-}
+});
+
+export default EntityPreviewMenu;
 
 const styles = StyleSheet.create({
   // Keep artwork available to UIKit for rows that show text only.
