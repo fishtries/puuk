@@ -66,12 +66,17 @@ async def _embedding_reconcile_loop():
     never overlap (the loop is sequential) and every failure is logged and
     retried on the next iteration.
     """
-    from services.embedding_queue_service import get_qdrant_client, reconcile_embedding_queue
+    from services.embedding_queue_service import (
+        get_qdrant_client,
+        publish_import_analysis,
+        reconcile_embedding_queue,
+    )
 
     while True:
         try:
             client = get_qdrant_client()
             counters = await asyncio.to_thread(reconcile_embedding_queue, client)
+            await asyncio.to_thread(publish_import_analysis, config.get_effective_music_dir())
             if counters.get("enqueued") or counters.get("failed"):
                 print(f"[EmbeddingReconcile] {counters}")
         except asyncio.CancelledError:
