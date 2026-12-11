@@ -35,6 +35,7 @@ import {
 import { getTrackId, normalizeTrack } from '../../shared/domain/trackAdapter';
 import styles, { colors } from './trackEditScreenStyles';
 import TrackEditSearchSheet from './TrackEditSearchSheet';
+import TrackReplaceSheet from './TrackReplaceSheet';
 import ArtistCreditsEditor from '../../shared/components/ArtistCreditsEditor';
 
 export default function TrackEditScreen({ route, navigation }) {
@@ -90,6 +91,7 @@ export default function TrackEditScreen({ route, navigation }) {
 
   const [section, setSection] = useState('metadata');
   const [searchOpen, setSearchOpen] = useState(false);
+  const [replaceOpen, setReplaceOpen] = useState(false);
   const [selectedLrclib, setSelectedLrclib] = useState(null);
   const [searchQueries, setSearchQueries] = useState({});
 
@@ -466,12 +468,56 @@ export default function TrackEditScreen({ route, navigation }) {
   const showTrackActions = () =>
     showActions(translate('actions'), [
       { label: translate('choosePhoto'), onPress: handlePickImage },
+      { label: translate('replaceTrackAction'), onPress: () => setReplaceOpen(true) },
       {
         label: translate('deleteTrack'),
         destructive: true,
         onPress: handleDelete,
       },
     ]);
+
+  const handleTrackReplaced = (replaced) => {
+    const normalized = normalizeTrack(replaced, { serverUrl: SERVER_URL }) || replaced;
+    edited.current = {};
+    setTitle(normalized.title || '');
+    setCredits(normalized);
+    setAlbum(
+      normalized.album && normalized.album !== 'Unknown Album'
+        ? normalized.album
+        : '',
+    );
+    const nextPos =
+      normalized.track_number !== undefined &&
+      normalized.track_number !== null &&
+      normalized.track_number !== ''
+        ? String(normalized.track_number)
+        : normalized.album_track_position !== undefined &&
+            normalized.album_track_position !== null
+          ? String(normalized.album_track_position)
+          : '';
+    setAlbumPosition(nextPos);
+    setLyrics(normalized.lyrics || '');
+    setCoverAction('keep');
+    setCoverUrl(null);
+    setCoverBase64(null);
+    setCoverPreview(normalized.coverArt || originalCover);
+    setSelectedLrclib(null);
+    setReplaceOpen(false);
+
+    const eventPayload = {
+      ...track,
+      ...normalized,
+      id: trackId,
+      track_id: trackId,
+    };
+    DeviceEventEmitter.emit('PUUK_TRACK_UPDATED', eventPayload);
+    DeviceEventEmitter.emit('PUUK_TRACK_REPLACED', eventPayload);
+    DeviceEventEmitter.emit('PUUK_LYRICS_UPDATED', {
+      trackId: String(trackId),
+      contentVersion: normalized.content_version ?? null,
+    });
+    Alert.alert(translate('success'), translate('replaceTrackSuccess'));
+  };
 
   const changeSection = (nextSection) => {
     if (section !== nextSection) {
@@ -690,6 +736,22 @@ export default function TrackEditScreen({ route, navigation }) {
                 </View>
               </View>
             </View>
+            <TouchableOpacity
+              accessibilityRole="button"
+              accessibilityLabel={translate('replaceTrackAction')}
+              style={styles.replaceRow}
+              onPress={() => {
+                Keyboard.dismiss();
+                setReplaceOpen(true);
+              }}
+              disabled={busy}
+            >
+              <View style={styles.replaceRowContent}>
+                <Ionicons name="swap-horizontal-outline" size={19} color={accentColor} />
+                <Text style={styles.replaceRowText}>{translate('replaceTrack')}</Text>
+              </View>
+              <Ionicons name="chevron-forward" size={16} color={colors.secondary} />
+            </TouchableOpacity>
           </>
         )}
       </ScrollView>
@@ -765,6 +827,14 @@ export default function TrackEditScreen({ route, navigation }) {
           }
           onClose={() => setSearchOpen(false)}
           onSelect={editingLyrics ? handleSelectLyric : handleApplyMetadata}
+        />
+      )}
+      {replaceOpen && trackId !== null && (
+        <TrackReplaceSheet
+          trackId={trackId}
+          accentColor={accentColor}
+          onClose={() => setReplaceOpen(false)}
+          onReplaced={handleTrackReplaced}
         />
       )}
       <ArtistCreditsEditor

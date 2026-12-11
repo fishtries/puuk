@@ -2148,6 +2148,29 @@ export default function usePlayerController({ setTracks }) {
     }
   }, [player, status?.didJustFinish]);
 
+  useEffect(() => {
+    const subscription = DeviceEventEmitter.addListener('PUUK_TRACK_REPLACED', (updated) => {
+      const id = getTrackId(updated);
+      if (id === null) return;
+      defaultAudioCache.remove(String(id)).catch(() => {});
+      mediaDelivery.invalidateTrack(id);
+      if (areTrackIdsEqual(currentTrackRef.current, updated)) {
+        const merged = projectRating({ ...currentTrackRef.current, ...updated });
+        currentTrackRef.current = merged;
+        setCurrentTrack(merged);
+        if (getPlaybackSnapshot(player)?.playing) {
+          loadAndPlay(merged, isWaveSessionRef.current ? 'wave' : 'manual');
+        } else {
+          currentRequestIdRef.current = null;
+          try {
+            player?.pause?.();
+          } catch {}
+        }
+      }
+    });
+    return () => subscription.remove();
+  }, [loadAndPlay, player, projectRating, setCurrentTrack]);
+
   const togglePlayPause = useCallback(() => {
     if (!mountedRef.current) return;
     if (!currentRequestIdRef.current) {

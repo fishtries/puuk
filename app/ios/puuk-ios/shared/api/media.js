@@ -134,6 +134,16 @@ export class MediaDelivery {
     this.cache.clear(); this.negative.clear();
     for (const entry of this.pending.values()) entry.controller.abort();
   }
+  invalidateTrack(trackId) {
+    const id = String(trackId ?? '');
+    if (!id) return;
+    for (const [k, v] of this.cache) {
+      if (v.trackId === id) this.cache.delete(k);
+    }
+    for (const [k, entry] of this.pending) {
+      if (k.split('|')[1] === id) entry.controller.abort();
+    }
+  }
   clearForAppStateChange() {
     this.cache.clear();
     this.negative.clear();
