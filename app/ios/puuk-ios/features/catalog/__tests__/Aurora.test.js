@@ -129,11 +129,17 @@ test('createRenderer sets up all passes including precomputed overhead map and r
 
   const render = createRenderer(gl, 0);
   expect(boundUnits).toEqual([0, 1, 2, 3, 4, 5, 6]);
-  expect(deletedShaders).toHaveLength(6); // 5 fragment shaders + 1 shared vertex shader
+  // Starts with lightweight amber shader + 4 post passes (lazy full uber-shader not compiled yet)
+  expect(gl.createProgram).toHaveBeenCalledTimes(5);
+  expect(deletedShaders).toHaveLength(5);
   expect(gl.uniform1i).toHaveBeenCalledWith(expect.stringContaining(':overheadMap'), 6);
 
   render(0, 0, false);
   render(16, 1, true);
-  expect(gl.endFrameEXP).toHaveBeenCalledTimes(2);
-  expect(gl.drawArrays).toHaveBeenCalledTimes(16); // 8 passes per frame
+  // First transition frame starts blending into mood 1 and lazily compiles the full shader + frees vertex shader
+  render(32, 1, true);
+  expect(gl.createProgram).toHaveBeenCalledTimes(6);
+  expect(deletedShaders).toHaveLength(7); // 6 fragment shaders + 1 shared vertex shader
+  expect(gl.endFrameEXP).toHaveBeenCalledTimes(3);
+  expect(gl.drawArrays).toHaveBeenCalledTimes(24); // 8 passes per frame
 });

@@ -1,4 +1,4 @@
-import { volume, blur, highlights, overhead, compose } from './shaders';
+import { volumeAmber, volume, blur, highlights, overhead, compose } from './shaders';
 
 const vertex = `
 attribute vec2 position;
@@ -128,12 +128,24 @@ export function createRenderer(gl, initial) {
     gl.viewport(0, 0, target.width, target.height);
   }
   const draw = () => gl.drawArrays(gl.TRIANGLES, 0, 3);
-  const field = program(volume, ['timeAngle', 'first', 'second', 'genres', 'styles', 'clocks']);
+  const amberField = program(volumeAmber, ['timeAngle']);
+  let fullField = null;
+  let vsAlive = true;
+  function getFullField() {
+    if (!fullField) {
+      fullField = program(volume, ['timeAngle', 'first', 'second', 'genres', 'styles', 'clocks']);
+      if (vsAlive) {
+        gl.deleteShader(vs);
+        vsAlive = false;
+      }
+    }
+    return fullField;
+  }
   const extract = program(highlights, ['source']);
   const glow = program(blur, ['source', 'direction']);
   const skyLight = program(overhead, ['farGlow']);
   const final = program(compose, ['hdr', 'nearGlow', 'farGlow', 'overheadMap', 'skyTint', 'morph', 'phase']);
-  gl.deleteShader(vs);
+  if (initial !== 0) getFullField();
   // Trace the light at a bounded resolution and composite at display resolution.
   const scene = target(0, 288, 304);
   const bright = target(1, 72, 76);
@@ -168,21 +180,29 @@ export function createRenderer(gl, initial) {
 
   const phase = (time, period) => ((time % period) / period) * 2 * Math.PI;
   let previous;
+  let lastFullWeights;
   return (now, selected, isPlaying) => {
     const time = motionClock(now, isPlaying);
     const angle = phase(time, 24000);
     const w = wave(now, selected);
-    gl.useProgram(field.id);
     destination(scene);
-    gl.uniform1f(field.uniforms.timeAngle, angle);
-    if (w !== previous) {
-      gl.uniform3f(field.uniforms.first, w[0], w[1], w[2]);
-      gl.uniform3f(field.uniforms.second, w[3], w[4], w[5]);
-      gl.uniform4f(field.uniforms.genres, w[6], w[7], w[8], w[9]);
-      gl.uniform3f(field.uniforms.styles, w[10], w[11], w[12]);
-    }
-    if (w[6] || w[7] || w[10]) {
-      gl.uniform3f(field.uniforms.clocks, phase(time, 28000), phase(time, 32000), phase(time, 44000));
+    if (w === resting[0]) {
+      gl.useProgram(amberField.id);
+      gl.uniform1f(amberField.uniforms.timeAngle, angle);
+    } else {
+      const field = getFullField();
+      gl.useProgram(field.id);
+      gl.uniform1f(field.uniforms.timeAngle, angle);
+      if (w !== lastFullWeights) {
+        gl.uniform3f(field.uniforms.first, w[0], w[1], w[2]);
+        gl.uniform3f(field.uniforms.second, w[3], w[4], w[5]);
+        gl.uniform4f(field.uniforms.genres, w[6], w[7], w[8], w[9]);
+        gl.uniform3f(field.uniforms.styles, w[10], w[11], w[12]);
+        lastFullWeights = w;
+      }
+      if (w[6] || w[7] || w[10]) {
+        gl.uniform3f(field.uniforms.clocks, phase(time, 28000), phase(time, 32000), phase(time, 44000));
+      }
     }
     draw();
     gl.useProgram(extract.id);

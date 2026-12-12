@@ -35,9 +35,10 @@ test('Expo Go advances the shader clock across mood changes and stops on unmount
   }
 });
 
-test('disables MSAA and pauses/resumes frame loop without recreating the GL renderer', () => {
+test('disables MSAA, preserves clock across pause/resume, and paces frames via frameIntervalMs', () => {
   const render = jest.fn();
   const fail = jest.fn();
+  const onReady = jest.fn();
   const frames = [];
   createRenderer.mockReset();
   createRenderer.mockReturnValue(render);
@@ -46,7 +47,9 @@ test('disables MSAA and pauses/resumes frame loop without recreating the GL rend
   let tree;
   try {
     act(() => {
-      tree = TestRenderer.create(<ExpoAurora index={0} paused={false} onFailure={fail} />);
+      tree = TestRenderer.create(
+        <ExpoAurora index={0} paused={false} frameIntervalMs={32} onReady={onReady} onFailure={fail} />,
+      );
     });
     const glView = tree.root.findByType('GLView');
     expect(glView.props.msaaSamples).toBe(0);
@@ -55,16 +58,26 @@ test('disables MSAA and pauses/resumes frame loop without recreating the GL rend
     act(() => frames[0](100));
     expect(createRenderer).toHaveBeenCalledTimes(1);
     expect(render).toHaveBeenCalledTimes(1);
+    expect(onReady).toHaveBeenCalledTimes(1);
 
-    act(() => tree.update(<ExpoAurora index={0} paused onFailure={fail} />));
-    expect(cancel).toHaveBeenCalledWith(2);
-    expect(frames).toHaveLength(2);
+    // Next 60Hz tick (16ms later) is skipped under 32ms frame pacing
+    act(() => frames[1](116));
+    expect(render).toHaveBeenCalledTimes(1);
+    // 32ms after last render draws normally
+    act(() => frames[2](132));
+    expect(render).toHaveBeenCalledTimes(2);
+    expect(render).toHaveBeenLastCalledWith(32, 0, false);
 
-    act(() => tree.update(<ExpoAurora index={2} paused={false} isPlaying onFailure={fail} />));
-    expect(frames).toHaveLength(3);
-    act(() => frames[2](600));
+    act(() => tree.update(<ExpoAurora index={0} paused frameIntervalMs={32} onReady={onReady} onFailure={fail} />));
+    expect(cancel).toHaveBeenCalledWith(4);
+
+    // Resuming after a long pause continues from the exact paused timestamp without jumping
+    act(() => tree.update(<ExpoAurora index={2} paused={false} isPlaying frameIntervalMs={32} onReady={onReady} onFailure={fail} />));
+    act(() => frames[4](5132));
     expect(createRenderer).toHaveBeenCalledTimes(1);
-    expect(render).toHaveBeenLastCalledWith(500, 2, true);
+    expect(render).toHaveBeenLastCalledWith(32, 2, true);
+    act(() => frames[5](5164));
+    expect(render).toHaveBeenLastCalledWith(64, 2, true);
     act(() => tree.unmount());
   } finally {
     jest.restoreAllMocks();

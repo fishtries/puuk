@@ -1,5 +1,74 @@
+export const volumeAmber = `
+precision highp float;varying highp vec2 uv;uniform float timeAngle;
+float sq(float x){return x*x;}
+float pow3(float x){return x*x*x;}
+float pow10(float x){float x2=x*x;float x4=x2*x2;return x4*x4*x2;}
+void main(){
+  vec2 p=uv;
+  float t=3.*timeAngle+6.28318530718*773./960.;
+  float c=cos(t),s=sin(t),s2=sin(2.*t);
+  float shear=.14+.13*cos(3.9*p.x+t);
+  float bend=.038*sin(6.6*p.x+2.7*p.y-t)+.014*sin(13.*p.x+4.4*p.y+t);
+  float u=p.x+shear*(p.y-.50)+bend;
+  vec3 energy=vec3(0.);
+  const int samples=20;
+  for(int i=0;i<samples;i++){
+    float z=(float(i)+.5)/float(samples);
+    float x=(u-.5)*(1.+.27*(z-.5))+.5+.10*(z-.5)*c;
+    float deep=1.-smoothstep(.15,.83,z);
+    float sweep=.49-.44*(x-.35)+.070*sin(6.0*x-1.6+.95*s)+.039*sin(10.*x+1.06*c)-.067*(2.*smoothstep(.34,.66,x-.135*s)-1.);
+    float fore=.665+.111*sin(5.2*x-.95+.93*c)-.032*x+.031*sin(9.*x-.93*s2);
+    float seam=mix(fore,sweep,deep)+.020*sin(7.*z+5.*x+t)+.021*(z-.5)*s2;
+    float roll=13.*x+2.45*sin(5.2*x-t+2.7*z)+2.9*z-t;
+    seam+=(.018+.023*deep)*sin(roll)+.019*sin(6.7*x-2.*t+2.4*z);
+    float h=seam-p.y;
+    float drift=x+.042*sin(6.3*x+4.*z-t)+h*(.09*sin(4.*x+t)+.08*z);
+    float textureA=.5+.5*sin(37.*drift+2.4*sin(15.*drift+.70*s)+1.2*z+.43*c);
+    float textureB=.5+.5*sin(81.*drift+2.9*sin(17.*drift-.8*c)+1.7*z-.75*s);
+    float broad=.5+.5*cos(8.7*x-2.*t+2.2*z+.82*sin(3.*x+t));
+    float position=mix(.18+.19*s,.72+.18*c,deep);
+    float weight=(.13+.87*exp(-sq((x-position)/.35)))*(.52+.70*broad);
+    float depthDensity=.14+.93*exp(-sq((z-.16)/.18))+.91*exp(-sq((z-.84)/.20));
+    float height=.083+.087*broad+.044*textureA;
+    float softness=.012+.014*(1.-broad)+.013*(1.-deep);
+    float core=exp(-sq(h/softness));
+    float haze=exp(-sq(h/(.102+.033*broad)));
+    float ray=exp(-max(h,0.)/height)*smoothstep(-.044,.045,h);
+    float flame=.5+.5*sin(18.*drift+1.48*sin(6.*x-1.15*c)+z*3.+t);
+    float flute=.13+.33*textureA*textureA+.41*pow3(textureB)+.50*flame*flame;
+    float sweepPhase=7.6*x-2.*t+2.9*z+1.15*sin(3.1*x+t+z);
+    float passing=pow(.5+.5*cos(sweepPhase),2.6);
+    float facet=.5+.5*cos(roll-.37*sin(2.*t+z));
+    float glint=passing*(.30+1.26*facet*facet);
+    float narrow=exp(-sq(h/(.010+.006*(1.-facet))));
+    float afterglow=exp(-sq(h/(.055+.045*passing)));
+    float ridge=.33+.35*broad+.66*glint;
+    vec3 gas=mix(vec3(1.64,.077,.047),vec3(1.68,.22,.038),facet*passing);
+    float movingRay=(.53+1.05*facet*passing)*flute+.26*glint*textureB;
+    float pleat=pow10(.5+.5*cos(24.*drift+1.6*sin(8.*drift+t)+4.*z-t));
+    float shaftFalloff=exp(-max(h,0.)/(.12+.10*facet))*smoothstep(-.012,.045,h);
+    vec3 radiance=vec3(2.94,1.31,.27)*pleat*shaftFalloff*glint*.74
+                  +vec3(2.42,1.08,.16)*core*ridge
+                  +gas*haze*.54
+                  +vec3(2.40,.56,.091)*movingRay*ray
+                  +vec3(3.45,2.38,.67)*narrow*glint*1.50
+                  +vec3(1.88,.43,.060)*afterglow*(.16+.42*glint);
+    energy+=3.38*weight*depthDensity*radiance;
+  }
+  energy/=float(samples);
+  gl_FragColor=vec4(sqrt(max(energy,vec3(0.))*.125),1.);
+}
+`;
+
 export const volume = `
-precision highp float;varying highp vec2 uv;uniform float timeAngle;float sq(float x){return x*x;}
+precision highp float;varying highp vec2 uv;uniform float timeAngle;
+float sq(float x){return x*x;}
+float pow3(float x){return x*x*x;}
+float pow4(float x){float x2=x*x;return x2*x2;}
+float pow5(float x){float x2=x*x;return x2*x2*x;}
+float pow7(float x){float x2=x*x;float x4=x2*x2;return x4*x2*x;}
+float pow8(float x){float x2=x*x;float x4=x2*x2;return x4*x4;}
+float pow10(float x){float x2=x*x;float x4=x2*x2;return x4*x4*x2;}
 
 vec3 ribbonEval(vec2 p,float z,float cold,float baseWeight,float offset,float t0,float c0,float s0,float s20,float u0,out float signedRidge){
   float ang=timeAngle;
@@ -47,7 +116,7 @@ vec3 ribbonEval(vec2 p,float z,float cold,float baseWeight,float offset,float t0
     float haze=exp(-sq(h/(.102+.033*broad)));
     float ray=exp(-max(h,0.)/height)*smoothstep(-.044,.045,h);
     float flame=.5+.5*sin(18.*drift+1.48*sin(6.*x-1.15*c)+z*3.+t);
-    float flute=.13+.33*textureA*textureA+.41*pow(textureB,3.)+.50*flame*flame;
+    float flute=.13+.33*textureA*textureA+.41*pow3(textureB)+.50*flame*flame;
     // A broad travelling light passes over crests that face different directions.
     float sweepPhase=7.6*x-2.*t+2.9*z+1.15*sin(3.1*x+t+z);
     float passing=pow(.5+.5*cos(sweepPhase),2.6);
@@ -64,7 +133,7 @@ vec3 ribbonEval(vec2 p,float z,float cold,float baseWeight,float offset,float t0
     vec3 shaft=mix(vec3(2.40,.56,.091),vec3(.105,1.36,1.22),cold);
     vec3 skirt=mix(vec3(1.88,.43,.060),vec3(.095,1.21,1.31),cold);
     float movingRay= (.53+1.05*facet*passing)*flute + .26*glint*textureB;
-    float pleat=pow(.5+.5*cos(24.*drift+1.6*sin(8.*drift+t)+4.*z-t),10.);
+    float pleat=pow10(.5+.5*cos(24.*drift+1.6*sin(8.*drift+t)+4.*z-t));
     float shaftFalloff=exp(-max(h,0.)/(.12+.10*facet))*smoothstep(-.012,.045,h);
     vec3 bead=mix(vec3(2.94,1.31,.27),vec3(.55,1.83,1.68),cold);
     vec3 radiance=bead*pleat*shaftFalloff*glint*.74+wick*core*ridge+gas*haze*.54+shaft*movingRay*ray
@@ -83,7 +152,7 @@ vec3 caustic(vec2 p,float ang){
   float t=7.-4.*cos(ang);
   vec2 uvW=vec2(.5+.86*(p.x-.5),.04+.47*p.y);
   // At a swaying crest the surface turns while the refracted light continues across it.
-  float turning=pow(abs(cos(ang)),4.);
+  float turning=pow4(abs(cos(ang)));
   uvW+=turning*vec2(.027*sin(2.*ang+.47+1.1*p.y),.015*sin(2.*ang-.36+.9*p.x));
   float depth=1.+.65*uvW.y;
   vec2 coord=vec2(9.+(uvW.x-.5)*5.65/depth+.38*uvW.y,4.+uvW.y*(364./168.)*7.65/depth);
@@ -240,7 +309,7 @@ float genreSurface(vec2 p, float z, out float light, out float fiber) {
     float fan = 4.5*u+1.82*sin(2.*a+z*2.)+1.35*z;
     crest += styles.x*(.5+.21*depth+.116*sin(fan+2.*a)
              +.065*cos(9.*u-3.*a+z*3.)+.035*sin(3.*u+5.*a));
-    light += styles.x*(.31+1.22*pow(abs(cos(fan)),4.)+.25*sq(sin(8.*u+4.*a)));
+    light += styles.x*(.31+1.22*pow4(abs(cos(fan)))+.25*sq(sin(8.*u+4.*a)));
     fiber += styles.x*sin(2.8*fan+3.7*sin(fan)+4.*a);
   }
   if (styles.y > 0.) {
@@ -433,14 +502,14 @@ void main(){
         float filament=.5+.5*sin(76.*beam+3.1*sin(17.*beam-phase)+1.65*z);
         float traveling=.5+.5*cos(7.6*x-3.*phase+2.9*z+1.15*sin(3.1*x+phase+z));
         float facet=pow(.5+.5*cos(curl-.55),1.6);
-        float glint=pow(traveling,2.)*(.25+1.22*facet);
+        float glint=sq(traveling)*(.25+1.22*facet);
         float depth=.07+.93*exp(-sq((z-.14)/.17))+.89*exp(-sq((z-.84)/.19));
         float reach=smoothstep(-.032,.034,h)*exp(-max(0.,h)/(.108+.082*traveling));
         float hem=exp(-sq(h/(.017+.016*(1.-facet))));
         float hot=exp(-sq((h-.009)/.012));
         float halo=exp(-sq(h/.104));
         vec3 base=vec3(1.04,.086,.30)*halo*.77;
-        vec3 shafts=vec3(1.64,.27,.57)*reach*(.14+.52*flute*flute+.23*pow(filament,3.))*(.50+.78*traveling);
+        vec3 shafts=vec3(1.64,.27,.57)*reach*(.14+.52*flute*flute+.23*pow3(filament))*(.50+.78*traveling);
         vec3 edge=mix(vec3(1.82,.33,.61),vec3(2.53,1.17,.92),glint/(.35+glint));
         energy+=electronic*3.18*depth*(base+shafts+edge*hem*(.37+.65*glint)+vec3(2.9,1.71,1.33)*hot*glint*.64);
 
@@ -517,7 +586,7 @@ void main(){
   if(styles.x>0.){
     float pivot=.5+.33*sin(2.*clocks.z);
     float angle=atan(p.x-pivot,.12+abs(.58-p.y));
-    float fan=pow(abs(cos(4.*angle+3.*clocks.z)),8.);
+    float fan=pow8(abs(cos(4.*angle+3.*clocks.z)));
     energy+=styles.x*vec3(.58,.29,.08)*fan*exp(-sq((p.y-.32)/.2));
   }
 
@@ -528,7 +597,7 @@ void main(){
     float glow=.22+.58*sq(sin(3.141593*(.03+.81*p.x)+.47*sin(phase-.4)));
     float warp=sin(6.7*p.x+v*9.+.60*cos(phase))+.49*sin(14.1*p.x-13.*v+.76*sin(phase+.8));
     float wave=sin(79.*v+3.4*sin(15.*v+.9*sin(phase))+2.75*warp+phase+1.1*sin(phase-.38));
-    float ripple=middle*glow*(.13+.13*wave+.15*pow(max(0.,wave),5.));
+    float ripple=middle*glow*(.13+.13*wave+.15*pow5(max(0.,wave)));
     energy+=electronic*(ripple*vec3(1.40,.24,.63)+vec3(.10,.012,.042)*middle);
 
   }
@@ -543,7 +612,7 @@ void main(){
   vec3 relief=vec3(.26,.088,.071)*exp(-sq((r-.62)/.78))
       +vec3(.45,.14,.064)*coneside*(.53+.78*directional)
       +vec3(1.18,.44,.17)*side*pulseFront*(.40+.65*directional)
-      +vec3(.93,.43,.22)*pulseFront*engraving*pow(ribs,4.)
+      +vec3(.93,.43,.22)*pulseFront*engraving*pow4(ribs)
       +vec3(.32,.18,.15)*dome*(.24+.52*cap)*(.65+.2*normal.y);
   float mirror=exp(-sq((r-.31-.034*cap)/.019))*max(0.,-.93*normal.x+.24*normal.y);
   relief+=vec3(.99,.52,.30)*mirror*(.80+.19*cap);
@@ -563,7 +632,7 @@ void main(){
     float row=94.*v+3.4*sin(15.*v+.9*sin(timeAngle));
     float warp=sin(6.7*p.x+9.*v+.60*cos(timeAngle))+.49*sin(14.1*p.x-13.*v+.76*sin(timeAngle+.8));
     float wave=sin(row+2.75*warp+timeAngle+1.1*sin(timeAngle-.38));
-    float reflection=middle*glow*(.091*wave+.076*pow(max(0.,wave),7.));
+    float reflection=middle*glow*(.091*wave+.076*pow7(max(0.,wave)));
     energy+=latinWeight*(vec3(.125,.076,.044)*upper+vec3(1.18,.81,.39)*reflection);
   }
 
