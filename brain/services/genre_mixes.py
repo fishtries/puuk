@@ -52,6 +52,17 @@ def _canonical_name(value):
     return normalize_genre(value) or ""
 
 
+_STYLE_FAMILIES = {
+    _key(_canonical_name(name)): family_id
+    for family_id, (_, _, styles) in _FAMILY_STYLES.items()
+    for name in styles.split("|")
+}
+
+
+def family_for_style(name):
+    return _STYLE_FAMILIES.get(_key(_canonical_name(name)))
+
+
 def _style_id(name):
     key = _key(_canonical_name(name))
     slug = re.sub(r"[^a-z0-9]+", "-", key.replace("&", "and").replace("'", "")).strip("-")
@@ -66,13 +77,10 @@ def _catalog_rows():
 
 def _project_catalog(rows):
     family_defs = {}
-    parent_for_name = {}
-    for family_id, (ru, en, style_text) in _FAMILY_STYLES.items():
+    for family_id, (ru, en, _) in _FAMILY_STYLES.items():
         family_defs[family_id] = {"kind": "family", "id": family_id, "name_ru": ru,
                                   "name_en": en, "aliases": [en, ru], "track_count": 0,
                                   "parent_id": None}
-        for name in style_text.split("|"):
-            parent_for_name[_key(_canonical_name(name))] = family_id
 
     style_names, style_track_ids, memberships = {}, defaultdict(set), {}
     for track in rows:
@@ -103,7 +111,7 @@ def _project_catalog(rows):
                        "name_ru": _RU_STYLE_NAMES.get(normalized, name), "name_en": name,
                        "aliases": list(dict.fromkeys(aliases)),
                        "track_count": len(style_track_ids[style_id]),
-                       "parent_id": parent_for_name.get(normalized)})
+                       "parent_id": _STYLE_FAMILIES.get(normalized)})
 
     for family_id, family in family_defs.items():
         track_ids = set()

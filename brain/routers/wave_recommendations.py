@@ -13,6 +13,7 @@ from repositories.wave import recent_wave_exposure
 from repositories.wave_openings import recent_openings, reserve_opening
 from repositories.recording_reviews import blocked_track_ids
 from services.offline_wave import rank_downloads
+from services.aurora import point_hint, tag_hint
 from services.media_locations import qdrant_point_id
 from services import wave_mix
 from services.recommendation_service import (
@@ -26,6 +27,14 @@ router = APIRouter(prefix="/api/wave", tags=["wave-recommendations"])
 
 # Максимум исключаемых ID за один запрос (protection против раздутого клиента).
 MAX_EXCLUDE_IDS = 100
+
+
+def _wave_track(pick, base_url, favorites, db_track=None):
+    track = build_wave_track_payload(pick, base_url, favorites, db_track=db_track)
+    hint = tag_hint(db_track) or point_hint(pick)
+    if hint:
+        track.update(hint)
+    return track
 
 
 def _normalize_exclude_ids(raw_ids: list[str] | None) -> set[str]:
@@ -73,7 +82,7 @@ def get_next_track(
         points = _start_queue(user_id, None, 1, dislike_ids, exclude_ids, queued_ids)
         if not points:
             raise HTTPException(status_code=404, detail="Похожих треков не найдено.")
-        return build_wave_track_payload(points[0], base_url, db.get_favorite_track_ids(user_id))
+        return _wave_track(points[0], base_url, db.get_favorite_track_ids(user_id))
 
     try:
         uuid.UUID(current_track_id)
@@ -105,7 +114,7 @@ def get_next_track(
 
     pick = random.choice(recommendations[:3])
     fav_ids = db.get_favorite_track_ids(current_user["id"])
-    return build_wave_track_payload(pick, base_url, fav_ids)
+    return _wave_track(pick, base_url, fav_ids)
 
 
 @router.get("/queue")
@@ -163,7 +172,7 @@ def get_wave_queue_endpoint(
     result = []
     for position, pick in enumerate(recommendations, 1):
         tid = str(pick.id)
-        track = build_wave_track_payload(pick, base_url, fav_ids, db_track=tracks_by_id.get(tid))
+        track = _wave_track(pick, base_url, fav_ids, db_track=tracks_by_id.get(tid))
         if trace and tid in trace:
             origin = trace[tid]
             anchor = tracks_by_id.get(origin['anchor_id']) or {}

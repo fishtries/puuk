@@ -3,6 +3,7 @@ from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, Field
 from auth import get_current_user
 from config import get_base_url
+from services.aurora import track_hint
 from services.genre_mixes import build_catalog, genre_page
 
 router = APIRouter(prefix="/api/genre-mixes", tags=["genre-mixes"])
@@ -18,6 +19,12 @@ class PageRequest(BaseModel):
 @router.get("/catalog")
 def catalog(current_user: dict = Depends(get_current_user)):
     return build_catalog()
+
+
+@router.get("/aurora/{track_id}")
+def aurora(track_id: str, current_user: dict = Depends(get_current_user)):
+    return track_hint(track_id) or {"aurora_family": None}
+
 
 @router.post("/page")
 def page(payload: PageRequest, request: Request, current_user: dict = Depends(get_current_user)):
