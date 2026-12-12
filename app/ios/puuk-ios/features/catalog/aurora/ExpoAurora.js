@@ -18,7 +18,9 @@ function drawFrame(gl, time, resume, controls) {
   if (!resume && state.lastTime !== null) {
     const delta = time - state.lastTime;
     if (delta < frameIntervalMs - 1) return false;
-    state.elapsed += Math.min(delta, Math.max(50, frameIntervalMs * 1.5));
+    // A delayed playback callback must not fast-forward the folds or the
+    // genre blend. Allow a normal 30 Hz display tick with the 32 ms limiter.
+    state.elapsed += Math.min(delta, Math.max(1000 / 30, frameIntervalMs));
   }
   state.render(state.elapsed, index, isPlaying);
   state.lastTime = time;

@@ -16,15 +16,7 @@ const sky = [
   [1.18, 0.84, 0.55], [1.22, 2.06, 0.65], [1.17, 0.82, 1.43], [0.81, 2.65, 0.39],
 ];
 
-function ease(x) {
-  'worklet';
-  // cubic-bezier(.49, 0, .51, 1), as in the native renderer.
-  let t = x;
-  for (let i = 0; i < 4; i++) {
-    t -= (t * (1.47 + t * (-1.41 + 0.94 * t)) - x) / (1.47 - 2.82 * t * (1 - t));
-  }
-  return t * t * (3 - 2 * t);
-}
+const transitionMs = 2400;
 
 // Idle frames reuse the same weight vector and GPU uniforms. Never mutate
 // these vectors: a tap may also retain one as its starting state.
@@ -32,21 +24,32 @@ const resting = sky.map((_, index) => sky.map((_, i) => Number(i === index)));
 
 export function createWave(initial, presets = resting) {
   'worklet';
+  let base = initial;
   let target = initial;
-  let start = -2400;
-  let origin = presets[initial];
+  const changes = [];
   return (time, selected) => {
-    let weights = presets[target];
-    if (time - start < 2400) {
-      const progress = ease((time - start) / 2400);
-      weights = origin.map((weight, i) =>
-        weight * (1 - progress) + (i === target ? progress : 0),
-      );
+    while (changes.length && time - changes[0].start >= transitionMs) {
+      base = changes.shift().to;
+    }
+
+    // Each switch transfers weight from the preceding genre on its own
+    // smoothstep curve. A new switch starts with zero slope, so the existing
+    // folds keep their velocity. Old genres expire even on repeated skips.
+    let weights = presets[base];
+    if (changes.length) {
+      weights = weights.slice();
+      let from = base;
+      for (let i = 0; i < changes.length; i++) {
+        const { start, to } = changes[i];
+        const t = (time - start) / transitionMs;
+        const amount = t * t * (3 - 2 * t);
+        weights[from] -= amount;
+        weights[to] += amount;
+        from = to;
+      }
     }
     if (selected !== target) {
-      // Continue from the visible surface even if the previous tap is still settling.
-      origin = weights;
-      start = time;
+      changes.push({ start: time, to: selected });
       target = selected;
     }
     return weights;
@@ -134,23 +137,14 @@ export function createRenderer(gl, initial) {
   }
   const draw = () => gl.drawArrays(gl.TRIANGLES, 0, 3);
   const amberField = program(volumeAmber, ['timeAngle']);
-  let fullField = null;
-  let vsAlive = true;
-  function getFullField() {
-    if (!fullField) {
-      fullField = program(volume, ['timeAngle', 'first', 'second', 'genres', 'styles', 'clocks']);
-      if (vsAlive) {
-        gl.deleteShader(vs);
-        vsAlive = false;
-      }
-    }
-    return fullField;
-  }
+  // Compile before playback can retarget the wave. The first draw primes
+  // the full pipeline, then steady amber frames use the cheaper shader.
+  const field = program(volume, ['timeAngle', 'first', 'second', 'genres', 'styles', 'clocks']);
   const extract = program(highlights, ['source']);
   const glow = program(blur, ['source', 'direction']);
   const skyLight = program(overhead, ['farGlow']);
   const final = program(compose, ['hdr', 'nearGlow', 'farGlow', 'overheadMap', 'skyTint', 'morph', 'phase']);
-  if (initial !== 0) getFullField();
+  gl.deleteShader(vs);
   // Trace the light at a bounded resolution and composite at display resolution.
   const scene = target(0, 288, 304);
   const bright = target(1, 72, 76);
@@ -191,11 +185,10 @@ export function createRenderer(gl, initial) {
     const angle = phase(time, 24000);
     const w = wave(now, selected);
     destination(scene);
-    if (w === resting[0]) {
+    if (w === resting[0] && previous) {
       gl.useProgram(amberField.id);
       gl.uniform1f(amberField.uniforms.timeAngle, angle);
     } else {
-      const field = getFullField();
       gl.useProgram(field.id);
       gl.uniform1f(field.uniforms.timeAngle, angle);
       if (w !== lastFullWeights) {

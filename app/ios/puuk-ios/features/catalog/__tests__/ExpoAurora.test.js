@@ -99,11 +99,11 @@ test('disables MSAA, preserves clock across pause/resume, and paces frames via f
 
     // A 300ms JS stall advances only one bounded step, with no catch-up burst.
     act(() => frames[6](5464));
-    expect(render).toHaveBeenLastCalledWith(114, 2, true);
+    expect(render).toHaveBeenLastCalledWith(64 + 1000 / 30, 2, true);
     act(() => frames[7](5480));
     expect(render).toHaveBeenCalledTimes(5);
     act(() => frames[8](5496));
-    expect(render).toHaveBeenLastCalledWith(146, 2, true);
+    expect(render).toHaveBeenLastCalledWith(64 + 1000 / 30 + 32, 2, true);
     expect(createRenderer).toHaveBeenCalledTimes(1);
     act(() => tree.unmount());
   } finally {

@@ -1,4 +1,4 @@
-import { rankHomeMoods, visibleMoods } from '../homeMoods';
+import { createTrackMoodResolver, motionIndex, rankHomeMoods, visibleMoods } from '../homeMoods';
 
 const families = ['rock', 'jazz', 'ambient', 'pop', 'hip-hop', 'latin', 'electronic']
   .map(id => ({ id, track_count: 10 }));
@@ -39,4 +39,56 @@ test('an active genre remains selectable unless removed from the available catal
   expect(visibleMoods(rankHomeMoods(offline), 'rock')).toEqual([families[1]]);
   expect(rankHomeMoods({ ...offline, families: [] })).toEqual([]);
   expect(rankHomeMoods(null)).toBeNull();
+});
+
+test('uses the first recognized style in catalog order, independent of the visible pills', () => {
+  const resolve = createTrackMoodResolver({
+    ...catalog,
+    memberships: { ...catalog.memberships, 0: ['unknown', 'indie', 'swing'] },
+  });
+  expect(resolve({ track_id: 0 })?.family).toBe('rock');
+  expect(resolve({ id: 4, genre: 'Electronic' })?.family).toBe('jazz');
+  expect(resolve({ id: 3 })?.family).toBe('hip-hop');
+  expect(resolve({ id: 99, genre: 'Punk' })?.family).toBe('rock');
+  expect(resolve({ id: 99, genre: 'Unknown' })).toBeNull();
+  expect(resolve(null)).toBeNull();
+});
+
+test('maps all twelve genre tags to shader slots before the catalog arrives', () => {
+  const resolve = createTrackMoodResolver(null);
+  expect(resolve({ genre: ' Hip Hop ' })?.family).toBe('hip-hop');
+  expect(Object.values(motionIndex)).toEqual(Array.from({ length: 12 }, (_, i) => i + 1));
+  for (const id of Object.keys(motionIndex)) expect(resolve({ genre: id })?.family).toBe(id);
+});
+
+test('uses a matching localized subgenre without mixing families or echoing the genre', () => {
+  const data = {
+    families: [{ id: 'electronic', name_en: 'Electronic', name_ru: 'Электроника' }],
+    styles: [
+      { id: 'style-electronic', name_en: 'Electronic', parent_id: 'electronic' },
+      { id: 'style-jungle', name_en: 'Jungle', name_ru: 'Джангл', parent_id: 'electronic' },
+      { id: 'style-punk', name_en: 'Punk', parent_id: 'rock' },
+    ],
+    memberships: { 1: ['style-electronic', 'style-punk', 'style-jungle'] },
+  };
+  const resolve = createTrackMoodResolver(data, 'ru');
+  expect(resolve({ id: 1 })).toEqual({ family: 'electronic', style: 'Джангл' });
+  expect(resolve({ genre: 'Electronic', aurora_family: 'rock', aurora_style: 'Punk' })).toEqual({
+    family: 'electronic', style: null,
+  });
+  expect(resolve({ aurora_family: 'electronic', aurora_style: 'Jungle' }).style).toBe('Джангл');
+  expect(resolve({ aurora_family: 'hip-hop', aurora_style: 'Hip Hop' }).style).toBeNull();
+  expect(resolve({ aurora_family: 'hip-hop', aurora_style: 'Cloud Rap' }).style).toBe('Cloud Rap');
+  expect(resolve({ aurora_family: 'hip-hop', aurora_style: 'Punk' }).style).toBeNull();
+  expect(resolve({ auto_genres: [{ name: 'Punk', confidence: 0.8 }] }).style).toBe('Punk');
+});
+
+test('uses server hints, split tags and classifier metadata without changing catalog membership', () => {
+  const resolve = createTrackMoodResolver(catalog);
+  expect(resolve({ id: 1, aurora_family: 'pop' })?.family).toBe('rock');
+  expect(resolve({ id: 5, aurora_family: 'hip-hop' })?.family).toBe('hip-hop');
+  expect(resolve({ id: 5, genre: 'Unknown; Hip-Hop/Rap', aurora_family: 'rock' })?.family).toBe('hip-hop');
+  expect(resolve({ id: 5, auto_genres: [{ name: 'Punk', confidence: 0.62 }] })?.family).toBe('rock');
+  expect(resolve({ id: 5, aurora_family: 'constructor' })).toBeNull();
+  expect(catalog.memberships[5]).toBeUndefined();
 });

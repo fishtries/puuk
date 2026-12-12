@@ -10,6 +10,77 @@ export const defaultMoods = [
 const limit = defaultMoods.length;
 const defaultMoodOrder = new Map(defaultMoods.map((id, i) => [id, i]));
 
+// Shader slots stay fixed even when the personalized shelf changes order.
+export const motionIndex = {
+  electronic: 1,
+  'hip-hop': 2,
+  pop: 3,
+  latin: 4,
+  ambient: 5,
+  rock: 6,
+  'folk-country': 7,
+  'funk-disco': 8,
+  'rnb-soul': 9,
+  jazz: 10,
+  reggae: 11,
+  soundtracks: 12,
+};
+
+const genreKey = name => typeof name === 'string'
+  ? name.trim().toLowerCase().replace(/[\s_-]+/g, '-')
+  : '';
+
+// Build the lookup once per catalog. Queue entries often have only a track ID.
+export function createTrackMoodResolver(catalog, language = 'en') {
+  const families = new Map(Object.keys(motionIndex).map(family => [family, { family, style: null }]));
+  const names = new Map(families);
+  for (const item of [...(catalog?.families ?? []), ...(catalog?.styles ?? [])]) {
+    const base = families.get(item.parent_id) ?? families.get(item.id);
+    if (!base) continue;
+    const label = (language === 'ru' && item.name_ru) || item.name_en || item.name_ru;
+    const isStyle = item.parent_id && label && names.get(genreKey(item.name_en)) !== base;
+    const info = isStyle ? { family: base.family, style: label } : base;
+    for (const name of [item.id, item.name_en, item.name_ru, ...(item.aliases ?? [])]) {
+      if (name) names.set(genreKey(name), info);
+    }
+  }
+  return track => {
+    const id = getTrackId(track);
+    const styles = id == null ? null : catalog?.memberships?.[id];
+    // Keep the first known family, then take the first more specific tag
+    // within it. Never show a style from another genre over this surface.
+    let primary = null;
+    function consider(info) {
+      if (info && (!primary || (primary.family === info.family && !primary.style))) primary = info;
+    }
+    for (const style of styles ?? []) {
+      consider(names.get(genreKey(style)));
+      if (primary?.style) return primary;
+    }
+    const tag = track?.genre;
+    if (typeof tag === 'string') {
+      for (const name of [tag, ...tag.split(/[;,/]/)]) {
+        consider(names.get(genreKey(name)));
+        if (primary?.style) return primary;
+      }
+    }
+    const base = families.get(track?.aurora_family);
+    if (base) {
+      const style = typeof track.aurora_style === 'string' ? track.aurora_style.trim() : '';
+      const known = names.get(genreKey(style));
+      consider(base);
+      if (style && !known) consider({ family: base.family, style });
+      if (known?.family === base.family) consider(known);
+    }
+    if (Array.isArray(track?.auto_genres)) {
+      for (const item of track.auto_genres) {
+        if (item?.confidence > 0) consider(names.get(genreKey(item.name)));
+      }
+    }
+    return primary;
+  };
+}
+
 // History here is the chronological response, before the recently listened
 // shelf diversifies artists and limits the number of displayed tracks.
 export function rankHomeMoods(catalog, history = [], ratings = {}) {

@@ -1,7 +1,7 @@
 import { authFetch, getAuthSessionGeneration, SERVER_URL } from '../api';
 import { getOfflineSession, isOfflineSessionCurrent } from '../../../offline/session';
 import { localGenreCatalog, localGenrePage, saveGenreProjection } from '../../../offline/genreMixes';
-import { getGenreCatalog, getGenrePage, searchGenreStyles } from '../genreMixes';
+import { getGenreCatalog, getGenrePage, getTrackAuroraHint, searchGenreStyles } from '../genreMixes';
 
 jest.mock('../api', () => ({
   authFetch: jest.fn(),
@@ -24,6 +24,20 @@ const catalog = {
 };
 
 beforeEach(() => jest.clearAllMocks());
+
+test('fetches the palette and style together and discards a late response after cancellation', async () => {
+  const { signal } = new AbortController();
+  const hint = { aurora_family: 'hip-hop', aurora_style: 'Cloud Rap' };
+  authFetch.mockResolvedValue({ ok: true, json: async () => hint });
+  await expect(getTrackAuroraHint('song 1', signal)).resolves.toEqual(hint);
+  expect(authFetch).toHaveBeenCalledWith('/api/genre-mixes/aurora/song%201', expect.objectContaining({
+    signal, background: true, retry: 0,
+  }));
+  const controller = new AbortController();
+  const result = getTrackAuroraHint('song 2', controller.signal);
+  controller.abort();
+  await expect(result).rejects.toMatchObject({ name: 'AbortError' });
+});
 
 test('search resolves Russian and original-name aliases independent of case', () => {
   expect(searchGenreStyles(catalog, 'джангл')).toEqual(catalog.styles);

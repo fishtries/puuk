@@ -23,6 +23,44 @@ test('each genre can transition to every other genre and back to your mix', () =
   }
 });
 
+test('switches preserve blend velocity, including a reversal and a late skip', () => {
+  const wave = createWave(2);
+  wave(0, 6);
+  const delta = 0.1;
+  for (const [time, from, to] of [[1200, 6, 2], [1270, 2, 1], [3660, 1, 5]]) {
+    const before = wave(time - delta, from);
+    const at = wave(time, to);
+    const after = wave(time + delta, to);
+    for (let i = 0; i < at.length; i++) {
+      const incoming = (at[i] - before[i]) * 1000 / delta;
+      const outgoing = (after[i] - at[i]) * 1000 / delta;
+      expect(Math.abs(outgoing - incoming)).toBeLessThan(0.001);
+    }
+  }
+  expect(wave(6060, 5)[5]).toBe(1);
+});
+
+test('a later skip cannot extend the GPU work for an earlier genre', () => {
+  const wave = createWave(2);
+  wave(0, 6);
+  wave(500, 1);
+  wave(1000, 5);
+  expect(wave(2400, 5)[2]).toBe(0);
+  expect(wave(2900, 5)[6]).toBe(0);
+  expect(wave(3400, 5)[5]).toBe(1);
+});
+
+test('quick skips keep the blend normalized and settle on the most recent track', () => {
+  const wave = createWave(0);
+  for (let t = 0; t < 12000; t += 32) {
+    const w = wave(t, Math.floor(t / 192) % 13);
+    expect(Math.min(...w)).toBeGreaterThanOrEqual(-1e-12);
+    expect(w.reduce((s, v) => s + v, 0)).toBeCloseTo(1, 10);
+  }
+  wave(12000, 3);
+  expect(wave(14400, 3)[3]).toBe(1);
+});
+
 test('idle frames reuse weights without changing the origin of a later transition', () => {
   const wave = createWave(6);
   const rock = wave(0, 6);
@@ -129,15 +167,15 @@ test('createRenderer sets up all passes including precomputed overhead map and r
 
   const render = createRenderer(gl, 0);
   expect(boundUnits).toEqual([0, 1, 2, 3, 4, 5, 6]);
-  // Starts with lightweight amber shader + 4 post passes (lazy full uber-shader not compiled yet)
-  expect(gl.createProgram).toHaveBeenCalledTimes(5);
-  expect(deletedShaders).toHaveLength(5);
+  expect(gl.createProgram).toHaveBeenCalledTimes(6);
+  expect(deletedShaders).toHaveLength(7);
   expect(gl.uniform1i).toHaveBeenCalledWith(expect.stringContaining(':overheadMap'), 6);
 
   render(0, 0, false);
+  expect(gl.uniform3f).toHaveBeenCalledWith(expect.stringContaining(':first'), 1, 0, 0);
   render(16, 1, true);
-  // First transition frame starts blending into mood 1 and lazily compiles the full shader + frees vertex shader
   render(32, 1, true);
+  // The first track switch must not compile, link, or allocate another program.
   expect(gl.createProgram).toHaveBeenCalledTimes(6);
   expect(deletedShaders).toHaveLength(7); // 6 fragment shaders + 1 shared vertex shader
   expect(gl.endFrameEXP).toHaveBeenCalledTimes(3);

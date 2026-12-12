@@ -46,6 +46,17 @@ export async function getGenreCatalog(options = {}) {
   return catalog;
 }
 
+export async function getTrackAuroraHint(id, signal) {
+  const { assertCurrent } = context({ signal });
+  const data = await json('aurora/' + encodeURIComponent(id), {
+    signal, background: true, retry: 0, timeout: 3000,
+  });
+  assertCurrent();
+  return data?.aurora_family
+    ? { aurora_family: data.aurora_family, aurora_style: data.aurora_style }
+    : null;
+}
+
 const fold = text => String(text ?? '').normalize('NFKC').trim().toLowerCase();
 
 export function searchGenreStyles(catalog, query) {
