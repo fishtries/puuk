@@ -3,6 +3,10 @@ import TestRenderer, { act } from 'react-test-renderer';
 import { AccessibilityInfo, AppState, TouchableOpacity, Text } from 'react-native';
 import YourMixCard from '../YourMixCard';
 
+jest.mock('react-native-worklets', () => ({
+  scheduleOnRN: (fn, ...args) => fn(...args),
+}));
+
 jest.mock('react-native-reanimated', () => {
   const { View, Text } = require('react-native');
   return {

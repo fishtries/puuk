@@ -17,6 +17,7 @@ const sky = [
 ];
 
 function ease(x) {
+  'worklet';
   // cubic-bezier(.49, 0, .51, 1), as in the native renderer.
   let t = x;
   for (let i = 0; i < 4; i++) {
@@ -29,12 +30,13 @@ function ease(x) {
 // these vectors: a tap may also retain one as its starting state.
 const resting = sky.map((_, index) => sky.map((_, i) => Number(i === index)));
 
-export function createWave(initial) {
+export function createWave(initial, presets = resting) {
+  'worklet';
   let target = initial;
   let start = -2400;
-  let origin = resting[initial];
+  let origin = presets[initial];
   return (time, selected) => {
-    let weights = resting[target];
+    let weights = presets[target];
     if (time - start < 2400) {
       const progress = ease((time - start) / 2400);
       weights = origin.map((weight, i) =>
@@ -54,6 +56,7 @@ export function createWave(initial) {
 // Integrate speed instead of scaling elapsed time: pausing at any point
 // must keep the folds where they are. Genre transitions use real time.
 export function createMotionClock() {
+  'worklet';
   let lastTime = 0;
   let elapsed = 0;
   let speed;
@@ -71,8 +74,10 @@ export function createMotionClock() {
 }
 
 export function createRenderer(gl, initial) {
+  'worklet';
   const motionClock = createMotionClock();
-  const wave = createWave(initial);
+  // Preserve reference equality for the fast amber path across worklet closures.
+  const wave = createWave(initial, resting);
   function shader(type, source) {
     const object = gl.createShader(type);
     gl.shaderSource(object, source);

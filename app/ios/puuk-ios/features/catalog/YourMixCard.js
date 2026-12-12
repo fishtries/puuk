@@ -129,7 +129,6 @@ const ExpoAurora =
 const AuroraMotion = React.memo(function AuroraMotion({
   mood,
   paused = false,
-  frameIntervalMs = 32,
   onReady,
   onFallback,
 }) {
@@ -147,7 +146,7 @@ const AuroraMotion = React.memo(function AuroraMotion({
       <ExpoAurora
         isPlaying={isPlaying}
         paused={paused}
-        frameIntervalMs={frameIntervalMs}
+        frameIntervalMs={32}
         index={mood?.index ?? 0}
         onReady={onReady}
         onFailure={handleFailure}
@@ -404,7 +403,6 @@ const YourMixCard = React.memo(function YourMixCard({
               <AuroraMotion
                 mood={mood}
                 paused={pauseAurora}
-                frameIntervalMs={isStarting ? 64 : 32}
                 onReady={handleAuroraReady}
                 onFallback={handleAuroraFallback}
               />

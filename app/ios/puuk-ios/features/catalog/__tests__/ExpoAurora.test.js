@@ -3,7 +3,25 @@ import TestRenderer, { act } from 'react-test-renderer';
 import { createRenderer } from '../aurora/renderer';
 import ExpoAurora from '../aurora/ExpoAurora';
 
-jest.mock('expo-gl', () => ({ GLView: 'GLView' }));
+let mockFrame;
+const mockGLContext = jest.fn();
+jest.mock('expo-gl', () => ({
+  GLView: 'GLView',
+  getWorkletContext: id => mockGLContext(id),
+}));
+jest.mock('react-native-reanimated', () => {
+  const React = require('react');
+  return {
+    useSharedValue: initial => React.useRef({ value: initial }).current,
+    useFrameCallback: callback => React.useEffect(() => {
+      mockFrame = callback;
+      return () => { mockFrame = null; };
+    }, [callback]),
+  };
+});
+jest.mock('react-native-worklets', () => ({
+  scheduleOnRN: (fn, ...args) => fn(...args),
+}));
 jest.mock('../aurora/renderer', () => ({ createRenderer: jest.fn() }));
 
 test('Expo Go advances the shader clock across mood changes and stops on unmount', () => {
@@ -78,8 +96,80 @@ test('disables MSAA, preserves clock across pause/resume, and paces frames via f
     expect(render).toHaveBeenLastCalledWith(32, 2, true);
     act(() => frames[5](5164));
     expect(render).toHaveBeenLastCalledWith(64, 2, true);
+
+    // A 300ms JS stall advances only one bounded step, with no catch-up burst.
+    act(() => frames[6](5464));
+    expect(render).toHaveBeenLastCalledWith(114, 2, true);
+    act(() => frames[7](5480));
+    expect(render).toHaveBeenCalledTimes(5);
+    act(() => frames[8](5496));
+    expect(render).toHaveBeenLastCalledWith(146, 2, true);
+    expect(createRenderer).toHaveBeenCalledTimes(1);
     act(() => tree.unmount());
   } finally {
+    jest.restoreAllMocks();
+  }
+});
+
+
+test('UI frames survive track and mood changes without a JS frame loop', () => {
+  const render = jest.fn();
+  const onReady = jest.fn();
+  const uiGL = {};
+  const raf = jest.spyOn(global, 'requestAnimationFrame').mockImplementation(() => 1);
+  createRenderer.mockReset().mockReturnValue(render);
+  mockGLContext.mockReturnValue(uiGL);
+  let tree;
+  try {
+    act(() => {
+      tree = TestRenderer.create(<ExpoAurora index={0} onReady={onReady} frameIntervalMs={32} />);
+    });
+    const glView = tree.root.findByType('GLView');
+    expect(glView.props.enableExperimentalWorkletSupport).toBe(true);
+    act(() => glView.props.onContextCreate({ contextId: 7 }));
+    const firstCallback = mockFrame;
+    act(() => mockFrame({ timestamp: 100, timeSincePreviousFrame: null }));
+    act(() => mockFrame({ timestamp: 116, timeSincePreviousFrame: 16 }));
+    act(() => tree.update(<ExpoAurora index={4} onReady={onReady} frameIntervalMs={32} isPlaying />));
+    expect(mockFrame).toBe(firstCallback);
+    act(() => mockFrame({ timestamp: 132, timeSincePreviousFrame: 16 }));
+    act(() => tree.update(<ExpoAurora index={4} paused onReady={onReady} />));
+    expect(mockFrame).toBeNull();
+    act(() => tree.update(<ExpoAurora index={4} onReady={onReady} />));
+    act(() => mockFrame({ timestamp: 5132, timeSincePreviousFrame: null }));
+    expect(mockGLContext).toHaveBeenCalledWith(7);
+    expect(createRenderer).toHaveBeenCalledTimes(1);
+    expect(createRenderer).toHaveBeenCalledWith(uiGL, 0);
+    expect(render.mock.calls).toEqual([[0, 0, false], [32, 4, true], [32, 4, false]]);
+    expect(onReady).toHaveBeenCalledTimes(1);
+    expect(raf).not.toHaveBeenCalled();
+  } finally {
+    act(() => tree.unmount());
+    jest.restoreAllMocks();
+  }
+  expect(mockFrame).toBeNull();
+});
+
+test('missing worklet context switches to a single JS loop on the same surface', () => {
+  const jsGL = { contextId: 9 };
+  const render = jest.fn();
+  const frames = [];
+  mockGLContext.mockReturnValue(undefined);
+  createRenderer.mockReset().mockReturnValue(render);
+  jest.spyOn(global, 'requestAnimationFrame').mockImplementation(callback => frames.push(callback));
+  jest.spyOn(global, 'cancelAnimationFrame').mockImplementation(() => {});
+  let tree;
+  try {
+    act(() => { tree = TestRenderer.create(<ExpoAurora index={3} isPlaying />); });
+    act(() => tree.root.findByType('GLView').props.onContextCreate(jsGL));
+    act(() => mockFrame({ timestamp: 100, timeSincePreviousFrame: null }));
+    expect(mockFrame).toBeNull();
+    expect(frames).toHaveLength(1);
+    act(() => frames[0](132));
+    expect(createRenderer).toHaveBeenCalledWith(jsGL, 3);
+    expect(render.mock.calls).toEqual([[0, 3, true]]);
+  } finally {
+    act(() => tree.unmount());
     jest.restoreAllMocks();
   }
 });
