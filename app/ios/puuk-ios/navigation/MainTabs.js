@@ -66,7 +66,7 @@ const HomeTab = React.memo(function HomeTab({ isCovered, ...props }) {
   if (!ready) {
     return <TabContentPlaceholder heroHeight={insets.top + APP_HEADER_HEIGHT + 215} covers />;
   }
-  return <HomeScreen {...props} isVisible={focused && !isCovered} />;
+  return <HomeScreen {...props} isVisible={focused} isCovered={isCovered} />;
 });
 
 function LibraryTab(props) {
@@ -321,33 +321,107 @@ const MainTabsScreen = React.memo(function MainTabsScreen({
     onDismiss,
   ]);
 
-  const renderLayout = ({ state, children }) => {
-    const activeTab = state.routes[state.index].name;
-    return (
-      <View style={{ flex: 1, backgroundColor: '#000' }}>
-        {children}
-        {tracingTabs && <TabCommitTrace tab={activeTab} />}
-        <SafeAreaView
-          edges={['top']}
-          pointerEvents={activeTab === 'Home' ? 'box-none' : 'auto'}
-          style={{
-            position: 'absolute', top: 0, left: 0, right: 0,
-            backgroundColor: activeTab === 'Home' ? 'transparent' : '#000',
-          }}
-        >
-          <AppHeader
-            activeTab={activeTab}
-            currentUser={currentUser}
-            onOpenAuthModal={onOpenAuthModal}
-            onAddPlaylist={() => DeviceEventEmitter.emit('PUUK_CREATE_PLAYLIST')}
-            syncStatus={syncStatus}
-            onRetry={onRetry}
-          />
-        </SafeAreaView>
+  const handleAddPlaylist = useCallback(() => {
+    DeviceEventEmitter.emit('PUUK_CREATE_PLAYLIST');
+  }, []);
+
+  const renderLayout = useCallback(
+    ({ state, children }) => {
+      const activeTab = state.routes[state.index].name;
+      return (
+        <View style={styles.layoutRoot}>
+          {children}
+          {tracingTabs && <TabCommitTrace tab={activeTab} />}
+          <SafeAreaView
+            edges={['top']}
+            pointerEvents={activeTab === 'Home' ? 'box-none' : 'auto'}
+            style={[
+              styles.headerOverlay,
+              activeTab === 'Home'
+                ? styles.headerOverlayHome
+                : styles.headerOverlaySolid,
+            ]}
+          >
+            <AppHeader
+              activeTab={activeTab}
+              currentUser={currentUser}
+              onOpenAuthModal={onOpenAuthModal}
+              onAddPlaylist={handleAddPlaylist}
+              syncStatus={syncStatus}
+              onRetry={onRetry}
+            />
+          </SafeAreaView>
+        </View>
+      );
+    },
+    [currentUser, onOpenAuthModal, handleAddPlaylist, syncStatus, onRetry],
+  );
+
+  const insetScene = useMemo(
+    () => ({ paddingTop: insets.top + APP_HEADER_HEIGHT }),
+    [insets.top],
+  );
+
+  const renderTabBar = useCallback(
+    (props) => (
+      <View
+        style={styles.tabBarWrapper}
+        onTouchStartCapture={
+          tracingTabs ? (event) => recordTabTouch('down', event) : undefined
+        }
+        onTouchEndCapture={
+          tracingTabs ? (event) => recordTabTouch('up', event) : undefined
+        }
+        pointerEvents={isPlayerVisible ? 'none' : 'auto'}
+      >
+        {experiment === 'no-tab-pan' ? (
+          <View>
+            <BottomTabBar {...props} />
+          </View>
+        ) : (
+          <GestureDetector gesture={tabBarSwipeGesture}>
+            <View>
+              <BottomTabBar {...props} />
+            </View>
+          </GestureDetector>
+        )}
       </View>
-    );
-  };
-  const insetScene = { paddingTop: insets.top + APP_HEADER_HEIGHT };
+    ),
+    [isPlayerVisible, tabBarSwipeGesture],
+  );
+
+  const renderTabBarBackground = useCallback(
+    () => (
+      <View style={StyleSheet.absoluteFill}>
+        {experiment !== 'no-tab-blur' && (
+          <BlurView
+            tint={Platform.OS === 'ios' ? 'systemChromeMaterialDark' : 'dark'}
+            intensity={95}
+            style={StyleSheet.absoluteFill}
+          />
+        )}
+        <View style={[StyleSheet.absoluteFill, styles.tabBarScrim]} />
+      </View>
+    ),
+    [],
+  );
+
+  const hasCurrentTrack = Boolean(currentTrack);
+  const bottomInset = insets?.bottom || 16;
+  const screenOptions = useMemo(
+    () => ({
+      lazy: false,
+      headerShown: false,
+      safeAreaInsets: { bottom: hasCurrentTrack ? 6 : bottomInset },
+      tabBarStyle: styles.tabBarStyle,
+      tabBarBackground: renderTabBarBackground,
+      tabBarActiveTintColor: accentColor,
+      tabBarInactiveTintColor: '#8E8E93',
+      tabBarLabelStyle: styles.tabBarLabelStyle,
+      tabBarIconStyle: styles.tabBarIconStyle,
+    }),
+    [hasCurrentTrack, bottomInset, renderTabBarBackground, accentColor],
+  );
 
   const homeOptions = useMemo(
     () => ({
@@ -375,66 +449,8 @@ const MainTabsScreen = React.memo(function MainTabsScreen({
     <Tab.Navigator
       layout={renderLayout}
       screenListeners={screenListeners}
-      tabBar={(props) => (
-        <View
-          style={{
-            position: 'absolute',
-            bottom: 0,
-            left: 0,
-            right: 0,
-          }}
-          onTouchStartCapture={tracingTabs ? event => recordTabTouch('down', event) : undefined}
-          onTouchEndCapture={tracingTabs ? event => recordTabTouch('up', event) : undefined}
-          pointerEvents={isPlayerVisible ? 'none' : 'auto'}
-        >
-          {experiment === 'no-tab-pan' ? (
-            <View><BottomTabBar {...props} /></View>
-          ) : (
-            <GestureDetector gesture={tabBarSwipeGesture}>
-              <View><BottomTabBar {...props} /></View>
-            </GestureDetector>
-          )}
-        </View>
-      )}
-      screenOptions={{
-        lazy: false,
-        headerShown: false,
-        safeAreaInsets: { bottom: currentTrack ? 6 : insets?.bottom || 16 },
-        tabBarStyle: {
-          borderTopColor: 'rgba(255, 255, 255, 0.15)',
-          borderTopWidth: StyleSheet.hairlineWidth,
-          backgroundColor: 'transparent',
-          elevation: 0,
-        },
-        tabBarBackground: () => (
-          <View style={StyleSheet.absoluteFill}>
-            {experiment !== 'no-tab-blur' && <BlurView
-              tint={
-                Platform.OS === 'ios' ? 'systemChromeMaterialDark' : 'dark'
-              }
-              intensity={95}
-              style={StyleSheet.absoluteFill}
-            />}
-            <View
-              style={[
-                StyleSheet.absoluteFill,
-                { backgroundColor: 'rgba(0, 0, 0, 0.35)' },
-              ]}
-            />
-          </View>
-        ),
-        tabBarActiveTintColor: accentColor,
-        tabBarInactiveTintColor: '#8E8E93',
-        tabBarLabelStyle: {
-          fontSize: 10,
-          fontWeight: '500',
-          letterSpacing: 0.12,
-          marginBottom: Platform.OS === 'ios' ? 0 : 3,
-        },
-        tabBarIconStyle: {
-          marginTop: 4,
-        },
-      }}
+      tabBar={renderTabBar}
+      screenOptions={screenOptions}
     >
       <Tab.Screen
         name="Home"
@@ -493,6 +509,30 @@ const MainTabsScreen = React.memo(function MainTabsScreen({
       </Tab.Screen>
     </Tab.Navigator>
   );
+});
+
+const styles = StyleSheet.create({
+  layoutRoot: { flex: 1, backgroundColor: '#000' },
+  headerOverlay: { position: 'absolute', top: 0, left: 0, right: 0 },
+  headerOverlayHome: { backgroundColor: 'transparent' },
+  headerOverlaySolid: { backgroundColor: '#000' },
+  tabBarWrapper: { position: 'absolute', bottom: 0, left: 0, right: 0 },
+  tabBarScrim: { backgroundColor: 'rgba(0, 0, 0, 0.35)' },
+  tabBarStyle: {
+    borderTopColor: 'rgba(255, 255, 255, 0.15)',
+    borderTopWidth: StyleSheet.hairlineWidth,
+    backgroundColor: 'transparent',
+    elevation: 0,
+  },
+  tabBarLabelStyle: {
+    fontSize: 10,
+    fontWeight: '500',
+    letterSpacing: 0.12,
+    marginBottom: Platform.OS === 'ios' ? 0 : 3,
+  },
+  tabBarIconStyle: {
+    marginTop: 4,
+  },
 });
 
 export default MainTabsScreen;

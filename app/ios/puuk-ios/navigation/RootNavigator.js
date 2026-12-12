@@ -184,6 +184,16 @@ const RootNavigator = React.memo(function RootNavigator({
     clearTimeout(activePill.current?.handoffTimeout);
     activePill.current = null;
   }, []);
+  const mainTabsNavRef = useRef(null);
+  const handleOpenGenreFamily = useCallback(
+    (item, source) => {
+      if (mainTabsNavRef.current) {
+        openGenreFamily(mainTabsNavRef.current, item, source);
+      }
+    },
+    [openGenreFamily],
+  );
+
   // The full-screen pop starts between the row actions. iOS also has a separate screen-edge pop.
   const trackListOptions = React.useMemo(() => ({
     fullScreenGestureEnabled: true,
@@ -192,43 +202,46 @@ const RootNavigator = React.memo(function RootNavigator({
   const screens = (
     <Stack.Navigator screenOptions={{ headerShown: false }}>
       <Stack.Screen name="MainTabs">
-        {(props) => (
-          <MainTabsScreen
-            {...props}
-            tracks={tracks}
-            isPlaying={isPlaying}
-            currentTrack={currentTrack}
-            playTrack={playTrack}
-            playTrackList={playTrackList}
-            startWave={startWave}
-            isModalOpen={isModalOpen}
-            setTrackToManage={setTrackToManage}
-            currentUser={currentUser}
-            onOpenAuthModal={onOpenAuthModal}
-            expandProgress={expandProgress}
-            isPlayerVisible={isPlayerVisible}
-            onExpand={onExpand}
-            dismissProgress={dismissProgress}
-            dismissDragY={dismissDragY}
-            onDismiss={onDismiss}
-            onLoadMoreTracks={onLoadMoreTracks}
-            hasMoreTracks={hasMoreTracks}
-            isLoadingMoreTracks={isLoadingMoreTracks}
-            onRefreshTracks={onRefreshTracks}
-            syncStatus={syncStatus}
-            onRetry={onRetry}
-            moodRatings={moodRatings}
-            genreCatalog={genreCatalog}
-            genreCatalogLoading={genreCatalogLoading}
-            genreCatalogError={genreCatalogError}
-            genreOffline={genreOffline}
-            onOpenGenreFamily={(item, source) => openGenreFamily(props.navigation, item, source)}
-            returningGenreId={pill?.closing ? pill.item.id : undefined}
-            onRetryGenreCatalog={onRetryGenreCatalog}
-            playingGenre={playingGenre}
-            onPlayGenre={onPlayGenre}
-          />
-        )}
+        {(props) => {
+          mainTabsNavRef.current = props.navigation;
+          return (
+            <MainTabsScreen
+              {...props}
+              tracks={tracks}
+              isPlaying={isPlaying}
+              currentTrack={currentTrack}
+              playTrack={playTrack}
+              playTrackList={playTrackList}
+              startWave={startWave}
+              isModalOpen={isModalOpen}
+              setTrackToManage={setTrackToManage}
+              currentUser={currentUser}
+              onOpenAuthModal={onOpenAuthModal}
+              expandProgress={expandProgress}
+              isPlayerVisible={isPlayerVisible}
+              onExpand={onExpand}
+              dismissProgress={dismissProgress}
+              dismissDragY={dismissDragY}
+              onDismiss={onDismiss}
+              onLoadMoreTracks={onLoadMoreTracks}
+              hasMoreTracks={hasMoreTracks}
+              isLoadingMoreTracks={isLoadingMoreTracks}
+              onRefreshTracks={onRefreshTracks}
+              syncStatus={syncStatus}
+              onRetry={onRetry}
+              moodRatings={moodRatings}
+              genreCatalog={genreCatalog}
+              genreCatalogLoading={genreCatalogLoading}
+              genreCatalogError={genreCatalogError}
+              genreOffline={genreOffline}
+              onOpenGenreFamily={handleOpenGenreFamily}
+              returningGenreId={pill?.closing ? pill.item.id : undefined}
+              onRetryGenreCatalog={onRetryGenreCatalog}
+              playingGenre={playingGenre}
+              onPlayGenre={onPlayGenre}
+            />
+          );
+        }}
       </Stack.Screen>
       <Stack.Screen name="Settings">
         {(props) => <SettingsScreen {...props} currentUser={currentUser} />}
