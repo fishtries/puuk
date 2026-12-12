@@ -242,12 +242,13 @@ const MainTabsScreen = React.memo(function MainTabsScreen({
 
   const insets = useSafeAreaInsets();
 
+  const hasCurrentTrack = Boolean(currentTrack);
   const tabBarSwipeGesture = useMemo(() => {
     return Gesture.Pan()
       .activeOffsetY([-8, 8])
       .onUpdate((event) => {
         'worklet';
-        if (!currentTrack) return;
+        if (!hasCurrentTrack) return;
         if (event.translationY <= 0) {
           if (dismissDragY) dismissDragY.value = 0;
           if (expandProgress) {
@@ -263,7 +264,7 @@ const MainTabsScreen = React.memo(function MainTabsScreen({
       })
       .onEnd((event) => {
         'worklet';
-        if (!currentTrack) return;
+        if (!hasCurrentTrack) return;
         if (event.translationY < -35 || event.velocityY < -200) {
           if (dismissDragY) dismissDragY.value = 0;
           if (expandProgress) {
@@ -313,7 +314,7 @@ const MainTabsScreen = React.memo(function MainTabsScreen({
         }
       });
   }, [
-    currentTrack,
+    hasCurrentTrack,
     expandProgress,
     onExpand,
     dismissProgress,
@@ -406,7 +407,6 @@ const MainTabsScreen = React.memo(function MainTabsScreen({
     [],
   );
 
-  const hasCurrentTrack = Boolean(currentTrack);
   const bottomInset = insets?.bottom || 16;
   const screenOptions = useMemo(
     () => ({

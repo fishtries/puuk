@@ -62,8 +62,10 @@ const MiniPlayerBar = ({
     };
   });
 
+  const hasNext = Boolean(nextTrack);
+  const hasPrevious = Boolean(previousTrack);
   const nextTrackAnimatedStyle = useAnimatedStyle(() => {
-    if (!nextTrack || !trackSwipeX) return { display: 'none' };
+    if (!hasNext || !trackSwipeX) return { display: 'none' };
     const swipeX = trackSwipeX.value;
     return {
       transform: [{ translateX: slideDistance + swipeX }],
@@ -72,7 +74,7 @@ const MiniPlayerBar = ({
   });
 
   const prevTrackAnimatedStyle = useAnimatedStyle(() => {
-    if (!previousTrack || !trackSwipeX) return { display: 'none' };
+    if (!hasPrevious || !trackSwipeX) return { display: 'none' };
     const swipeX = trackSwipeX.value;
     return {
       transform: [{ translateX: -slideDistance + swipeX }],

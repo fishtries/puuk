@@ -1,3 +1,4 @@
+import { useSwipeAction } from '../hooks/useSwipeAction';
 import { useTranslation } from '../shared/localization/useLanguage';
 import { getSettings } from '../shared/storage/settings';
 import { musicLabel } from '../shared/localization/musicLabel';
@@ -35,6 +36,7 @@ import Animated, {
   withSpring,
   withTiming,
   runOnJS,
+  runOnUI,
   interpolate,
   Extrapolation,
   Easing,
@@ -322,16 +324,8 @@ const FullPlayerModal = ({
     return null;
   }, [previousTrack, history, currentTrack]);
 
-  const hasNextShared = useSharedValue(false);
-  const hasPrevShared = useSharedValue(false);
-
-  useEffect(() => {
-    hasNextShared.value = Boolean(effectiveNextTrack);
-  }, [effectiveNextTrack]);
-
-  useEffect(() => {
-    hasPrevShared.value = Boolean(effectivePrevTrack);
-  }, [effectivePrevTrack]);
+  const hasNext = Boolean(effectiveNextTrack);
+  const hasPrev = Boolean(effectivePrevTrack);
 
   useEffect(() => {
     if (!isPlayerVisible || !preparePanels) return;
@@ -355,33 +349,25 @@ const FullPlayerModal = ({
       fallbackTimeoutRef.current = null;
     }
 
-    if (transitionDirection.value === 1) {
-      // Swiped to NEXT: old track exited left (-width).
-      // New track enters from the RIGHT (+width * 0.45) and springs into 0.
-      albumSwipeX.value = width * 0.45;
-      albumSwipeX.value = withSpring(0, {
-        damping: 28,
-        stiffness: 220,
-        mass: 0.8,
-        reduceMotion: ReduceMotion.System,
-      });
-    } else if (transitionDirection.value === -1) {
-      // Swiped to PREV: old track exited right (+width).
-      // New track enters from the LEFT (-width * 0.45) and springs into 0.
-      albumSwipeX.value = -width * 0.45;
-      albumSwipeX.value = withSpring(0, {
-        damping: 28,
-        stiffness: 220,
-        mass: 0.8,
-        reduceMotion: ReduceMotion.System,
-      });
-    } else {
-      albumSwipeX.value = 0;
-    }
-
-    transitionDirection.value = 0;
-    isTransitioningShared.value = false;
-    isSwipingAlbum.value = false;
+    // Keep the direction read and reset together without blocking JS on the UI thread.
+    runOnUI(() => {
+      'worklet';
+      const direction = transitionDirection.value;
+      if (direction !== 0) {
+        albumSwipeX.value = direction * width * 0.45;
+        albumSwipeX.value = withSpring(0, {
+          damping: 28,
+          stiffness: 220,
+          mass: 0.8,
+          reduceMotion: ReduceMotion.System,
+        });
+      } else {
+        albumSwipeX.value = 0;
+      }
+      transitionDirection.value = 0;
+      isTransitioningShared.value = false;
+      isSwipingAlbum.value = false;
+    })();
   }, [getTrackId(currentTrack), width]);
 
   useEffect(() => {
@@ -396,7 +382,7 @@ const FullPlayerModal = ({
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
   }, []);
 
-  const handleSwipeNextComplete = useCallback(() => {
+  const handleSwipeNextComplete = useSwipeAction(() => {
     if (fallbackTimeoutRef.current) {
       clearTimeout(fallbackTimeoutRef.current);
     }
@@ -429,9 +415,9 @@ const FullPlayerModal = ({
     } else {
       fetchNextTrack?.();
     }
-  }, [fetchNextTrack, playTrack, upNextQueue, effectiveNextTrack]);
+  });
 
-  const handleSwipePrevComplete = useCallback(() => {
+  const handleSwipePrevComplete = useSwipeAction(() => {
     if (fallbackTimeoutRef.current) {
       clearTimeout(fallbackTimeoutRef.current);
     }
@@ -464,7 +450,7 @@ const FullPlayerModal = ({
     } else {
       playPreviousTrack?.({ force: true });
     }
-  }, [playPreviousTrack, playTrack, history, effectivePrevTrack]);
+  });
 
   const albumHorizontalGesture = useMemo(() => {
     return Gesture.Pan()
@@ -480,9 +466,9 @@ const FullPlayerModal = ({
         'worklet';
         if (isTransitioningShared.value) return;
         const dx = event.translationX;
-        if (dx > 0 && !hasPrevShared.value) {
+        if (dx > 0 && !hasPrev) {
           albumSwipeX.value = dx * 0.25;
-        } else if (dx < 0 && !hasNextShared.value) {
+        } else if (dx < 0 && !hasNext) {
           albumSwipeX.value = dx * 0.25;
         } else {
           albumSwipeX.value = dx;
@@ -495,7 +481,7 @@ const FullPlayerModal = ({
         const vx = event.velocityX;
         const threshold = width * 0.28;
 
-        if ((dx < -threshold || vx < -350) && hasNextShared.value) {
+        if ((dx < -threshold || vx < -350) && hasNext) {
           isTransitioningShared.value = true;
           transitionDirection.value = 1;
           runOnJS(triggerSwipeHaptic)();
@@ -515,7 +501,7 @@ const FullPlayerModal = ({
               }
             },
           );
-        } else if ((dx > threshold || vx > 350) && hasPrevShared.value) {
+        } else if ((dx > threshold || vx > 350) && hasPrev) {
           isTransitioningShared.value = true;
           transitionDirection.value = -1;
           runOnJS(triggerSwipeHaptic)();
@@ -572,6 +558,8 @@ const FullPlayerModal = ({
     isQueueVisible,
     width,
     triggerSwipeHaptic,
+    hasNext,
+    hasPrev,
     handleSwipeNextComplete,
     handleSwipePrevComplete,
   ]);

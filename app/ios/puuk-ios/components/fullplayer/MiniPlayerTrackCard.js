@@ -39,4 +39,4 @@ const MiniPlayerTrackCard = ({ track, title, artist, width, style, styles }) => 
   );
 };
 
-export default MiniPlayerTrackCard;
+export default React.memo(MiniPlayerTrackCard);

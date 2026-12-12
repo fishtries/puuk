@@ -1,3 +1,4 @@
+import { useSwipeAction } from './hooks/useSwipeAction';
 import { useTranslation } from './shared/localization/useLanguage';
 import React, {
   useState,
@@ -327,16 +328,8 @@ function AppContent() {
 
   const trackSwipeX = useSharedValue(0);
   const isSwipingTrack = useSharedValue(false);
-  const hasPrevTrack = useSharedValue(false);
-  const hasNextTrack = useSharedValue(false);
-
-  useEffect(() => {
-    hasPrevTrack.value = Boolean(previousTrack);
-  }, [previousTrack]);
-
-  useEffect(() => {
-    hasNextTrack.value = Boolean(nextTrack);
-  }, [nextTrack]);
+  const hasPrevTrack = Boolean(previousTrack);
+  const hasNextTrack = Boolean(nextTrack);
 
   useLayoutEffect(() => {
     trackSwipeX.value = 0;
@@ -497,7 +490,7 @@ function AppContent() {
     dismissPlayer();
   }, [triggerDismissHaptic, dismissPlayer]);
 
-  const handleSwipeNextComplete = useCallback(() => {
+  const handleSwipeNextComplete = useSwipeAction(() => {
     isSwipingTrack.value = false;
     try {
       Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
@@ -507,15 +500,9 @@ function AppContent() {
     } else if (nextTrack) {
       playTrack(nextTrack);
     }
-  }, [
-    fetchNextTrack,
-    playTrack,
-    upNextQueue.length,
-    nextTrack,
-    isSwipingTrack,
-  ]);
+  });
 
-  const handleSwipePrevComplete = useCallback(() => {
+  const handleSwipePrevComplete = useSwipeAction(() => {
     isSwipingTrack.value = false;
     try {
       Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
@@ -525,7 +512,7 @@ function AppContent() {
     } else if (previousTrack) {
       playTrack(previousTrack);
     }
-  }, [playPreviousTrack, playTrack, history, previousTrack, isSwipingTrack]);
+  });
 
   // Жесты мини-плеера: вертикальный управляет раскрытием, горизонтальный анимирует смену трека
   const miniPlayerSwipeGesture = useMemo(() => {
@@ -593,9 +580,9 @@ function AppContent() {
       .onUpdate((event) => {
         'worklet';
         const dx = event.translationX;
-        if (dx > 0 && !hasPrevTrack.value) {
+        if (dx > 0 && !hasPrevTrack) {
           trackSwipeX.value = dx * 0.25;
-        } else if (dx < 0 && !hasNextTrack.value) {
+        } else if (dx < 0 && !hasNextTrack) {
           trackSwipeX.value = dx * 0.25;
         } else {
           trackSwipeX.value = dx;
@@ -607,7 +594,7 @@ function AppContent() {
         const vx = event.velocityX;
         const threshold = slideDistance * 0.35;
 
-        if ((dx < -threshold || vx < -350) && hasNextTrack.value) {
+        if ((dx < -threshold || vx < -350) && hasNextTrack) {
           trackSwipeX.value = withTiming(
             -slideDistance,
             { duration: 200, easing: Easing.bezier(0.25, 1, 0.5, 1) },
@@ -618,7 +605,7 @@ function AppContent() {
               }
             },
           );
-        } else if ((dx > threshold || vx > 350) && hasPrevTrack.value) {
+        } else if ((dx > threshold || vx > 350) && hasPrevTrack) {
           trackSwipeX.value = withTiming(
             slideDistance,
             { duration: 200, easing: Easing.bezier(0.25, 1, 0.5, 1) },
@@ -647,6 +634,8 @@ function AppContent() {
   }, [
     height,
     slideDistance,
+    hasPrevTrack,
+    hasNextTrack,
     handleExpand,
     handleDismiss,
     handleSwipeNextComplete,

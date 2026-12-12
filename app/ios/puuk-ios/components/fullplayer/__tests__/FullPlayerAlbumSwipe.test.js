@@ -125,6 +125,7 @@ jest.mock('react-native-reanimated', () => {
     withSequence: (...args) => args[0],
     cancelAnimation: jest.fn(),
     runOnJS: (fn) => fn,
+    runOnUI: (fn) => fn,
     interpolate: () => 1,
     Extrapolation: { CLAMP: 'clamp' },
     Easing: {
@@ -292,6 +293,31 @@ describe('FullPlayerModal - Album Swipe to switch next/prev track', () => {
     expect(CoverImageModule.prefetchCover).toHaveBeenCalledWith(
       'https://puuk.app/cover0.jpg',
     );
+  });
+
+  it('keeps the swipe gesture installed and advances the latest queue after a track change', async () => {
+    const initialAdvance = jest.fn();
+    const nextAdvance = jest.fn();
+    const player = (track, next, advance) => (
+      <FullPlayerModal isPlayerVisible currentTrack={track} nextTrack={next}
+        upNextQueue={[next]} fetchNextTrack={advance} />
+    );
+    let renderer;
+    await act(async () => {
+      renderer = TestRenderer.create(player(mockPrevTrack, mockCurrentTrack, initialAdvance));
+    });
+    const gestures = () => mockPanGestures.filter(g =>
+      g.activeOffsetX.mock.calls.some(([range]) => range?.[0] === -12),
+    );
+    const [swipe] = gestures();
+    await act(async () => {
+      renderer.update(player(mockCurrentTrack, mockNextTrack, nextAdvance));
+    });
+    expect(gestures()).toHaveLength(1);
+    act(() => swipe._onEnd({ translationX: -150, velocityX: -400 }));
+    expect(nextAdvance).toHaveBeenCalledTimes(1);
+    expect(initialAdvance).not.toHaveBeenCalled();
+    await act(async () => renderer.unmount());
   });
 
   it('swiping left on album triggers fetchNextTrack and light haptic feedback', async () => {
