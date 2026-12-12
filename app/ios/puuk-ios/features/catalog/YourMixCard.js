@@ -4,7 +4,6 @@ import {
   View,
   Text,
   StyleSheet,
-  TouchableOpacity,
   AccessibilityInfo,
   AppState,
   Platform,
@@ -19,20 +18,13 @@ import {
   requireNativeViewManager,
   requireOptionalNativeModule,
 } from 'expo-modules-core';
-import { Ionicons } from '@expo/vector-icons';
 import { LinearGradient } from 'expo-linear-gradient';
-import Animated, {
-  useSharedValue,
-  useAnimatedStyle,
-  withSpring,
-  FadeInDown,
-  FadeOutUp,
-} from 'react-native-reanimated';
+import Animated, { FadeIn, FadeOut, FadeInDown, FadeOutUp } from 'react-native-reanimated';
 import * as Haptics from 'expo-haptics';
 
 import { TrackCardContext } from '../../shared/components/TrackCard';
 import { genreArtwork } from '../search/genreArtwork';
-import { visibleMoods } from './homeMoods';
+import { motionIndex, visibleMoods } from './homeMoods';
 
 const auroraStill = require('../../assets/your-mix/your-still.jpg');
 const auroraLoop = require('../../assets/your-mix/aurora-loop.gif');
@@ -42,7 +34,7 @@ const originals = [
   {
     id: 'electronic',
     name: 'Electronic',
-    index: 1,
+    index: motionIndex.electronic,
     color: '#ff749c',
     pill: require('../../assets/your-mix/electronic.jpg'),
     still: require('../../assets/your-mix/electronic-still.jpg'),
@@ -50,7 +42,7 @@ const originals = [
   {
     id: 'hip-hop',
     name: 'Hip-Hop',
-    index: 2,
+    index: motionIndex['hip-hop'],
     color: '#ff995c',
     pill: require('../../assets/your-mix/hiphop.jpg'),
     still: require('../../assets/your-mix/hiphop-still.jpg'),
@@ -58,7 +50,7 @@ const originals = [
   {
     id: 'pop',
     name: 'Pop',
-    index: 3,
+    index: motionIndex.pop,
     color: '#c794ff',
     pill: require('../../assets/your-mix/pop.jpg'),
     still: require('../../assets/your-mix/pop-still.jpg'),
@@ -66,7 +58,7 @@ const originals = [
   {
     id: 'ambient',
     name: 'Ambient',
-    index: 5,
+    index: motionIndex.ambient,
     color: '#54faff',
     pill: require('../../assets/your-mix/ambient.jpg'),
     still: require('../../assets/your-mix/ambient-still.jpg'),
@@ -74,44 +66,36 @@ const originals = [
   {
     id: 'latin',
     name: 'Latin',
-    index: 4,
+    index: motionIndex.latin,
     color: '#ffce67',
     pill: require('../../assets/your-mix/latin.jpg'),
     still: require('../../assets/your-mix/latin-still.jpg'),
   },
 ];
 
-const CARD_FADE_COLORS = ['transparent', '#000000'];
-const CARD_FADE_LOCATIONS = [0.93, 1];
+const CARD_FADE_COLORS = [
+  'transparent',
+  'rgba(0, 0, 0, 0.4)',
+  'rgba(0, 0, 0, 0.42)',
+  'rgba(0, 0, 0, 0.08)',
+  '#000000',
+];
+const CARD_FADE_LOCATIONS = [0.24, 0.5, 0.58, 0.87, 1];
 const ORIGINALS_BY_ID = new Map(originals.map((item) => [item.id, item]));
 
-// Fixed shader slots, independent of the personalized order on Home.
-const motionIndex = {
-  rock: 6,
-  'folk-country': 7,
-  'funk-disco': 8,
-  'rnb-soul': 9,
-  jazz: 10,
-  reggae: 11,
-  soundtracks: 12,
-};
-
-function moodArtwork(families) {
-  return families.map((family) => {
-    const original = ORIGINALS_BY_ID.get(family.id);
-    if (original) return original;
-    const art = genreArtwork(family);
-    const index = motionIndex[family.id] ?? 0;
-    return {
-      id: family.id,
-      name: family.name_en || family.name_ru || family.id,
-      index,
-      color: art.playBackgroundColor,
-      pill: art.portrait,
-      still: art.still,
-      loop: art.loop,
-    };
-  });
+function moodArtwork(family) {
+  const original = ORIGINALS_BY_ID.get(family.id);
+  if (original) return original;
+  const art = genreArtwork(family);
+  return {
+    id: family.id,
+    name: family.name_en || family.name_ru || family.id,
+    index: motionIndex[family.id] ?? 0,
+    color: art.playBackgroundColor,
+    pill: art.portrait,
+    still: art.still,
+    loop: art.loop,
+  };
 }
 
 const NativeAurora =
@@ -206,12 +190,12 @@ const MoodPill = React.memo(function MoodPill({
     [item.color],
   );
 
-  const resolveStyle = useCallback(
-    ({ pressed }) => [
+  const choiceStyle = useMemo(
+    () => [
       styles.choice,
       {
         width: pillWidth,
-        opacity: pressed ? 0.65 : dimmed ? 0.5 : 1,
+        opacity: dimmed ? 0.5 : 1,
       },
     ],
     [pillWidth, dimmed],
@@ -224,7 +208,7 @@ const MoodPill = React.memo(function MoodPill({
       accessibilityLabel={item.name}
       accessibilityState={accessibilityState}
       onPress={handlePress}
-      style={resolveStyle}
+      style={choiceStyle}
     >
       <View style={pillStyle}>
         <Image source={item.pill} style={styles.texture} />
@@ -242,36 +226,47 @@ const YourMixCard = React.memo(function YourMixCard({
   onPlayGenre,
   playingGenre,
   rankedMoods,
+  trackMoodId,
+  trackStyle,
   isVisible = true,
   paused = false,
 }) {
   const translate = useTranslation();
-  const insets = useSafeAreaInsets();
+  const topInset = useSafeAreaInsets()?.top ?? 0;
   const [selectedId, setSelectedId] = useState(null);
   const moods = useMemo(
     () =>
       rankedMoods
-        ? moodArtwork(visibleMoods(rankedMoods, selectedId))
+        ? visibleMoods(rankedMoods, selectedId).map(moodArtwork)
         : originals,
     [rankedMoods, selectedId],
   );
   const mood = moods.find((item) => item.id === selectedId);
+  // A pill preview owns the title and play action. Only show a matching subgenre.
+  const waveMood = useMemo(
+    () => mood ?? (trackMoodId ? moodArtwork({ id: trackMoodId }) : null),
+    [mood, trackMoodId],
+  );
   useEffect(() => {
     if (selectedId && !mood) setSelectedId(null);
   }, [selectedId, mood]);
   const title = mood
     ? translate('genreMix', { genre: mood.name }).toLowerCase()
     : translate('yourMix');
+  const family = waveMood && translate('mood.' + waveMood.id);
+  const subgenre = trackMoodId && trackMoodId === waveMood?.id ? trackStyle : null;
+  const subtitle = subgenre && subgenre.toLowerCase() !== family.toLowerCase()
+    ? `${family} · ${subgenre}`
+    : family || translate('mixTaste');
   const playing =
     mood && playingGenre?.kind === 'family' && playingGenre.id === mood.id;
-  const topHeaderOffset = (insets?.top || 44) + 64;
+  const topHeaderOffset = (topInset || 44) + 64;
   const { width, height } = useWindowDimensions();
   const cardHeight = Math.min(
     (width * 497) / 377,
     topHeaderOffset + height * 0.53,
   );
   const pillWidth = Math.max(54, Math.min(76, (width - 72) / 5));
-  const pressScale = useSharedValue(1);
   const [reduceMotion, setReduceMotion] = useState(true);
   const [appState, setAppState] = useState(AppState.currentState);
   useEffect(() => {
@@ -309,23 +304,6 @@ const YourMixCard = React.memo(function YourMixCard({
   const handleAuroraReady = useCallback(() => setAuroraReady(true), []);
   const handleAuroraFallback = useCallback(() => setAuroraReady(false), []);
 
-  const animatedCardStyle = useAnimatedStyle(() => ({
-    transform: [{ scale: pressScale.value }],
-  }));
-
-  const handlePressIn = useCallback(() => {
-    if (reduceMotion) return;
-    pressScale.value = withSpring(0.98, { damping: 20, stiffness: 260 });
-  }, [reduceMotion, pressScale]);
-
-  const handlePressOut = useCallback(() => {
-    if (reduceMotion) {
-      pressScale.value = 1;
-      return;
-    }
-    pressScale.value = withSpring(1, { damping: 20, stiffness: 240 });
-  }, [reduceMotion, pressScale]);
-
   const handleSelectMood = useCallback((id) => {
     setSelectedId((prev) => (prev === id ? null : id));
   }, []);
@@ -358,13 +336,11 @@ const YourMixCard = React.memo(function YourMixCard({
     () => (reduceMotion ? undefined : FadeOutUp.duration(200)),
     [reduceMotion],
   );
+  const subtitleEntering = useMemo(() => reduceMotion ? undefined : FadeIn.duration(350), [reduceMotion]);
+  const subtitleExiting = useMemo(() => reduceMotion ? undefined : FadeOut.duration(200), [reduceMotion]);
   const cardInnerStyle = useMemo(
-    () => [styles.cardInner, { height: cardHeight }, animatedCardStyle],
-    [cardHeight, animatedCardStyle],
-  );
-  const contentStyle = useMemo(
-    () => [styles.contentContainer, { paddingTop: cardHeight * 0.16 }],
-    [cardHeight],
+    () => [styles.cardInner, { height: cardHeight, paddingTop: topInset }],
+    [cardHeight, topInset],
   );
   const cardAccessibilityState = useMemo(
     () => ({ busy: isStarting, disabled: isStarting }),
@@ -373,10 +349,7 @@ const YourMixCard = React.memo(function YourMixCard({
 
   return (
     <Animated.View entering={cardEntering} style={styles.cardOuter}>
-      <TouchableOpacity
-        activeOpacity={1}
-        onPressIn={handlePressIn}
-        onPressOut={handlePressOut}
+      <Pressable
         onPress={handlePress}
         style={styles.touchable}
         accessibilityRole="button"
@@ -386,22 +359,23 @@ const YourMixCard = React.memo(function YourMixCard({
             : translate('genreMixPlay', { name: title })
         }
         accessibilityState={cardAccessibilityState}
+        accessibilityValue={family ? { text: subtitle } : undefined}
         disabled={isStarting}
         testID="your-mix-card"
       >
-        <Animated.View style={cardInnerStyle}>
+        <View style={cardInnerStyle}>
           <View pointerEvents="none" style={StyleSheet.absoluteFill}>
             {(!mountAurora || !auroraReady) && (
               <Image
                 accessible={false}
-                source={mood?.still ?? auroraStill}
+                source={waveMood?.still ?? auroraStill}
                 resizeMode="cover"
                 style={styles.artwork}
               />
             )}
             {mountAurora && (
               <AuroraMotion
-                mood={mood}
+                mood={waveMood}
                 paused={pauseAurora}
                 onReady={handleAuroraReady}
                 onFallback={handleAuroraFallback}
@@ -410,39 +384,40 @@ const YourMixCard = React.memo(function YourMixCard({
             <LinearGradient
               colors={CARD_FADE_COLORS}
               locations={CARD_FADE_LOCATIONS}
-              style={StyleSheet.absoluteFill}
+              style={[StyleSheet.absoluteFill, { top: topInset }]}
             />
           </View>
           <Animated.View
             key={mood?.id ?? 'your'}
             entering={contentEntering}
             exiting={contentExiting}
-            style={contentStyle}
+            style={styles.contentContainer}
           >
-            <View style={styles.titleRow}>
-              <Text
-                adjustsFontSizeToFit
-                numberOfLines={1}
-                style={styles.titleText}
-              >
-                {title}
-              </Text>
-              {isStarting ? (
-                <ActivityIndicator color="#fff" />
-              ) : (
-                <Ionicons
-                  name={playing ? 'pause' : 'play'}
-                  color="#fff"
-                  size={27}
-                />
-              )}
-            </View>
-            <Text style={styles.subtitle}>
-              {translate(mood?.id === 'ambient' ? 'mixAmbient' : 'mixTaste')}
+            <Text
+              adjustsFontSizeToFit
+              numberOfLines={1}
+              style={styles.titleText}
+            >
+              {title}
             </Text>
+            <Animated.Text
+              key={subtitle}
+              testID="your-mix-subtitle"
+              entering={subtitleEntering}
+              exiting={subtitleExiting}
+              adjustsFontSizeToFit
+              minimumFontScale={0.8}
+              numberOfLines={1}
+              style={styles.subtitle}
+            >
+              {subtitle}
+            </Animated.Text>
+            {isStarting && (
+              <ActivityIndicator color="#fff" style={styles.loading} />
+            )}
           </Animated.View>
-        </Animated.View>
-      </TouchableOpacity>
+        </View>
+      </Pressable>
       {onPlayGenre && moods.length > 0 && (
         <View>
           <Text style={styles.prompt}>{translate('mixMoodPrompt')}</Text>
@@ -485,7 +460,6 @@ const styles = StyleSheet.create({
     borderBottomLeftRadius: 32,
     borderBottomRightRadius: 32,
     justifyContent: 'center',
-    alignItems: 'center',
   },
   artwork: {
     position: 'absolute',
@@ -493,23 +467,35 @@ const styles = StyleSheet.create({
     height: '100%',
   },
   contentContainer: {
-    alignItems: 'center',
-    justifyContent: 'center',
+    marginHorizontal: 20,
     zIndex: 2,
   },
-  titleRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 7,
-    paddingHorizontal: 18,
+  titleText: {
+    fontSize: 52,
+    fontWeight: '600',
+    letterSpacing: -1.2,
+    color: '#ffffff',
+    textAlign: 'center',
+    textShadowColor: 'rgba(0, 0, 0, 0.65)',
+    textShadowOffset: { width: 0, height: 2 },
+    textShadowRadius: 8,
   },
   subtitle: {
-    marginTop: 7,
-    color: '#ffffffcc',
-    fontSize: 14,
-    letterSpacing: 0.4,
-    textShadowColor: '#160903',
+    marginTop: 3,
+    color: 'rgba(255, 255, 255, 0.82)',
+    fontSize: 15,
+    fontWeight: '500',
+    letterSpacing: -0.25,
+    textAlign: 'center',
+    textShadowColor: 'rgba(0, 0, 0, 0.85)',
+    textShadowOffset: { width: 0, height: 1 },
     textShadowRadius: 5,
+  },
+  loading: {
+    position: 'absolute',
+    top: '100%',
+    alignSelf: 'center',
+    marginTop: 12,
   },
   prompt: {
     marginHorizontal: 20,
@@ -535,16 +521,5 @@ const styles = StyleSheet.create({
     width: 5,
     height: 5,
     borderRadius: 3,
-  },
-  titleText: {
-    flexShrink: 1,
-    fontSize: 38,
-    fontWeight: '800',
-    color: '#ffffff',
-    letterSpacing: -0.8,
-    textAlign: 'center',
-    textShadowColor: 'rgba(22, 4, 0, 0.85)',
-    textShadowOffset: { width: 0, height: 2 },
-    textShadowRadius: 14,
   },
 });

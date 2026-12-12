@@ -1,6 +1,7 @@
 import React from 'react';
 import TestRenderer, { act } from 'react-test-renderer';
-import { AccessibilityInfo, AppState, TouchableOpacity, Text } from 'react-native';
+import { AccessibilityInfo, AppState, Text } from 'react-native';
+import * as settings from '../../../shared/storage/settings';
 import YourMixCard from '../YourMixCard';
 
 jest.mock('react-native-worklets', () => ({
@@ -16,9 +17,8 @@ jest.mock('react-native-reanimated', () => {
       View,
       Text,
     },
-    useSharedValue: (init) => require('react').useRef({ value: init }).current,
-    useAnimatedStyle: (fn) => fn(),
-    withSpring: (to) => to,
+    FadeIn: { duration: () => ({}) },
+    FadeOut: { duration: () => ({}) },
     FadeOutUp: { duration: () => ({}) },
     FadeInDown: {
       delay: () => ({ duration: () => ({}) }),
@@ -94,6 +94,64 @@ describe('YourMixCard', () => {
     expect(removeAppState).toHaveBeenCalled();
   });
 
+  test('an unlisted track family colors the same GL surface and yields to a pill preview', async () => {
+    jest.spyOn(AccessibilityInfo, 'isReduceMotionEnabled').mockResolvedValue(false);
+    const start = jest.fn();
+    const play = jest.fn();
+    const card = trackMoodId => (
+      <YourMixCard trackMoodId={trackMoodId} onPress={start} onPlayGenre={play} />
+    );
+    let tree;
+    await act(async () => { tree = TestRenderer.create(card('jazz')); });
+    const wave = () => tree.root.findByProps({ testID: 'your-mix-aurora-motion' });
+    const surface = wave();
+    expect(surface.props.index).toBe(10);
+    expect(tree.root.findAllByProps({ testID: 'mood-jazz' })).toHaveLength(0);
+    await act(async () => tree.root.findByProps({ testID: 'your-mix-card' }).props.onPress());
+    expect(start).toHaveBeenCalledTimes(1);
+    expect(play).not.toHaveBeenCalled();
+    const preview = () => tree.root.findByProps({ testID: 'mood-pop' }).props.onPress();
+    act(preview);
+    expect(wave().props.index).toBe(3);
+    act(() => tree.update(card('rock')));
+    expect(wave().props.index).toBe(3);
+    act(preview);
+    expect(wave().props.index).toBe(6);
+    act(() => tree.update(card(null)));
+    expect(wave()).toBe(surface);
+    expect(wave().props.index).toBe(0);
+    act(() => tree.unmount());
+  });
+
+  test('shows the genre and matching style without restarting the surface or the title', async () => {
+    jest.spyOn(AccessibilityInfo, 'isReduceMotionEnabled').mockResolvedValue(false);
+    jest.spyOn(settings, 'getSettings').mockReturnValue({ language: 'ru' });
+    const play = jest.fn();
+    const card = style => <YourMixCard trackMoodId="hip-hop" trackStyle={style} onPlayGenre={play} />;
+    let tree;
+    await act(async () => { tree = TestRenderer.create(card('Cloud Rap')); });
+    const subtitle = () => tree.root.findByProps({ testID: 'your-mix-subtitle' }).props.children;
+    const surface = () => tree.root.findByProps({ testID: 'your-mix-aurora-motion' });
+    const title = () => tree.root.findAllByType(Text).find(t => t.props.children === 'your mix');
+    const original = surface();
+    const heading = title();
+    expect(subtitle()).toBe('Хип-хоп · Cloud Rap');
+    act(() => tree.update(card('Trap')));
+    expect(subtitle()).toBe('Хип-хоп · Trap');
+    expect(surface()).toBe(original);
+    expect(title()).toBe(heading);
+    const preview = () => tree.root.findByProps({ testID: 'mood-pop' }).props.onPress();
+    act(preview);
+    expect(subtitle()).toBe('Поп');
+    act(preview);
+    expect(subtitle()).toBe('Хип-хоп · Trap');
+    act(() => tree.update(card(null)));
+    expect(subtitle()).toBe('Хип-хоп');
+    act(() => tree.update(<YourMixCard />));
+    expect(subtitle()).toBe('на основе твоих вкусов');
+    act(() => tree.unmount());
+  });
+
   test('renders "your mix" title text matching web design and sketch', () => {
     let renderer;
     act(() => {
@@ -128,7 +186,7 @@ describe('YourMixCard', () => {
     act(() => {
       renderer = TestRenderer.create(<YourMixCard onPress={onPress} />);
     });
-    const button = renderer.root.findByType(TouchableOpacity);
+    const button = renderer.root.findByProps({ testID: 'your-mix-card' });
     act(() => {
       button.props.onPress();
       button.props.onPress();

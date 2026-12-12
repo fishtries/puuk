@@ -151,6 +151,7 @@ const MainTabsScreen = React.memo(function MainTabsScreen({
         onStartWave={startWave}
         moodRatings={moodRatings}
         genreCatalog={genreCatalog}
+        genreOffline={genreOffline}
         playingGenre={playingGenre}
         onPlayGenre={onPlayGenre}
         onPressEllipsis={setTrackToManage}
@@ -167,6 +168,7 @@ const MainTabsScreen = React.memo(function MainTabsScreen({
       startWave,
       moodRatings,
       genreCatalog,
+      genreOffline,
       playingGenre,
       onPlayGenre,
       setTrackToManage,

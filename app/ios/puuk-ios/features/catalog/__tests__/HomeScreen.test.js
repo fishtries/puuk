@@ -6,6 +6,11 @@ import YourMixCard from '../YourMixCard';
 import { useRecentlyListened } from '../useRecentlyListened';
 import { usePinnedCollections } from '../usePinnedCollections';
 import { useHomeVault } from '../useHomeVault';
+import { getTrackAuroraHint } from '../../../shared/api/genreMixes';
+
+jest.mock('../../../shared/api/genreMixes', () => ({
+  getTrackAuroraHint: jest.fn(async () => null),
+}));
 
 jest.mock('../useRecentlyListened', () => ({
   useRecentlyListened: jest.fn(() => ({
@@ -142,6 +147,69 @@ describe('HomeScreen', () => {
       isLoading: false,
       refresh: jest.fn(),
     });
+  });
+
+  test('updates the wave only when the track family changes and keeps it on pause', () => {
+    const genreCatalog = {
+      families: [{ id: 'rock' }, { id: 'ambient' }],
+      styles: [{ id: 'punk', parent_id: 'rock' }, { id: 'new-age', parent_id: 'ambient' }],
+      memberships: { 1: ['punk'], 2: ['punk'], 3: ['new-age'] },
+    };
+    const screen = (id, playing = true) => (
+      <HomeScreen genreCatalog={genreCatalog} currentTrack={{ id }} isPlaying={playing} />
+    );
+    let tree;
+    act(() => { tree = TestRenderer.create(screen(1)); });
+    const mood = () => YourMixCard.mock.lastCall[0].trackMoodId;
+    expect(mood()).toBe('rock');
+    const initialRenders = YourMixCard.mock.calls.length;
+    act(() => tree.update(screen(2)));
+    act(() => tree.update(screen(2, false)));
+    expect(YourMixCard).toHaveBeenCalledTimes(initialRenders);
+    act(() => tree.update(screen(3)));
+    expect(mood()).toBe('ambient');
+    act(() => tree.update(screen(4)));
+    expect(mood()).toBeNull();
+    act(() => tree.unmount());
+  });
+
+  test('untagged skips keep the last color until the current audio analysis arrives', async () => {
+    const user = { id: 1 };
+    const screen = (track, props) => <HomeScreen currentTrack={track} currentUser={user} {...props} />;
+    const mood = () => YourMixCard.mock.lastCall[0].trackMoodId;
+    const requests = {};
+    getTrackAuroraHint.mockImplementation((id, signal) =>
+      new Promise(resolve => { requests[id] = { resolve, signal }; }),
+    );
+    let tree;
+    const style = () => YourMixCard.mock.lastCall[0].trackStyle;
+    act(() => { tree = TestRenderer.create(screen({ id: 1, aurora_family: 'hip-hop', aurora_style: 'Cloud Rap' })); });
+    expect(mood()).toBe('hip-hop');
+    expect(style()).toBe('Cloud Rap');
+    expect(getTrackAuroraHint).not.toHaveBeenCalled();
+    act(() => tree.update(screen({ id: 2 })));
+    act(() => tree.update(screen({ track_id: 3 })));
+    expect(mood()).toBe('hip-hop');
+    expect(requests[2].signal.aborted).toBe(true);
+    await act(async () => requests[3].resolve({ aurora_family: 'rock', aurora_style: 'Pop Rock' }));
+    expect(mood()).toBe('rock');
+    expect(style()).toBe('Pop Rock');
+    await act(async () => requests[2].resolve({ aurora_family: 'electronic', aurora_style: 'House' }));
+    expect(mood()).toBe('rock');
+    expect(style()).toBe('Pop Rock');
+    act(() => tree.update(screen({ id: 3 }, { isPlaying: false })));
+    expect(getTrackAuroraHint).toHaveBeenCalledTimes(2);
+    expect(mood()).toBe('rock');
+    act(() => tree.update(screen({ id: 4 }, { isVisible: false })));
+    expect(getTrackAuroraHint).toHaveBeenCalledTimes(2);
+    act(() => tree.update(screen({ id: 4 }, { genreOffline: true })));
+    expect(getTrackAuroraHint).toHaveBeenCalledTimes(2);
+    act(() => tree.update(screen({ id: 4 }, { currentUser: { id: 2 } })));
+    expect(mood()).toBeNull();
+    await act(async () => requests[4].resolve({ aurora_family: 'invalid' }));
+    expect(mood()).toBeNull();
+    act(() => tree.unmount());
+    getTrackAuroraHint.mockResolvedValue(null);
   });
 
   test('reuses the wave card on playback updates and updates its visibility', () => {

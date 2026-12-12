@@ -10,6 +10,7 @@ import { SafeAreaInsetsContext } from 'react-native-safe-area-context';
 import { LinearGradient } from 'expo-linear-gradient';
 import YourMixCard from './YourMixCard';
 import { rankHomeMoods } from './homeMoods';
+import useTrackMood from './useTrackMood';
 import RecentlyListenedSection from './RecentlyListenedSection';
 import CuratedForYouSection from './CuratedForYouSection';
 import PinnedShelfSection from './PinnedShelfSection';
@@ -48,6 +49,8 @@ const HeroWaveCard = React.memo(function HeroWaveCard({
   visibilityRef,
   account,
   rankedMoods,
+  trackMoodId,
+  trackStyle,
   onLayout,
   onPress,
   onPlayGenre,
@@ -71,6 +74,8 @@ const HeroWaveCard = React.memo(function HeroWaveCard({
       <YourMixCard
         key={account}
         rankedMoods={rankedMoods}
+        trackMoodId={trackMoodId}
+        trackStyle={trackStyle}
         onPress={onPress}
         onPlayGenre={onPlayGenre}
         playingGenre={playingGenre}
@@ -95,6 +100,7 @@ const HomeScreen = React.memo(function HomeScreen({
   navigation,
   genreMixes,
   genreCatalog,
+  genreOffline,
   moodRatings,
   isVisible = true,
   isCovered = false,
@@ -195,6 +201,10 @@ const HomeScreen = React.memo(function HomeScreen({
   const handleEllipsisTrack = onAddToPlaylist || onPressEllipsis;
   const hasCurrentTrack = Boolean(currentTrack);
 
+  const account = currentUser?.id ?? currentUser?.user_id;
+  const trackMood = useTrackMood(
+    currentTrack, genreCatalog, account, isVisible && !effectiveCovered, genreOffline,
+  );
   const prevRankedMoodsRef = useRef(null);
   const rankedMoods = useMemo(() => {
     const next = rankHomeMoods(genreCatalog, history, moodRatings);
@@ -204,7 +214,6 @@ const HomeScreen = React.memo(function HomeScreen({
     prevRankedMoodsRef.current = next;
     return next;
   }, [genreCatalog, history, moodRatings]);
-  const account = currentUser?.id ?? currentUser?.user_id;
 
   return (
     <View style={styles.container} testID="home-screen">
@@ -221,6 +230,8 @@ const HomeScreen = React.memo(function HomeScreen({
           visibilityRef={auroraVisibilityRef}
           account={account}
           rankedMoods={rankedMoods}
+          trackMoodId={trackMood?.family ?? null}
+          trackStyle={trackMood?.style ?? null}
           onLayout={measureCard}
           onPress={onStartWave}
           onPlayGenre={onPlayGenre}
