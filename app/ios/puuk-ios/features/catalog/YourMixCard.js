@@ -126,16 +126,31 @@ const ExpoAurora =
     ? require('./aurora/ExpoAurora').default
     : null;
 
-const AuroraMotion = React.memo(function AuroraMotion({ mood, paused = false }) {
+const AuroraMotion = React.memo(function AuroraMotion({
+  mood,
+  paused = false,
+  frameIntervalMs = 32,
+  onReady,
+  onFallback,
+}) {
   const isPlaying = Boolean(React.useContext(TrackCardContext)?.isPlaying);
   const [failed, setFailed] = useState(false);
+  const handleFailure = useCallback(
+    (value) => {
+      setFailed(value);
+      if (value) onFallback?.();
+    },
+    [onFallback],
+  );
   if (ExpoAurora && !failed) {
     return (
       <ExpoAurora
         isPlaying={isPlaying}
         paused={paused}
+        frameIntervalMs={frameIntervalMs}
         index={mood?.index ?? 0}
-        onFailure={setFailed}
+        onReady={onReady}
+        onFailure={handleFailure}
         style={styles.artwork}
         testID="your-mix-aurora-motion"
       />
@@ -283,7 +298,17 @@ const YourMixCard = React.memo(function YourMixCard({
       app.remove();
     };
   }, []);
-  const animateAurora = isVisible && appState === 'active' && !reduceMotion;
+  // Keep GLView mounted while Control Center / Notification Center is open
+  // (appState === 'inactive') so the aurora pauses cleanly instead of snapping
+  // back to the still image and recompiling shaders on dismiss.
+  const mountAurora = isVisible && appState !== 'background' && !reduceMotion;
+  const pauseAurora = paused || appState !== 'active';
+  const [auroraReady, setAuroraReady] = useState(false);
+  useEffect(() => {
+    if (!mountAurora) setAuroraReady(false);
+  }, [mountAurora]);
+  const handleAuroraReady = useCallback(() => setAuroraReady(true), []);
+  const handleAuroraFallback = useCallback(() => setAuroraReady(false), []);
 
   const animatedCardStyle = useAnimatedStyle(() => ({
     transform: [{ scale: pressScale.value }],
@@ -367,13 +392,23 @@ const YourMixCard = React.memo(function YourMixCard({
       >
         <Animated.View style={cardInnerStyle}>
           <View pointerEvents="none" style={StyleSheet.absoluteFill}>
-            <Image
-              accessible={false}
-              source={mood?.still ?? auroraStill}
-              resizeMode="cover"
-              style={styles.artwork}
-            />
-            {animateAurora && <AuroraMotion mood={mood} paused={paused} />}
+            {(!mountAurora || !auroraReady) && (
+              <Image
+                accessible={false}
+                source={mood?.still ?? auroraStill}
+                resizeMode="cover"
+                style={styles.artwork}
+              />
+            )}
+            {mountAurora && (
+              <AuroraMotion
+                mood={mood}
+                paused={pauseAurora}
+                frameIntervalMs={isStarting ? 64 : 32}
+                onReady={handleAuroraReady}
+                onFallback={handleAuroraFallback}
+              />
+            )}
             <LinearGradient
               colors={CARD_FADE_COLORS}
               locations={CARD_FADE_LOCATIONS}
@@ -490,6 +525,7 @@ const styles = StyleSheet.create({
     width: '100%',
     aspectRatio: 0.64,
     borderRadius: 50,
+    backgroundColor: '#000000',
     shadowRadius: 10,
     shadowOffset: { width: 0, height: 0 },
   },

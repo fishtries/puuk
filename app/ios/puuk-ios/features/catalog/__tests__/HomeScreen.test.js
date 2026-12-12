@@ -466,4 +466,39 @@ describe('HomeScreen', () => {
     expect(YourMixCard).toHaveBeenCalledTimes(rendersAfterMount);
     act(() => renderer.unmount());
   });
+
+  test('keeps YourMixCard mounted and defers resume during player collapse transition', () => {
+    jest.useFakeTimers();
+    let renderer;
+    try {
+      act(() => {
+        renderer = TestRenderer.create(<HomeScreen genreMixes={[]} isVisible isCovered={false} />);
+      });
+      expect(YourMixCard.mock.lastCall[0].isVisible).toBe(true);
+      expect(YourMixCard.mock.lastCall[0].paused).toBe(false);
+
+      // Opening full player pauses aurora without unmounting GLView
+      act(() => {
+        renderer.update(<HomeScreen genreMixes={[]} isVisible isCovered />);
+      });
+      expect(YourMixCard.mock.lastCall[0].isVisible).toBe(true);
+      expect(YourMixCard.mock.lastCall[0].paused).toBe(true);
+
+      // Collapsing full player keeps aurora paused during the 260ms slide transition
+      act(() => {
+        renderer.update(<HomeScreen genreMixes={[]} isVisible isCovered={false} />);
+      });
+      expect(YourMixCard.mock.lastCall[0].isVisible).toBe(true);
+      expect(YourMixCard.mock.lastCall[0].paused).toBe(true);
+
+      // Resumes smoothly once the collapse animation settles
+      act(() => {
+        jest.advanceTimersByTime(300);
+      });
+      expect(YourMixCard.mock.lastCall[0].paused).toBe(false);
+      act(() => renderer.unmount());
+    } finally {
+      jest.useRealTimers();
+    }
+  });
 });

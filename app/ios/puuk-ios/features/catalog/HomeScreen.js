@@ -53,6 +53,7 @@ const HeroWaveCard = React.memo(function HeroWaveCard({
   onPlayGenre,
   playingGenre,
   isVisible,
+  isPaused = false,
 }) {
   const [inViewport, setInViewport] = useState(true);
 
@@ -74,7 +75,7 @@ const HeroWaveCard = React.memo(function HeroWaveCard({
         onPlayGenre={onPlayGenre}
         playingGenre={playingGenre}
         isVisible={isVisible}
-        paused={!inViewport}
+        paused={isPaused || !inViewport}
       />
     </View>
   );
@@ -96,7 +97,27 @@ const HomeScreen = React.memo(function HomeScreen({
   genreCatalog,
   moodRatings,
   isVisible = true,
+  isCovered = false,
 }) {
+  // Defer resuming WebGL & offline scans until the 260ms player-collapse
+  // transition finishes so collapsing the full player stays smooth.
+  const [coverSettling, setCoverSettling] = useState(false);
+  const prevCoveredRef = useRef(isCovered);
+  useEffect(() => {
+    const wasCovered = prevCoveredRef.current;
+    prevCoveredRef.current = isCovered;
+    if (isCovered) {
+      setCoverSettling(false);
+      return undefined;
+    }
+    if (wasCovered) {
+      setCoverSettling(true);
+      const timer = setTimeout(() => setCoverSettling(false), 300);
+      return () => clearTimeout(timer);
+    }
+    return undefined;
+  }, [isCovered]);
+  const effectiveCovered = isCovered || coverSettling;
   const scrollViewRef = useRef(null);
   const scrollY = useRef(new Animated.Value(0)).current;
   const scrimOpacity = useMemo(
@@ -153,7 +174,7 @@ const HomeScreen = React.memo(function HomeScreen({
   } = usePinnedCollections({
     currentUser,
     moodRatings,
-    isVisible,
+    isVisible: isVisible && !effectiveCovered,
   });
 
   const { tracks: vaultTracks, isLoading: isVaultLoading } = useHomeVault({
@@ -205,6 +226,7 @@ const HomeScreen = React.memo(function HomeScreen({
           onPlayGenre={onPlayGenre}
           playingGenre={playingGenre}
           isVisible={isVisible}
+          isPaused={effectiveCovered}
         />
         <View style={styles.sections}>
           <RecentlyListenedSection
