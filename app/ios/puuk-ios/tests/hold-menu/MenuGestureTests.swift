@@ -32,6 +32,16 @@ final class MenuGestureTests: XCTestCase {
         let text = (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }.joined(separator: " ")
         XCTAssertTrue(text.contains("Singer"), text)
         XCTAssertTrue(text.contains("Album name"), text)
+
+        let measuredWidth = try XCTUnwrap(Double(app.staticTexts["preview-width"].label))
+        let expectedMaxWidth = min(360.0, Double(app.frame.width) - 32.0)
+        XCTAssertGreaterThan(measuredWidth, 200)
+        XCTAssertLessThanOrEqual(measuredWidth, expectedMaxWidth + 0.5)
+
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.95, dy: 0.09)).tap()
+        let dismissed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: action("Share"))
+        XCTAssertEqual(XCTWaiter.wait(for: [dismissed], timeout: 3), .completed)
+        XCTAssertEqual(app.staticTexts["closed"].label, "1")
     }
 
     // Measure the command in a separate presentation, then replay from the row

@@ -52,10 +52,20 @@
     opened.accessibilityIdentifier = @"opened";
     opened.text = @"0";
     [root addSubview:opened];
+    UILabel *closed = [[UILabel alloc] initWithFrame:CGRectMake(120, 130, 80, 34)];
+    closed.accessibilityIdentifier = @"closed";
+    closed.text = @"0";
+    [root addSubview:closed];
+    UILabel *previewWidth = [[UILabel alloc] initWithFrame:CGRectMake(204, 130, 100, 34)];
+    previewWidth.accessibilityIdentifier = @"preview-width";
+    previewWidth.text = @"0";
+    [root addSubview:previewWidth];
     __block NSInteger presentations = 0;
+    __block NSInteger dismissals = 0;
     self.trackMenu = [[PuukTrackContextMenu alloc] initWithSource:row button:button preview:^UIViewController *(CGFloat width) {
+        previewWidth.text = [NSString stringWithFormat:@"%.0f", width];
         return PuukCreateMenuPreview(@"Track", @"Singer", @"Album name", @"music.note", nil, width);
-    } opened:^{ opened.text = @(++presentations).stringValue; } closed:^{}];
+    } opened:^{ opened.text = @(++presentations).stringValue; } closed:^{ closed.text = @(++dismissals).stringValue; }];
     if (![args containsObject:@"-noLink"]) self.trackMenu.dragURL = [NSURL URLWithString:@"https://web.puuk.fun/track/12345678-1234-4234-8234-123456789abc"];
 }
 @end

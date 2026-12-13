@@ -94,7 +94,10 @@ static const CGFloat PuukRowCornerRadius = 12;
 - (UITargetedPreview *)sourceDismissalPreview
 {
     UIView *source = _source;
-    if (!source || !source.window || CGRectIsEmpty(source.bounds)) return nil;
+    UIWindow *window = source.window;
+    if (!source || !window || source.hidden || source.alpha < 0.01 || CGRectIsEmpty(source.bounds)) return nil;
+    CGRect rowInWindow = [source convertRect:source.bounds toView:window];
+    if (!CGRectIntersectsRect(window.bounds, rowInWindow)) return nil;
     UIPreviewParameters *parameters = [UIPreviewParameters new];
     parameters.backgroundColor = UIColor.clearColor;
     parameters.visiblePath = [UIBezierPath bezierPathWithRoundedRect:source.bounds
@@ -239,8 +242,7 @@ static const CGFloat PuukRowCornerRadius = 12;
 
 - (void)dragInteraction:(UIDragInteraction *)interaction sessionWillBegin:(id<UIDragSession>)session
 {
-    UIDragItem *item = _dragItem;
-    if (item && [session.items containsObject:item]) _dragging = YES;
+    if (interaction == _dragInteraction) _dragging = YES;
 }
 
 - (BOOL)dragInteraction:(UIDragInteraction *)interaction sessionAllowsMoveOperation:(id<UIDragSession>)session

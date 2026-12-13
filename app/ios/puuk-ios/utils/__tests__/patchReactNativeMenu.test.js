@@ -92,6 +92,11 @@ describe('patch-react-native-menu', () => {
     const trackMenu = fs.readFileSync(path.join(nativeDir, 'PuukTrackContextMenu.m'), 'utf8');
     expect(trackMenu).toContain('[source addInteraction:_menuInteraction]');
     expect(trackMenu).toContain('[_source addInteraction:_dragInteraction]');
+    expect(trackMenu).toContain('PuukPreviewMaxWidth = 360');
+    expect(trackMenu).toContain('PuukPreviewHorizontalInset = 16');
+    expect(trackMenu).toContain('dismissalPreviewForItemWithIdentifier:');
+    expect(trackMenu).toContain('previewForCancellingItem:');
+    expect(trackMenu).toContain('rowCenterInWindow:');
     expect(trackMenu).not.toContain('_dragInteraction.enabled = NO');
     expect(trackMenu).not.toContain('UITableView');
   });
