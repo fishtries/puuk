@@ -47,22 +47,19 @@ jest.mock('../../offline', () => ({
   readMediaKey: jest.fn(async () => null),
 }));
 const isWaveStart = (url) => url.includes('/api/wave/queue') && !url.includes('current_track_id=');
-jest.mock('../../offline/outbox/runtime', () => ({
-  startOutboxSync: () => () => {},
-  getRatingOverlay: jest.fn(async () => [...mockOfflineRatings.values()]),
-  getLocalDislikeIds: async () => new Set([...mockOfflineRatings.values()]
-    .filter(entry => entry.rating === 'dislike').map(entry => entry.trackId)),
-  overlayDislikeIds: (dislikes, ratings) => {
-    const ids = new Set(dislikes);
-    for (const { trackId, rating } of ratings)
-      if (rating === 'dislike') ids.add(trackId);
-      else ids.delete(trackId);
-    return ids;
-  },
-  setLocalRating: jest.fn(),
-  recordStarted: jest.fn(),
-  recordOutcome: jest.fn(),
-}));
+jest.mock('../../offline/outbox/runtime', () => {
+  const { overlayFavoriteIds, overlayDislikeIds } = jest.requireActual('../../offline/outbox/runtime');
+  return {
+    startOutboxSync: () => () => {},
+    getRatingOverlay: jest.fn(async () => [...mockOfflineRatings.values()]),
+    getLocalDislikeIds: async () => overlayDislikeIds([], mockOfflineRatings.values()),
+    overlayFavoriteIds,
+    overlayDislikeIds,
+    setLocalRating: jest.fn(),
+    recordStarted: jest.fn(),
+    recordOutcome: jest.fn(),
+  };
+});
 
 const mockCoordinatorListeners = new Set();
 const mockAuthListeners = new Set();

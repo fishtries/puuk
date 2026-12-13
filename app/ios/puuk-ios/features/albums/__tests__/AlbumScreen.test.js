@@ -19,6 +19,9 @@ jest.mock('../../../shared/api/api', () => ({
 }));
 
 jest.mock('../../../shared/media/CoverImage', () => 'CoverImage');
+jest.mock('react-native-safe-area-context', () =>
+  require('react-native-safe-area-context/jest/mock').default,
+);
 jest.mock('react-native-reanimated', () => {
   const { View } = require('react-native');
   const React = require('react');
@@ -62,8 +65,20 @@ describe('AlbumScreen - Stage 8 Slice 5 track normalization & identity', () => {
     goBack: jest.fn(),
   };
 
+  let renderer;
+  let editor;
+
   beforeEach(() => {
     jest.clearAllMocks();
+  });
+
+  afterEach(async () => {
+    await act(async () => {
+      editor?.unmount();
+      renderer?.unmount();
+    });
+    editor = null;
+    renderer = null;
   });
 
   test('starts the complete ordered collection at the selected index', async () => {
@@ -71,7 +86,6 @@ describe('AlbumScreen - Stage 8 Slice 5 track normalization & identity', () => {
     const tracks = [{ id: 'third', title: 'Z' }, { id: 'first', title: 'A', cover_color: '#d39226' }, { id: 'second', title: 'M' }];
     const album = { id: 1, title: 'Album', cover_id: 'first', coverArt: 'https://puuk.app/api/cover/first', is_saved: false };
     authFetch.mockResolvedValue({ ok: true, json: async () => ({ tracks, album }) });
-    let renderer;
     await act(async () => {
       renderer = TestRenderer.create(<AlbumScreen route={{ params: { albumId: 1, albumTitle: 'Album' } }} navigation={mockNavigation} onPlayTrackList={onPlayTrackList} />);
     });
@@ -104,7 +118,6 @@ describe('AlbumScreen - Stage 8 Slice 5 track normalization & identity', () => {
     expect(mockNavigation.navigate).toHaveBeenCalledWith(
       'AlbumEdit', { albumId: 1, album: expect.objectContaining(album) },
     );
-    await act(async () => { renderer.unmount(); });
   });
 
   test('saves a new track order and shows a complete release date as day.month.year', async () => {
@@ -121,7 +134,6 @@ describe('AlbumScreen - Stage 8 Slice 5 track normalization & identity', () => {
         : { album, tracks },
     }));
     const onPlayTrackList = jest.fn();
-    let renderer;
     await act(async () => {
       renderer = TestRenderer.create(
         <AlbumScreen route={mockRoute} navigation={mockNavigation} onPlayTrackList={onPlayTrackList} />,
@@ -134,7 +146,6 @@ describe('AlbumScreen - Stage 8 Slice 5 track normalization & identity', () => {
     await act(async () => renderer.root.findByType(CollectionOptions).props.onSelect('edit'));
     const [page, params] = mockNavigation.navigate.mock.calls.at(-1);
     expect(page).toBe('AlbumEdit');
-    let editor;
     await act(async () => {
       editor = TestRenderer.create(<AlbumEditScreen route={{ params }} navigation={mockNavigation} />);
     });
@@ -160,7 +171,6 @@ describe('AlbumScreen - Stage 8 Slice 5 track normalization & identity', () => {
     expect(list().props.renderItem({ item: tracksAfter[0], index: 0 }).props.number).toBe(1);
     screenButtons().find(({ props }) => props.accessibilityLabel === 'Играть').props.onPress();
     expect(onPlayTrackList).toHaveBeenCalledWith(tracksAfter, 0);
-    await act(async () => { editor.unmount(); renderer.unmount(); });
   });
 
   test('нормализует legacy track_id, сохраняет все поля и генерирует fallback coverArt', async () => {
@@ -183,7 +193,6 @@ describe('AlbumScreen - Stage 8 Slice 5 track normalization & identity', () => {
       }),
     });
 
-    let renderer;
     await act(async () => {
       renderer = TestRenderer.create(
         <AlbumScreen
@@ -240,7 +249,6 @@ describe('AlbumScreen - Stage 8 Slice 5 track normalization & identity', () => {
       }),
     });
 
-    let renderer;
     await act(async () => {
       renderer = TestRenderer.create(
         <AlbumScreen
@@ -286,7 +294,6 @@ describe('AlbumScreen - Stage 8 Slice 5 track normalization & identity', () => {
       }),
     });
 
-    let renderer;
     await act(async () => {
       renderer = TestRenderer.create(
         <AlbumScreen route={mockRoute} navigation={mockNavigation} />,
@@ -315,7 +322,6 @@ describe('AlbumScreen - Stage 8 Slice 5 track normalization & identity', () => {
         tracks: [{ id: 'track-1', title: 'Song', artist: 'Track Guest' }],
       }),
     });
-    let renderer;
     await act(async () => {
       renderer = TestRenderer.create(
         <AlbumScreen route={mockRoute} navigation={mockNavigation} />,
@@ -369,7 +375,6 @@ describe('AlbumScreen - Stage 8 Slice 5 track normalization & identity', () => {
         tracks: [{ id: 'track-2', title: 'Song 2', artist: 'Artist B' }],
       }),
     });
-    let renderer;
     await act(async () => {
       renderer = TestRenderer.create(
         <AlbumScreen route={mockRoute} navigation={mockNavigation} />,
@@ -413,7 +418,6 @@ describe('AlbumScreen - Stage 8 Slice 5 track normalization & identity', () => {
         tracks: [{ id: 'track-3', title: 'Song 3', artist: 'Guest Star' }],
       }),
     });
-    let renderer;
     await act(async () => {
       renderer = TestRenderer.create(
         <AlbumScreen

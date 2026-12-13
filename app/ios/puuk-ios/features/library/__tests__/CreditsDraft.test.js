@@ -1,6 +1,6 @@
 import React from 'react';
 import TestRenderer, { act } from 'react-test-renderer';
-import { Modal, TouchableOpacity } from 'react-native';
+import { ActionSheetIOS, Alert, Modal, TouchableOpacity } from 'react-native';
 import TrackEditScreen from '../TrackEditScreen';
 import AlbumEditScreen from '../../albums/AlbumEditScreen';
 import { setTrackArtists, setAlbumArtists } from '../../../shared/api/artistCredits';
@@ -20,12 +20,22 @@ jest.mock('react-native-gesture-handler', () => ({
   ...jest.requireActual('react-native-gesture-handler'),
   GestureDetector: 'GestureDetector',
 }));
-jest.mock('react-native-reanimated', () => require('react-native-reanimated/mock'));
+jest.mock('react-native-reanimated', () => ({
+  __esModule: true,
+  default: { View: require('react-native').View, createAnimatedComponent: component => component },
+  useAnimatedStyle: style => style(),
+  useSharedValue: value => require('react').useRef({ value }).current,
+  runOnJS: callback => callback,
+}));
 jest.mock('../../../shared/components/TrackCardSwipe', () => 'TrackCardSwipe');
 jest.mock('../../../shared/components/TrackOrderEditor', () => ({
   __esModule: true, default: () => null, TrackOrderButton: () => null,
 }));
-jest.mock('expo-image-picker', () => ({ requestMediaLibraryPermissionsAsync: jest.fn(), launchImageLibraryAsync: jest.fn() }));
+jest.mock('expo-image-picker', () => ({
+  requestMediaLibraryPermissionsAsync: jest.fn().mockResolvedValue({ granted: false }),
+  getMediaLibraryPermissionsAsync: jest.fn().mockResolvedValue({ granted: false }),
+  launchImageLibraryAsync: jest.fn(),
+}));
 const deferred = () => { let resolve; const promise = new Promise((r) => { resolve = r; }); return { promise, resolve }; };
 const change = async (root, placeholder, value) => act(async () => root.findByProps({ placeholder }).props.onChangeText(value));
 const press = async (root, label) => {
@@ -36,7 +46,49 @@ const press = async (root, label) => {
   }
   await act(async () => button.props.onPress());
 };
-beforeEach(() => { jest.clearAllMocks(); ImagePicker.requestMediaLibraryPermissionsAsync.mockResolvedValue({ granted: true }); ImagePicker.launchImageLibraryAsync.mockResolvedValue({ canceled: false, assets: [{ uri: 'draft-cover', base64: 'abc' }] }); });
+beforeEach(() => {
+  jest.clearAllMocks();
+  ImagePicker.launchImageLibraryAsync.mockResolvedValue({
+    canceled: false, assets: [{ uri: 'draft-cover', base64: 'abc', assetId: null, fileName: null }],
+  });
+});
+afterEach(() => jest.restoreAllMocks());
+
+test.each([
+  ['track', TrackEditScreen, { track: { id: 't', title: 'Track' } }, 'Save Changes'],
+  ['album', AlbumEditScreen, { albumId: 1, album: { title: 'Album' } }, 'Save album'],
+])('%s keeps the selected cover after cancellation or invalid data without library permission', async (kind, Screen, params, save) => {
+  const alert = jest.spyOn(Alert, 'alert').mockImplementation(() => {});
+  const sheet = jest.spyOn(ActionSheetIOS, 'showActionSheetWithOptions').mockImplementation(() => {});
+  authFetch.mockResolvedValue({ ok: true, json: async () => ({}) });
+  let tree;
+  await act(async () => {
+    tree = TestRenderer.create(<Screen route={{ params }} navigation={{ goBack: jest.fn() }} />);
+  });
+  const choose = async () => {
+    if (kind === 'album') return press(tree.root, 'Choose');
+    await press(tree.root, 'Actions');
+    const [menu, select] = sheet.mock.lastCall;
+    await act(async () => select(menu.options.indexOf('Choose Photo')));
+  };
+  await choose();
+  expect(ImagePicker.launchImageLibraryAsync).toHaveBeenCalledTimes(1);
+  ImagePicker.launchImageLibraryAsync.mockResolvedValueOnce({ canceled: true, assets: null });
+  await choose();
+  expect(alert).not.toHaveBeenCalled();
+  ImagePicker.launchImageLibraryAsync.mockResolvedValueOnce({
+    canceled: false, assets: [{ uri: 'other-cover', base64: null }],
+  });
+  await choose();
+  expect(alert).toHaveBeenCalledWith('Error', 'Failed to pick image from photo library');
+  expect(ImagePicker.requestMediaLibraryPermissionsAsync).not.toHaveBeenCalled();
+  expect(ImagePicker.getMediaLibraryPermissionsAsync).not.toHaveBeenCalled();
+  expect(tree.root.findByProps({ source: 'draft-cover' })).toBeDefined();
+  await press(tree.root, save);
+  expect(authFetch.mock.calls.find(([, options]) => options?.method === 'PATCH')[1].body)
+    .toMatchObject({ cover_action: 'replace', cover_base64: 'data:image/jpeg;base64,abc' });
+  await act(async () => tree.unmount());
+});
 test('track draft survives delayed load and credits save', async () => {
   const request = deferred(); authFetch.mockReturnValueOnce(request.promise).mockResolvedValueOnce({ ok: true, json: async () => ({}) });
   let tree; await act(async () => { tree = TestRenderer.create(<TrackEditScreen route={{ params: { track: { id: 't', title: 'Old' } } }} navigation={{ goBack: jest.fn() }} />); });

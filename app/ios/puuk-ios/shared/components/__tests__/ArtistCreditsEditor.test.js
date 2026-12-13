@@ -18,9 +18,13 @@ jest.mock('react-native-gesture-handler', () => ({
   ...jest.requireActual('react-native-gesture-handler'),
   GestureDetector: 'GestureDetector',
 }));
-jest.mock('react-native-reanimated', () =>
-  require('react-native-reanimated/mock'),
-);
+jest.mock('react-native-reanimated', () => ({
+  __esModule: true,
+  default: { View: require('react-native').View, createAnimatedComponent: component => component },
+  useAnimatedStyle: style => style(),
+  useSharedValue: value => require('react').useRef({ value }).current,
+  runOnJS: callback => callback,
+}));
 jest.mock('../TrackCardSwipe', () => 'TrackCardSwipe');
 
 const press = async (root, label) => {
@@ -31,8 +35,8 @@ const press = async (root, label) => {
     await button.props.onPress();
   });
 };
+let tree;
 const create = async (props = {}) => {
-  let tree;
   await act(async () => {
     tree = TestRenderer.create(
       <ArtistCreditsEditor
@@ -49,14 +53,17 @@ const create = async (props = {}) => {
   await act(async () => {
     tree.root.findByType(Modal).props.onShow();
   });
-  return tree;
 };
 beforeEach(() => {
   jest.clearAllMocks();
   jest.useFakeTimers();
   getArtists.mockResolvedValue([]);
 });
-afterEach(() => jest.useRealTimers());
+afterEach(async () => {
+  await act(async () => { tree?.unmount(); });
+  tree = null;
+  jest.useRealTimers();
+});
 
 const addNewName = async (root) => {
   await press(root, 'Add artists');
@@ -81,7 +88,7 @@ test('conflict preserves draft and requires explicit revision reload before retr
       artists: [{ id: 'a', name: 'A' }],
       artists_revision: 4,
     });
-  const tree = await create({ onSaved: saved, onClose: close });
+  await create({ onSaved: saved, onClose: close });
   await addNewName(tree.root);
   await press(tree.root, 'Save artist credits to Puuk');
   expect(saved).not.toHaveBeenCalled();
@@ -102,7 +109,7 @@ test('failure and cancel do not report success', async () => {
   const saved = jest.fn();
   const close = jest.fn();
   setTrackArtists.mockRejectedValueOnce(new Error('offline'));
-  const tree = await create({ onSaved: saved, onClose: close });
+  await create({ onSaved: saved, onClose: close });
   await press(tree.root, 'Save artist credits to Puuk');
   expect(saved).not.toHaveBeenCalled();
   expect(close).not.toHaveBeenCalled();
@@ -111,7 +118,7 @@ test('failure and cancel do not report success', async () => {
 });
 test('local draft returns selectors and ordered display names without a PUT', async () => {
   const saveDraft = jest.fn();
-  const tree = await create({ onSaveDraft: saveDraft });
+  await create({ onSaveDraft: saveDraft });
   await addNewName(tree.root);
   await press(tree.root, 'Save artist credits to Puuk');
   expect(saveDraft).toHaveBeenCalledWith(
