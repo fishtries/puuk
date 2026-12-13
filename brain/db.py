@@ -11,6 +11,7 @@ from repositories.schema import init_db, apply_migrations, _ensure_columns
 from repositories.users import (
     create_user,
     get_user_by_id,
+    revoke_access_token,
     get_user_by_username,
     get_user_by_telegram_id,
     update_user_password,

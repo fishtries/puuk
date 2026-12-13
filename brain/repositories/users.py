@@ -16,11 +16,32 @@ def create_user(username: str, password_hash: str = None, telegram_id: int = Non
     conn.close()
     return user_id
 
-def get_user_by_id(user_id: int, *, deadline=None, cancel=None) -> dict | None:
+def get_user_by_id(user_id: int, *, deadline=None, cancel=None, access_token_id=None) -> dict | None:
     conn = get_connection(deadline=deadline, cancel=cancel)
     try:
-        row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+        if access_token_id is None:
+            row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+        else:
+            # Keep account state and revocation in the same SQLite snapshot.
+            row = conn.execute("""
+                SELECT * FROM users WHERE id = ? AND NOT EXISTS (
+                    SELECT 1 FROM revoked_access_tokens WHERE token_id = ?
+                )
+            """, (user_id, access_token_id)).fetchone()
         return dict(row) if row else None
+    finally:
+        conn.close()
+
+
+def revoke_access_token(token_id: str, expires_at: int) -> None:
+    conn = get_connection()
+    try:
+        with conn:
+            conn.execute("DELETE FROM revoked_access_tokens WHERE expires_at <= unixepoch()")
+            conn.execute("""
+                INSERT INTO revoked_access_tokens (token_id, expires_at) VALUES (?, ?)
+                ON CONFLICT(token_id) DO NOTHING
+            """, (token_id, expires_at))
     finally:
         conn.close()
 

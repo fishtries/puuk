@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Response, status
 import sys
 import os
 
@@ -13,13 +13,22 @@ from auth import (
     TokenResponse,
     UserProfile,
     create_access_token,
-    get_current_user
+    create_logout_token,
+    get_current_user,
+    oauth2_scheme,
+    revoke_session,
 )
 
 router = APIRouter()
 
+
+def _session_headers(response: Response, token: str) -> None:
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["X-Puuk-Logout-Token"] = create_logout_token(token)
+
+
 @router.post("/login", response_model=TokenResponse, summary="Вход по логину и паролю")
-def login(req: LoginRequest):
+def login(req: LoginRequest, response: Response):
     user = db.get_user_by_username(req.username)
     if not user:
         raise HTTPException(
@@ -34,6 +43,7 @@ def login(req: LoginRequest):
         )
         
     token = create_access_token(user)
+    _session_headers(response, token)
     return TokenResponse(
         access_token=token,
         token_type="bearer",
@@ -47,7 +57,7 @@ def login(req: LoginRequest):
     )
 
 @router.post("/verify-code", response_model=TokenResponse, summary="Вход по одноразовому Telegram-коду (OTP)")
-def verify_code(req: VerifyCodeRequest):
+def verify_code(req: VerifyCodeRequest, response: Response):
     code_clean = req.code.strip()
     user = db.verify_and_consume_auth_code(code_clean)
     if not user:
@@ -57,6 +67,7 @@ def verify_code(req: VerifyCodeRequest):
         )
         
     token = create_access_token(user)
+    _session_headers(response, token)
     return TokenResponse(
         access_token=token,
         token_type="bearer",
@@ -70,7 +81,12 @@ def verify_code(req: VerifyCodeRequest):
     )
 
 @router.get("/me", response_model=UserProfile, summary="Профиль текущего пользователя")
-def get_my_profile(current_user: dict = Depends(get_current_user)):
+def get_my_profile(
+    response: Response,
+    current_user: dict = Depends(get_current_user),
+    token: str = Depends(oauth2_scheme),
+):
+    _session_headers(response, token)
     return UserProfile(
         id=current_user["id"],
         username=current_user["username"],
@@ -78,3 +94,9 @@ def get_my_profile(current_user: dict = Depends(get_current_user)):
         telegram_id=current_user.get("telegram_id"),
         is_authenticated=current_user.get("is_authenticated", False)
     )
+
+
+@router.post("/logout", status_code=status.HTTP_204_NO_CONTENT, summary="Завершить текущую сессию")
+def logout(token: str = Depends(oauth2_scheme)):
+    revoke_session(token)
+    return Response(status_code=status.HTTP_204_NO_CONTENT, headers={"Cache-Control": "no-store"})

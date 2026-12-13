@@ -1,3 +1,4 @@
+import hashlib
 import os
 import logging
 import secrets
@@ -26,6 +27,7 @@ logger = logging.getLogger("puuk.auth")
 from config import JWT_SECRET, JWT_EXPIRATION_DAYS, MEDIA_TICKET_TTL_SECONDS
 JWT_ALGORITHM = "HS256"
 MEDIA_TICKET_SCOPE = "media"
+LOGOUT_AUDIENCE = "puuk-logout"
 
 # auto_error=False: обе зависимости (строгая и опциональная) сами решают,
 # как обрабатывать запрос без токена
@@ -63,6 +65,7 @@ def create_access_token(user: dict, expires_delta: Optional[timedelta] = None) -
         "sub": str(user["id"]),
         "username": user["username"],
         "role": user.get("role", "user"),
+        "jti": uuid.uuid4().hex,
         "iat": int(now.timestamp()),
         "exp": int(expires.timestamp())
     }
@@ -127,12 +130,8 @@ def verify_media_ticket(token: str, track_id: str) -> Optional[dict]:
 
 # --- FastAPI Dependencies ---
 
-def get_current_user(token: Optional[str] = Depends(oauth2_scheme)) -> dict:
-    """
-    Строго извлекает и верифицирует пользователя из заголовка Authorization.
-    Отсутствие токена, недействительный/просроченный токен или несуществующий
-    пользователь -> 401 Unauthorized.
-    """
+def _access_identity(token: Optional[str]) -> tuple[int, str, int]:
+    """Validate a signed account token before identifying its session."""
     if not token:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -141,7 +140,8 @@ def get_current_user(token: Optional[str] = Depends(oauth2_scheme)) -> dict:
         )
 
     payload = decode_access_token(token)
-    if not payload or payload.get("scope") == MEDIA_TICKET_SCOPE or "sub" not in payload:
+    if (not payload or payload.get("scope") is not None or "sub" not in payload
+            or type(payload.get("exp")) is not int):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Недействительный или истекший токен авторизации",
@@ -158,11 +158,47 @@ def get_current_user(token: Optional[str] = Depends(oauth2_scheme)) -> dict:
             headers={"WWW-Authenticate": "Bearer"},
         )
 
-    user = db.get_user_by_id(user_id)
+    # Pre-migration tokens have no jti. Use their verified signing input so
+    # alternate encodings of the signature can't change the revocation key.
+    token_id = payload.get("jti") or (
+        "legacy-" + hashlib.sha256(token.rsplit(".", 1)[0].encode("ascii")).hexdigest()
+    )
+    return user_id, token_id, payload["exp"]
+
+
+def create_logout_token(token: str) -> str:
+    """A device can queue a logout while offline without keeping its access JWT."""
+    _, token_id, expiry = _access_identity(token)
+    return jwt.encode({
+        "aud": LOGOUT_AUDIENCE, "scope": "logout", "jti": token_id, "exp": expiry,
+    }, JWT_SECRET, algorithm=JWT_ALGORITHM)
+
+
+def revoke_session(token: Optional[str]) -> None:
+    # Only this endpoint accepts a logout-only proof. Retrying after a lost
+    # response is safe, even when the session is already on the denylist.
+    try:
+        proof = jwt.decode(
+            token, JWT_SECRET, algorithms=[JWT_ALGORITHM], audience=LOGOUT_AUDIENCE,
+            options={"require": ["aud", "jti", "exp", "scope"]},
+        )
+    except jwt.PyJWTError:
+        proof = None
+    if proof and proof["scope"] == "logout":
+        token_id, expiry = proof["jti"], proof["exp"]
+    else:
+        _, token_id, expiry = _access_identity(token)
+    db.revoke_access_token(token_id, expiry)
+
+
+def get_current_user(token: Optional[str] = Depends(oauth2_scheme)) -> dict:
+    """Verify the account and session together for every Bearer request."""
+    user_id, token_id, _ = _access_identity(token)
+    user = db.get_user_by_id(user_id, access_token_id=token_id)
     if not user:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Пользователь из токена больше не существует",
+            detail="Сессия недействительна",
             headers={"WWW-Authenticate": "Bearer"},
         )
     user_dict = dict(user)
