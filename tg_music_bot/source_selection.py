@@ -138,13 +138,25 @@ class Candidate:
         return self.source_url if self.provider in ('soundcloud', 'vk') else f'https://www.youtube.com/watch?v={self.video_id}'
 
 
-def credited_title(title: str, artists) -> str:
+def _title_and_guests(title: str, artists) -> tuple[str, set[str]]:
     """Strip guest-credit parentheses only when every name is a known credit."""
     known = {normalized(a) for a in artists}
+    guests = set()
+
     def strip(match):
         names = re.split(r'\s*(?:,|&|\band\b)\s*', match.group(1), flags=re.I)
-        return '' if names and all(normalized(name) in known for name in names) else match.group(0)
-    return re.sub(r'\((?:with|feat\.?|ft\.?)\s+([^()]*)\)', strip, title, flags=re.I).strip()
+        credits = {normalized(name) for name in names}
+        if '' in credits or not credits <= known:
+            return match.group(0)
+        guests.update(credits)
+        return ''
+
+    base = re.sub(r'\((?:with|feat\.?|ft\.?)\s+([^()]*)\)', strip, title, flags=re.I).strip()
+    return base, guests
+
+
+def credited_title(title: str, artists) -> str:
+    return _title_and_guests(title, artists)[0]
 
 
 def assess(song: dict, candidate: Candidate) -> tuple[float, str | None]:
@@ -169,6 +181,11 @@ def assess(song: dict, candidate: Candidate) -> tuple[float, str | None]:
     actual_artists = {normalized(a) for a in candidate.artists if a}
     if not expected_artists:
         return 0, 'Не совпадают исполнители'
+    candidate_title, guests = _title_and_guests(candidate.title, song['artists'])
+    # Some catalogs list guests only in the title. Require the lead artist
+    # in the artist field and confirm the recording against Spotify audio.
+    if song.get('require_audio_match') and normalized(song['artists'][0]) in actual_artists:
+        actual_artists.update(guests)
     partial_credits = not artist_credits_match(
         expected_artists, actual_artists, allow_transliteration=bool(song.get('require_audio_match')),
     )
@@ -189,7 +206,7 @@ def assess(song: dict, candidate: Candidate) -> tuple[float, str | None]:
     if not duration_matches(song.get('duration'), candidate.duration):
         return 0, 'Не совпадает длительность записи'
     wanted = normalized(credited_title(expected_title, song["artists"]))
-    found = normalized(credited_title(candidate.title, song["artists"]))
+    found = normalized(candidate_title)
     if wanted != found:
         wanted = ' '.join(_PRESENTATION.sub('', _UNCENSORED.sub('', wanted)).split())
         found = ' '.join(_PRESENTATION.sub('', _UNCENSORED.sub('', found)).split())

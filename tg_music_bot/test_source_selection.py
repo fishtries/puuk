@@ -69,6 +69,23 @@ def test_every_credited_artist_must_match():
     assert assess(song(artists=['тёмный принц', 'VILLIAN']), candidate())[1]
 
 
+@pytest.mark.parametrize('provider', ['soundcloud', 'youtube'])
+def test_guest_in_title_requires_lead_credit_and_audio_verification(provider):
+    requested = song('Take It', ['will.i.am', 'KRS-One'], 168.826)
+    verified = {**requested, 'require_audio_match': True}
+    track = candidate('Take It (feat. KRS-One)', ('will.i.am',), 169)
+    if provider == 'soundcloud':
+        track = replace(track, provider=provider, video_id='123',
+                        source_url='https://soundcloud.com/artist/take-it')
+
+    assert assess(verified, track)[1] is None
+    assert assess(requested, track)[1]
+    assert assess(verified, replace(track, title='Take It (feat. Other)'))[1]
+    assert assess(verified, replace(track, title='Take It (feat. KRS-One) (Live)'))[1]
+    assert assess(verified, replace(track, artists=('KRS-One',), title='Take It (feat. will.i.am)'))[1]
+    assert assess({**verified, 'artists': [*requested['artists'], 'Other']}, track)[1]
+
+
 def test_accepts_transliterated_credits_only_before_audio_verification():
     requested = song('Ускользает', ['Valentin Strykalo', 'Guest'], 306)
     original = candidate('Ускользает', ('Валентин Стрыкало', 'Guest'), 306)
