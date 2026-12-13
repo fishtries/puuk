@@ -20,6 +20,18 @@ class MockDirectory {
     mockFs.set(this.uri, { isDir: true });
   }
 
+  moveSync(parent) {
+    const target = new MockDirectory(parent, this.name);
+    if (!parent.exists || target.exists) throw new Error('Invalid destination');
+    for (const [path, entry] of [...mockFs]) {
+      if (path === this.uri || path.startsWith(this.uri + '/')) {
+        mockFs.set(target.uri + path.slice(this.uri.length), entry);
+        mockFs.delete(path);
+      }
+    }
+    this.uri = target.uri;
+  }
+
   delete() {
     for (const key of Array.from(mockFs.keys())) {
       if (key === this.uri || key.startsWith(this.uri + '/')) {
@@ -114,6 +126,7 @@ import {
   setCachedCatalog,
   removeCachedCatalog,
   clearCatalogCache,
+  clearProfileCatalog,
   invalidateArtistCreditsCache,
   fetchCatalogWithCache,
   resetMemoryCache,
@@ -128,12 +141,81 @@ import {
   hashString,
 } from '../apiCache';
 import { authFetch } from '../api';
+import { Paths } from 'expo-file-system';
 
 describe('utils/apiCache - Local catalog cache & SWR', () => {
   beforeEach(async () => {
     jest.clearAllMocks();
     mockFs.clear();
     resetMemoryCache();
+  });
+
+  it('deletes only one profile and prevents late reads from restoring deleted history', async () => {
+    const profile = { serverUrl: 'https://one.test', userId: 10 };
+    const other = { ...profile, userId: 11 };
+    const secondServer = { ...profile, serverUrl: 'https://two.test' };
+    for (const owner of [profile, other, secondServer]) await setCachedCatalog('history', ['song'], owner);
+    resetMemoryCache();
+    const previous = MockFile.prototype.text;
+    let resume;
+    jest.spyOn(MockFile.prototype, 'text').mockImplementationOnce(async function () {
+      const saved = previous.call(this);
+      await new Promise(resolve => { resume = resolve; });
+      return saved;
+    });
+    const reading = getCachedCatalog('history', profile);
+    expect(clearProfileCatalog(profile)).toEqual({ failedFiles: 0 });
+    resume();
+    expect(await reading).toBeNull();
+    expect(await getCachedCatalog('history', profile)).toBeNull();
+    for (const owner of [other, secondServer]) {
+      expect((await getCachedCatalog('history', owner)).data).toEqual(['song']);
+    }
+    MockFile.prototype.text.mockRestore();
+  });
+
+  it('moves cached history on launch before any read and leaves the offline outbox intact', async () => {
+    const previous = new MockDirectory(Paths.document, 'catalog-cache');
+    previous.create();
+    const key = 'recently-listened-v1-limit-100';
+    const serverUrl = 'https://web.puuk.fun';
+    const name = getCacheKey(key, serverUrl, 10) + '.json';
+    const history = { version: 1, savedAt: Date.now(), serverUrl, userId: 10, data: [{ id: 'song' }] };
+    new MockFile(previous, name).write(JSON.stringify(history));
+    const outbox = new MockFile(Paths.document, 'puuk-offline/index.sqlite');
+    outbox.write('pending actions');
+    let launched;
+    jest.isolateModules(() => { launched = require('../apiCache'); });
+    expect(launched.getCacheDirectory().uri).toBe('file://mock/cache/catalog-cache');
+    expect(previous.exists).toBe(false);
+    expect(await launched.getCachedCatalog(key, { serverUrl, userId: 10 })).toMatchObject(history);
+    expect(await launched.getCachedCatalog(key, { serverUrl, userId: 11 })).toBeNull();
+    await launched.clearCatalogCache();
+    expect(await launched.getCachedCatalog(key, { serverUrl, userId: 10 })).toBeNull();
+    expect(await outbox.text()).toBe('pending actions');
+  });
+
+  it('retries legacy cleanup without replacing the active cache after an interrupted downgrade', async () => {
+    const previous = new MockDirectory(Paths.document, 'catalog-cache');
+    previous.create();
+    const current = new MockDirectory(Paths.cache, 'catalog-cache');
+    current.create();
+    const oldFile = new MockFile(previous, 'same.json');
+    oldFile.write('older');
+    const freshFile = new MockFile(current, 'same.json');
+    freshFile.write('newer');
+    const remove = jest.spyOn(MockDirectory.prototype, 'delete').mockImplementationOnce(() => { throw new Error('locked'); });
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      jest.isolateModules(() => { require('../apiCache').getCacheDirectory(); });
+      expect(previous.exists).toBe(true);
+      jest.isolateModules(() => { require('../apiCache').getCacheDirectory(); });
+      expect(previous.exists).toBe(false);
+      expect(await freshFile.text()).toBe('newer');
+    } finally {
+      remove.mockRestore();
+      warn.mockRestore();
+    }
   });
 
   describe('запись и чтение валидного кэша', () => {
@@ -146,6 +228,7 @@ describe('utils/apiCache - Local catalog cache & SWR', () => {
         userId: 10,
         serverUrl: 'https://web.puuk.fun',
       });
+      expect([...mockFs.keys()].every(path => path.startsWith('file://mock/cache/catalog-cache'))).toBe(true);
 
       // Immediate read (from memory)
       const cachedMem = await getCachedCatalog('tracks', {

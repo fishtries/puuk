@@ -21,7 +21,7 @@ import {
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
-import * as ImagePicker from 'expo-image-picker';
+import { pickCover } from '../../shared/media/pickArtwork';
 import CoverImage from '../../shared/media/CoverImage';
 import {
   authFetch,
@@ -144,39 +144,16 @@ export default function TrackEditScreen({ route, navigation }) {
       .catch(() => {});
   }, [trackId]);
 
-  // Pick cover from photo library ("добавить обложку сам")
   const handlePickImage = async () => {
     try {
-      const permission =
-        await ImagePicker.requestMediaLibraryPermissionsAsync();
-      if (!permission.granted) {
-        Alert.alert(
-          translate('permissionRequired'),
-          translate('photoPermissionTrack'),
-        );
-        return;
-      }
-
-      const result = await ImagePicker.launchImageLibraryAsync({
-        mediaTypes: ['images'],
-        allowsEditing: true,
-        aspect: [1, 1],
-        quality: 0.85,
-        base64: true,
-      });
-
-      if (!result.canceled && result.assets && result.assets.length > 0) {
-        const asset = result.assets[0];
-        edited.current.cover = true;
-        setCoverPreview(asset.uri);
-        setCoverBase64(
-          asset.base64 ? `data:image/jpeg;base64,${asset.base64}` : null,
-        );
-        setCoverUrl(null);
-        setCoverAction('replace');
-      }
-    } catch (e) {
-      console.warn('Image picker error:', e);
+      const cover = await pickCover();
+      if (!cover) return;
+      edited.current.cover = true;
+      setCoverPreview(cover.uri);
+      setCoverBase64(cover.dataUri);
+      setCoverUrl(null);
+      setCoverAction('replace');
+    } catch {
       Alert.alert(translate('error'), translate('imagePickFailed'));
     }
   };
@@ -279,49 +256,25 @@ export default function TrackEditScreen({ route, navigation }) {
       const savedData = await res.json().catch(() => ({}));
       let updatedContentVersion = savedData?.track?.content_version ?? null;
 
+      let importFailed = false;
       if (selectedLrclib) {
-        let importBody = {
-          ...(selectedLrclib.id ? { lrclib_id: selectedLrclib.id } : {}),
-          ...(selectedLrclib.lyricsfile
-            ? { lyricsfile: selectedLrclib.lyricsfile }
-            : {}),
-        };
-        let importRes = await authFetch(
+        // Puuk resolves provider IDs. A failed import must never send a
+        // request from this device to a third-party lyrics service.
+        const importRes = await authFetch(
           `/api/tracks/${encodeURIComponent(String(trackId))}/word-lyrics/import-lrclib`,
           {
             method: 'POST',
-            timeout: 20000,
-            body: importBody,
+            timeout: 35000,
+            body: {
+              ...(selectedLrclib.id ? { lrclib_id: selectedLrclib.id } : {}),
+              ...(selectedLrclib.lyricsfile ? { lyricsfile: selectedLrclib.lyricsfile } : {}),
+            },
           },
         ).catch(() => null);
-
-        if ((!importRes || !importRes.ok) && !selectedLrclib.lyricsfile && selectedLrclib.id) {
-          const directRes = await fetch(
-            `https://lrclib.net/api/get/${selectedLrclib.id}`,
-            { headers: { Accept: 'application/json' } },
-          ).catch(() => null);
-          const directJson = directRes?.ok ? await directRes.json().catch(() => null) : null;
-          if (directJson?.lyricsfile) {
-            importRes = await authFetch(
-              `/api/tracks/${encodeURIComponent(String(trackId))}/word-lyrics/import-lrclib`,
-              {
-                method: 'POST',
-                timeout: 20000,
-                body: { lrclib_id: selectedLrclib.id, lyricsfile: directJson.lyricsfile },
-              },
-            );
-          }
-        }
-
-        if (!importRes || !importRes.ok) {
-          const importErr = importRes ? await importRes.json().catch(() => ({})) : {};
-          throw new Error(
-            parseApiErrorMessage(importErr, 'Karaoke lyrics import failed'),
-          );
-        }
-        const importData = await importRes.json().catch(() => ({}));
-        if (importData?.audio_sha256) {
-          updatedContentVersion = importData.audio_sha256;
+        importFailed = !importRes?.ok;
+        if (importRes?.ok) {
+          const importData = await importRes.json().catch(() => ({}));
+          if (importData?.audio_sha256) updatedContentVersion = importData.audio_sha256;
         }
       }
 
@@ -346,6 +299,11 @@ export default function TrackEditScreen({ route, navigation }) {
           trackId: String(trackId),
           contentVersion: updatedContentVersion,
         });
+      }
+
+      if (importFailed) {
+        Alert.alert(translate('error'), translate('karaokeImportFailed'));
+        return;
       }
 
       Alert.alert(translate('success'), translate('trackUpdated'), [

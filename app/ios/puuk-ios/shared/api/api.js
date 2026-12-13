@@ -4,10 +4,17 @@ import {
   openOfflineSession, persistOfflineActivation, revokeOfflineActivation,
 } from '../../offline/session';
 import { reconcileTransfers } from '../../offline';
+import { prepareOfflineStorage } from '../../offline/storage';
+import { parseServerOrigin } from './serverOrigin';
+import {
+  logoutProof, pendingLogout, readSessionRecord, revokeServerSession, saveSessionRecord,
+} from './sessionRevocation';
 
-export const DEFAULT_SERVER_URL =
-  process.env.EXPO_PUBLIC_API_URL || 'https://web.puuk.fun';
-export let SERVER_URL = DEFAULT_SERVER_URL;
+const BUILTIN_SERVER = 'https://web.puuk.fun';
+export const DEFAULT_SERVER_URL = parseServerOrigin(process.env.EXPO_PUBLIC_API_URL || BUILTIN_SERVER);
+export let SERVER_URL = DEFAULT_SERVER_URL || BUILTIN_SERVER;
+let configured = Boolean(DEFAULT_SERVER_URL);
+let pendingLogin;
 
 let authSessionGeneration = 0;
 const sessionListeners = new Set();
@@ -17,6 +24,7 @@ export const addSessionListener = (listener) => {
 };
 const advanceSession = (reason) => {
   authSessionGeneration += 1;
+  pendingLogin?.abort();
   closeOfflineSession();
   // Revoke byte access synchronously, before any SecureStore await/auth gate.
   for (const listener of sessionListeners) {
@@ -25,25 +33,31 @@ const advanceSession = (reason) => {
 };
 export const getAuthSessionGeneration = () => authSessionGeneration;
 
-export const setServerUrl = (url, { bootstrap = false } = {}) => {
-  if (typeof url !== 'string' || !url) return;
-  const trimmed = url.trim().replace(/\/+$/, '');
-  let parsed;
-  try { parsed = new URL(trimmed); } catch { return; }
-  if (!['https:', 'http:'].includes(parsed.protocol) || parsed.origin !== trimmed || parsed.username || parsed.password || /[\\\x00-\x20?#]/.test(trimmed)) return;
-  if (trimmed !== SERVER_URL) {
-    SERVER_URL = trimmed;
+export const setServerUrl = (url, { bootstrap = false, onSignOut } = {}) => {
+  const origin = parseServerOrigin(url);
+  if (!origin) {
+    if (bootstrap && configured) {
+      configured = false;
+      envelope = null;
+      cachedToken = null;
+      advanceSession('server');
+      if (cachedUser) notifyAuthChange(null);
+    }
+    return false;
+  }
+  if (!configured || origin !== SERVER_URL) {
+    configured = true;
+    SERVER_URL = origin;
     if (!bootstrap || cachedToken || cachedUser) {
-      clearAuth('server').catch(() => console.warn('[Auth] Failed to persist server change'));
+      const result = signOut('server');
+      if (onSignOut) onSignOut(result);
+      else result.catch(() => console.warn('[Auth] Failed to persist server change'));
     } else {
       advanceSession('server');
     }
   }
+  return true;
 };
-const TOKEN_KEY = 'puuk_auth_token';
-const USER_KEY = 'puuk_auth_user';
-const SESSION_KEY = 'puuk_auth_session_v1';
-const REVOKED = '{"revoked":true}';
 let authWrites = Promise.resolve();
 let envelope;
 
@@ -53,9 +67,21 @@ function writeAuth(action) {
   return pending;
 }
 
-const SECURE_STORE_OPTIONS = {
-  keychainAccessible: SecureStore.AFTER_FIRST_UNLOCK_THIS_DEVICE_ONLY,
-};
+// These keys have no issuing origin. Delete them without reading their values,
+// including leftovers on devices that already have a bound session.
+async function deleteLegacyCredentials({ required = false } = {}) {
+  const options = { keychainAccessible: SecureStore.AFTER_FIRST_UNLOCK_THIS_DEVICE_ONLY };
+  try {
+    await Promise.all([
+      SecureStore.deleteItemAsync('puuk_auth_token', options),
+      SecureStore.deleteItemAsync('puuk_auth_user', options),
+    ]);
+  } catch (error) {
+    if (required) throw error;
+    // Retry at the next restore or login without disrupting a bound session.
+    console.warn('[Auth] Legacy credential cleanup failed');
+  }
+}
 
 let cachedToken = null;
 let cachedUser = null;
@@ -87,44 +113,22 @@ export const getCachedUser = () => cachedUser;
 
 export const getAuthToken = async () => cachedToken;
 
+// Only confirmSession persists credentials together with their owner.
 export const setAuthToken = async (token) => {
   if (token !== cachedToken) {
     advanceSession('token');
   }
   cachedToken = token;
-  try {
-    if (token) {
-      await SecureStore.setItemAsync(TOKEN_KEY, token, SECURE_STORE_OPTIONS);
-    } else {
-      await SecureStore.deleteItemAsync(TOKEN_KEY, SECURE_STORE_OPTIONS);
-    }
-  } catch (e) {
-    console.warn('[SecureStore write error]');
-  }
 };
 
 export const getSavedUser = async () => cachedUser;
 
 export const setSavedUser = async (user) => {
   if (cachedUser?.id != null && String(cachedUser.id) !== String(user?.id)) advanceSession('account');
-  cachedUser = user;
-  try {
-    if (user) {
-      await SecureStore.setItemAsync(
-        USER_KEY,
-        JSON.stringify(user),
-        SECURE_STORE_OPTIONS,
-      );
-    } else {
-      await SecureStore.deleteItemAsync(USER_KEY, SECURE_STORE_OPTIONS);
-    }
-  } catch (e) {
-    console.warn('[SecureStore user write error]');
-  }
   notifyAuthChange(user);
 };
 
-function clearAuth(reason) {
+function clearAuth(reason, request = null) {
   const previous = closeOfflineSession();
   const needsDurableRevoke = Boolean(envelope || previous);
   envelope = null;
@@ -133,18 +137,33 @@ function clearAuth(reason) {
   notifyAuthChange(null);
   return writeAuth(async () => {
     const results = await Promise.allSettled([
-      SecureStore.setItemAsync(SESSION_KEY, REVOKED, SECURE_STORE_OPTIONS),
+      saveSessionRecord({ revoked: true }, request),
       needsDurableRevoke ? revokeOfflineActivation(previous) : Promise.resolve(),
     ]);
-    await Promise.all([
-      SecureStore.deleteItemAsync(TOKEN_KEY, SECURE_STORE_OPTIONS),
-      SecureStore.deleteItemAsync(USER_KEY, SECURE_STORE_OPTIONS),
-    ]);
+    await deleteLegacyCredentials({ required: true });
     for (const result of results) if (result.status === 'rejected') throw result.reason;
+    return results[0].value;
   });
 }
 
-export const logout = () => clearAuth('logout');
+async function signOut(reason) {
+  // Capture the confirmed owner before the synchronous reset. A late logout
+  // must never read the credentials or address of a subsequent login.
+  const previous = envelope?.token === cachedToken ? envelope : null;
+  const unbound = Boolean(cachedToken && !previous);
+  const request = pendingLogout(previous);
+  let queued;
+  try {
+    queued = await clearAuth(reason, request);
+  } catch (error) {
+    if (previous) await revokeServerSession(previous, request, false);
+    throw error;
+  }
+  if (!previous) return unbound ? 'unconfirmed' : 'local';
+  return revokeServerSession(previous, request, queued);
+}
+
+export const logout = () => signOut('logout');
 
 const authChanged = () => new ApiError('Session changed', { type: 'abort' });
 
@@ -156,7 +175,7 @@ function activateEnvelope(saved, generation) {
   });
 }
 
-function confirmSession(token, user, generation, origin, newLogin = false) {
+function confirmSession(token, user, generation, origin, proof, newLogin = false) {
   if (generation !== authSessionGeneration || origin !== SERVER_URL) throw authChanged();
   const userId = user?.id == null ? null : String(user.id);
   if (jwtExpiry(token, userId) <= Date.now()) throw new ApiError('Invalid session', { type: 'auth' });
@@ -170,6 +189,7 @@ function confirmSession(token, user, generation, origin, newLogin = false) {
   }
   const saved = {
     owner: { origin, userId }, token, user,
+    logoutProof: proof || (reuse && envelope?.token === token ? envelope.logoutProof : null),
     activationId: reuse ? active.activationId : createOfflineId(),
     confirmedAt: Date.now(),
   };
@@ -180,7 +200,8 @@ function confirmSession(token, user, generation, origin, newLogin = false) {
     check();
     if (!reuse) await persistOfflineActivation(saved);
     check();
-    await SecureStore.setItemAsync(SESSION_KEY, JSON.stringify(saved), SECURE_STORE_OPTIONS);
+    await saveSessionRecord(saved);
+    if (newLogin) await deleteLegacyCredentials();
     check();
     if (!reuse && !await activateEnvelope(saved, generation)) throw authChanged();
     check();
@@ -193,7 +214,7 @@ function confirmSession(token, user, generation, origin, newLogin = false) {
 }
 
 export const authHandlers = {
-  logout: () => logout(),
+  logout: () => clearAuth('unauthorized'),
 };
 
 const AUTH_EXEMPT_PATHS = [
@@ -391,7 +412,7 @@ export const authFetch = async (endpoint, options = {}) => {
   const generation = authSessionGeneration;
   const server = SERVER_URL;
   const parsed = new URL(url);
-  if (parsed.origin !== new URL(server).origin || parsed.username || parsed.password || /[\\\x00-\x20]/.test(url)) {
+  if (!configured || parsed.protocol !== 'https:' || parsed.origin !== server || parsed.username || parsed.password || /[\\\x00-\x20]/.test(url)) {
     throw new ApiError('Invalid API destination', { type: 'client' });
   }
   const assertSession = () => {
@@ -638,16 +659,37 @@ export const parseApiErrorMessage = (
 async function login(endpoint, body, fallbackMessage) {
   const generation = authSessionGeneration;
   const origin = SERVER_URL;
-  const res = await fetch(`${origin}${endpoint}`, {
-    method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body), redirect: 'error', credentials: 'omit',
-  });
-  if (!res.ok) {
-    const errData = await res.json().catch(() => ({}));
-    throw new Error(parseApiErrorMessage(errData, fallbackMessage));
+  if (!configured || parseServerOrigin(origin) !== origin) throw authChanged();
+  pendingLogin?.abort();
+  const controller = new AbortController();
+  pendingLogin = controller;
+  const timer = setTimeout(() => controller.abort(), 10000);
+  try {
+    // Login requires a durable activation. Don't spend a one-time code while
+    // its storage is unavailable or after the user has switched servers.
+    await prepareOfflineStorage();
+    if (controller.signal.aborted || generation !== authSessionGeneration || origin !== SERVER_URL) {
+      throw authChanged();
+    }
+    const url = origin + endpoint;
+    const res = await fetch(url, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body), redirect: 'error', credentials: 'omit',
+      signal: controller.signal,
+    });
+    if (res.redirected || (res.url && res.url !== url)) throw authChanged();
+    if (!res.ok) {
+      const errData = await res.json().catch(() => ({}));
+      throw new Error(parseApiErrorMessage(errData, fallbackMessage));
+    }
+    const data = await res.json();
+    if (controller.signal.aborted) throw authChanged();
+    pendingLogin = null;
+    return confirmSession(data.access_token, data.user, generation, origin, logoutProof(res, data.access_token), true);
+  } finally {
+    clearTimeout(timer);
+    if (pendingLogin === controller) pendingLogin = null;
   }
-  const data = await res.json();
-  return confirmSession(data.access_token, data.user, generation, origin, true);
 }
 
 export const loginWithPassword = (username, password) =>
@@ -660,17 +702,10 @@ export const restoreLocalSession = async () => {
   const generation = authSessionGeneration;
   const origin = SERVER_URL;
   const empty = { token: null, user: null, hasToken: false, hasUser: false };
-  await authWrites;
-  if (generation !== authSessionGeneration || origin !== SERVER_URL) return empty;
-  const raw = await SecureStore.getItemAsync(SESSION_KEY, SECURE_STORE_OPTIONS);
-  if (generation !== authSessionGeneration || origin !== SERVER_URL) return empty;
-  if (!raw) {
-    // Upgrade: the legacy token can verify online, but its saved profile has no owner binding.
-    const token = await SecureStore.getItemAsync(TOKEN_KEY, SECURE_STORE_OPTIONS);
-    if (!token || generation !== authSessionGeneration) return empty;
-    cachedToken = token;
-    return { token, user: null, hasToken: true, hasUser: false };
-  }
+  await Promise.all([authWrites, deleteLegacyCredentials()]);
+  if (!configured || generation !== authSessionGeneration || origin !== SERVER_URL) return empty;
+  const raw = await readSessionRecord();
+  if (!raw || generation !== authSessionGeneration || origin !== SERVER_URL) return empty;
 
   const saved = JSON.parse(raw);
   if (saved.owner?.origin !== origin || String(saved.user?.id) !== saved.owner.userId) return empty;
@@ -719,7 +754,7 @@ export const verifySession = async (options = {}) => {
       if (authSessionGeneration !== currentGen || cachedToken !== token) {
         return { success: false, aborted: true };
       }
-      await confirmSession(token, freshUser, currentGen, origin);
+      await confirmSession(token, freshUser, currentGen, origin, logoutProof(res, token));
       return { success: true, user: freshUser, status: res.status };
     }
 
@@ -727,7 +762,7 @@ export const verifySession = async (options = {}) => {
       console.warn(
         '[verifySession] Сессия отклонена сервером (401), сбрасываем авторизацию.',
       );
-      await logout();
+      await clearAuth('unauthorized');
       return {
         success: false,
         status: 401,
@@ -780,7 +815,7 @@ export const checkAuth = async () => {
       return verified.user;
     }
 
-    if (verified.status === 401) {
+    if (verified.aborted || verified.status === 401) {
       return null;
     }
 

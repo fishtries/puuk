@@ -2,7 +2,9 @@ import React from 'react';
 import TestRenderer, { act } from 'react-test-renderer';
 import { ActionSheetIOS, Alert, DeviceEventEmitter, TouchableOpacity } from 'react-native';
 import TrackEditScreen from '../TrackEditScreen';
+import TrackEditSearchSheet from '../TrackEditSearchSheet';
 import { authFetch } from '../../../shared/api/api';
+import { translateMessage } from '../../../shared/localization/translations';
 
 jest.mock('../../../shared/api/api', () => ({
   SERVER_URL: 'https://puuk.app',
@@ -16,12 +18,12 @@ jest.mock('../../../shared/storage/settings', () => ({
 }));
 
 jest.mock('../../../shared/media/CoverImage', () => 'CoverImage');
+jest.mock('../../../shared/components/ArtistCreditsEditor', () => 'ArtistCreditsEditor');
 jest.mock('react-native-safe-area-context', () => ({
   useSafeAreaInsets: () => ({ top: 47, bottom: 34, left: 0, right: 0 }),
 }));
 
 jest.mock('expo-image-picker', () => ({
-  requestMediaLibraryPermissionsAsync: jest.fn(),
   launchImageLibraryAsync: jest.fn(),
 }));
 
@@ -54,9 +56,64 @@ describe('TrackEditScreen - Stage 8 Slice 6 track normalization & identity', () 
     ActionSheetIOS.showActionSheetWithOptions.mockRestore();
   });
 
+  describe('private lyrics requests', () => {
+    let renderer;
+    let network;
+    beforeEach(() => {
+      network = jest.spyOn(global, 'fetch').mockRejectedValue(new Error('Unexpected direct request'));
+    });
+    afterEach(() => {
+      act(() => renderer?.unmount());
+      network.mockRestore();
+    });
+
+    test.each(['empty', 'error', 'offline'])('a Puuk %s response never triggers a provider request', async result => {
+      if (result === 'offline') authFetch.mockRejectedValueOnce(new Error('offline'));
+      else authFetch.mockResolvedValueOnce({ ok: result === 'empty', json: async () => [] });
+      await act(async () => {
+        renderer = TestRenderer.create(
+          <TrackEditSearchSheet kind="lyrics" initialQuery="Artist & Song" onClose={jest.fn()} />,
+        );
+      });
+      const expected = translateMessage(result === 'empty' ? 'noSearchResults' : 'lyricsSearchFailed', 'en');
+      expect(renderer.root.findByProps({ children: expected })).toBeTruthy();
+      expect(authFetch).toHaveBeenCalledTimes(1);
+      expect(authFetch).toHaveBeenCalledWith('/api/lyrics/search?q=Artist%20%26%20Song',
+        expect.objectContaining({ cache: 'no-store', retry: 0, signal: expect.anything() }));
+      expect(network).not.toHaveBeenCalled();
+    });
+
+    test.each([true, false])('karaoke by ID stays on Puuk, import success %s', async ok => {
+      const track = { id: 'song', title: 'Track', artist: 'Artist' };
+      authFetch
+        .mockResolvedValueOnce({ ok: true, json: async () => track })
+        .mockResolvedValueOnce({ ok: true, json: async () => [{ id: 33, hasWordSync: true, syncedLyrics: 'Lyrics' }] })
+        .mockResolvedValueOnce({ ok: true, json: async () => ({}) })
+        .mockResolvedValueOnce({ ok, json: async () => ({}) });
+      await act(async () => {
+        renderer = TestRenderer.create(<TrackEditScreen route={{ params: { track } }} navigation={mockNavigation} />);
+      });
+      const { root } = renderer;
+      const tab = root.findAllByType(TouchableOpacity)
+        .find(node => node.props.accessibilityRole === 'tab' && node.props.children.props.children === 'Lyrics');
+      act(() => tab.props.onPress());
+      await pressAction(root, 'Find Lyrics');
+      let apply = root.findByProps({ children: 'Apply' }).parent;
+      while (apply.type !== TouchableOpacity) apply = apply.parent;
+      act(() => apply.props.onPress());
+      await pressAction(root, 'Save Changes');
+      expect(authFetch).toHaveBeenCalledTimes(4);
+      expect(authFetch).toHaveBeenLastCalledWith('/api/tracks/song/word-lyrics/import-lrclib',
+        expect.objectContaining({ method: 'POST', body: { lrclib_id: 33 } }));
+      expect(network).not.toHaveBeenCalled();
+      expect(Alert.alert.mock.lastCall[1]).toBe(translateMessage(ok ? 'trackUpdated' : 'karaokeImportFailed', 'en'));
+    });
+  });
+
   test('поиск из обеих вкладок подставляет данные в один черновик', async () => {
+    const track = { id: 'example', title: 'Track', artist: 'Artist' };
     authFetch
-      .mockResolvedValueOnce({ ok: true, json: async () => ({}) })
+      .mockResolvedValueOnce({ ok: true, json: async () => track })
       .mockResolvedValueOnce({
         ok: true,
         json: async () => [{ title: 'Found title', artist: 'Found artist', album: 'Found album', track_number: 4 }],
@@ -71,7 +128,7 @@ describe('TrackEditScreen - Stage 8 Slice 6 track normalization & identity', () 
     await act(async () => {
       renderer = TestRenderer.create(
         <TrackEditScreen
-          route={{ params: { track: { id: 'example', title: 'Track', artist: 'Artist' } } }}
+          route={{ params: { track } }}
           navigation={mockNavigation}
         />,
       );

@@ -4,10 +4,11 @@ export const ownerKey = ({ origin, userId }) =>
   JSON.stringify([origin, userId]);
 export const createOfflineId = () => require('expo-crypto').randomUUID();
 
-export function jwtExpiry(token, userId) {
+// Local expiry and purpose checks only. The API verifies signatures.
+export function jwtClaims(token) {
   try {
     const segment = token.split('.')[1];
-    if (!segment || segment.length > 12000) return 0;
+    if (!segment || segment.length > 12000) return null;
     const alphabet =
       'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
     let bits = 0;
@@ -16,7 +17,7 @@ export function jwtExpiry(token, userId) {
     for (const char of segment.replace(/-/g, '+').replace(/_/g, '/')) {
       if (char === '=') break;
       const digit = alphabet.indexOf(char);
-      if (digit < 0) return 0;
+      if (digit < 0) return null;
       value = (value << 6) | digit;
       bits += 6;
       if (bits >= 8) {
@@ -24,16 +25,21 @@ export function jwtExpiry(token, userId) {
         text += String.fromCharCode((value >>> bits) & 255);
       }
     }
-    const payload = JSON.parse(text);
-    return userId != null &&
-      String(payload.sub) === String(userId) &&
-      Number.isFinite(payload.exp) &&
-      payload.scope !== 'media'
-      ? payload.exp * 1000
-      : 0;
+    return JSON.parse(text);
   } catch {
-    return 0;
+    return null;
   }
+}
+
+export function jwtExpiry(token, userId) {
+  const payload = jwtClaims(token);
+  return userId != null &&
+    payload?.sub != null &&
+    String(payload.sub) === String(userId) &&
+    Number.isFinite(payload.exp) &&
+    payload.scope == null && payload.aud == null
+    ? payload.exp * 1000
+    : 0;
 }
 
 let active = null;

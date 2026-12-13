@@ -1,7 +1,8 @@
 import { DEFAULT_OFFLINE_BUDGET_BYTES, DEFAULT_WAVE_RESERVE_MINUTES, normalizeOfflineSetting } from '../../offline/policy';
 import * as SecureStore from 'expo-secure-store';
 import { DeviceEventEmitter } from 'react-native';
-import { DEFAULT_SERVER_URL } from '../api/api';
+import { DEFAULT_SERVER_URL, setServerUrl } from '../api/api';
+import { parseServerOrigin } from '../api/serverOrigin';
 import { TRANSLATIONS, translateMessage } from '../localization/translations';
 import { normalizeTrack } from '../domain/trackAdapter';
 
@@ -36,10 +37,11 @@ const SECURE_STORE_OPTIONS = {
   keychainAccessible: SecureStore.AFTER_FIRST_UNLOCK_THIS_DEVICE_ONLY,
 };
 
-export const getSettings = () => ({ ...cachedSettings });
+let savingServer = false;
+export const getSettings = () => ({ ...cachedSettings, savingServer });
 
 const notifySettingsChanged = (change) =>
-  DeviceEventEmitter.emit('PUUK_SETTINGS_CHANGED', { ...cachedSettings, ...change });
+  DeviceEventEmitter.emit('PUUK_SETTINGS_CHANGED', { ...getSettings(), ...change });
 
 let pendingSave = Promise.resolve();
 
@@ -49,25 +51,49 @@ export const loadSettings = async () => {
     if (raw) {
       const parsed = JSON.parse(raw);
       cachedSettings = { ...DEFAULT_SETTINGS, ...parsed };
+      cachedSettings.serverUrl = parseServerOrigin(cachedSettings.serverUrl);
       cachedSettings.language = normalizeLanguage(cachedSettings.language);
       if (!['suggest', 'parent', 'stop'].includes(cachedSettings.genreMixEndMode)) cachedSettings.genreMixEndMode = 'suggest';
       for (const key of ['offlineBudgetBytes', 'waveReserveMinutes'])
         cachedSettings[key] = normalizeOfflineSetting(key, cachedSettings[key]);
     }
   } catch (e) {
-    console.warn('[Settings load error]', e);
+    // Never silently switch the login destination when Keychain is unavailable.
+    cachedSettings.serverUrl = null;
+    console.warn('[Settings load error]');
   }
   notifySettingsChanged();
   return { ...cachedSettings };
 };
 
-export const updateSetting = async (key, value) => {
+export const updateSetting = async (key, value, { onSignOut } = {}) => {
+  if (key === 'serverUrl') {
+    const origin = parseServerOrigin(value);
+    if (!origin || savingServer) throw new Error('Invalid server change');
+    if (origin === cachedSettings.serverUrl) return getSettings();
+    savingServer = true;
+    const save = pendingSave.then(async () => {
+      await SecureStore.setItemAsync(
+        SETTINGS_KEY, JSON.stringify({ ...cachedSettings, serverUrl: origin }), SECURE_STORE_OPTIONS,
+      );
+      cachedSettings.serverUrl = origin;
+      setServerUrl(origin, { onSignOut });
+    });
+    pendingSave = save.catch(() => {});
+    notifySettingsChanged();
+    try {
+      await save;
+    } finally {
+      savingServer = false;
+      notifySettingsChanged({ key, value: cachedSettings.serverUrl });
+    }
+    return getSettings();
+  }
   value = key === 'language' ? normalizeLanguage(value) : normalizeOfflineSetting(key, value);
   if (key === 'genreMixEndMode' && !['suggest', 'parent', 'stop'].includes(value)) value = 'suggest';
   cachedSettings[key] = value;
-  const snapshot = JSON.stringify(cachedSettings);
   pendingSave = pendingSave
-    .then(() => SecureStore.setItemAsync(SETTINGS_KEY, snapshot, SECURE_STORE_OPTIONS))
+    .then(() => SecureStore.setItemAsync(SETTINGS_KEY, JSON.stringify(cachedSettings), SECURE_STORE_OPTIONS))
     .catch((error) => console.warn('[Settings save error]', error));
   notifySettingsChanged({ key, value });
   await pendingSave;

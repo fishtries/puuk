@@ -16,6 +16,7 @@ import {
   StyleSheet,
   ActivityIndicator,
   Alert,
+  AppState,
   Pressable,
   DeviceEventEmitter,
 } from 'react-native';
@@ -47,12 +48,13 @@ import {
 
 import FullPlayerModal from './components/FullPlayerModal';
 import MiniPlayerBar from './components/fullplayer/MiniPlayerBar';
+import { getMiniPlayerHeight } from './components/fullplayer/playerStyles';
 import { PLAYER_BACKGROUND_COLOR } from './components/fullplayer/playerBackground';
 import GlowTrackBoundary from './components/fullplayer/GlowTrackBoundary';
 import AppAuthGate from './features/auth/AppAuthGate';
 import AddToPlaylistModal from './features/playlists/AddToPlaylistModal';
 import TrackContextMenuModal from './shared/components/TrackContextMenuModal';
-import { TrackCardContext } from './shared/components/TrackCard';
+import { PlaybackLoadingContext, TrackCardContext } from './shared/components/TrackCard';
 import { TrackMenuContext } from './shared/components/TrackRowMenu';
 import { applyEqualizer } from './features/equalizer/equalizer';
 import RootNavigator from './navigation/RootNavigator';
@@ -72,6 +74,10 @@ import {
   isNetworkError,
 } from './shared/api/api';
 import { syncStateManager } from './shared/sync/syncState';
+import { retryPendingLogouts } from './shared/api/sessionRevocation';
+import { getCacheDirectory } from './shared/api/apiCache';
+import { prepareSearchHistory } from './features/search/historyStorage';
+import { reportLogout } from './features/auth/logoutNotice';
 import {
   loadSettings,
   getSettings,
@@ -116,6 +122,7 @@ function AppContent() {
   const [currentUser, setCurrentUser] = useState(null);
   const [isAuthChecking, setIsAuthChecking] = useState(true);
   const [restoreError, setRestoreError] = useState(null);
+  const [restoreAttempt, setRestoreAttempt] = useState(0);
   const [accentColor, setAccentColor] = useState(
     () => getSettings().accentColor || '#FFDAB9',
   );
@@ -143,6 +150,7 @@ function AppContent() {
     currentTrack,
     setCurrentTrack,
     isPlaying,
+    isLoading: isLoadingQueue,
     isBufferingTrack,
     isStartingPlayback,
     isPlayerVisible,
@@ -336,7 +344,7 @@ function AppContent() {
   }, [activeTrack?.id]);
 
   // Геометрия подложки плеера и карточки главных экранов
-  const bottomBarHeight = 64 + (insets.bottom || 34);
+  const bottomBarHeight = getMiniPlayerHeight(insets.bottom);
   const cardTravel = height;
 
   // Reanimated shared progress (0 = свернуто, мини-плеер внизу; 1 = раскрыт плеер на весь экран)
@@ -809,38 +817,24 @@ function AppContent() {
     }
   }, []);
 
-  const restoreProfileFromServer = useCallback(async () => {
+  const retrySessionRestore = () => {
     setRestoreError(null);
     setIsAuthChecking(true);
-    try {
-      const res = await verifySession();
-      if (res.aborted) {
-        setIsAuthChecking(false);
-      } else if (res.success && res.user) {
-        setCurrentUser(getCachedUser());
-        setIsAuthChecking(false);
-      } else if (res.status === 401) {
-        setCurrentUser(null);
-        setIsAuthChecking(false);
-      } else {
-        setIsAuthChecking(false);
-        setRestoreError({
-          isServer: res.isServer,
-          isNetwork: res.isNetwork,
-          message: res.error?.message,
-        });
-      }
-    } catch (err) {
-      setIsAuthChecking(false);
-      setRestoreError({
-        isServer: err?.status >= 500,
-        isNetwork: isNetworkError(err),
-        message: err?.message,
-      });
-    }
-  }, []);
+    setRestoreAttempt(previous => previous + 1);
+  };
 
   useEffect(startTabTrace, []);
+  useEffect(() => {
+    const retry = () => {
+      if (getCurrentNetworkPolicy()?.isConnected !== false) void retryPendingLogouts();
+    };
+    retry();
+    const unsubscribe = subscribeNetworkPolicy(retry);
+    const state = AppState.addEventListener('change', next => {
+      if (next === 'active') retry();
+    });
+    return () => { unsubscribe(); state.remove(); };
+  }, []);
   useEffect(() => startTracedService('lyrics', startLyricsSync), []);
 
   useEffect(() => startTracedService('downloads', () => startBackgroundDownloads({
@@ -860,11 +854,18 @@ function AppContent() {
         const s = await loadSettings();
         markTabTrace('settings-ready');
         if (isMounted) applyEqualizer(s?.equalizer);
-        if (s?.serverUrl) {
-          setServerUrl(s.serverUrl, { bootstrap: true });
-        }
+        setServerUrl(s?.serverUrl, { bootstrap: true });
 
         markTabTrace('cache-init');
+        // Migrate caches for all profiles even if no account can be restored.
+        try {
+          getCacheDirectory();
+        } catch {
+          console.warn('[Storage] Catalog cache is unavailable');
+        }
+        void prepareSearchHistory().catch(() => {
+          console.warn('[Storage] Search history is unavailable');
+        });
         defaultAudioCache.init().then(() => markTabTrace('cache-ready')).catch((err) => {
           console.warn('[AudioCache init warning]', err);
         });
@@ -878,37 +879,30 @@ function AppContent() {
         finishBackgroundDownloadRestore({ clearOrphans: !session.hasToken });
         if (!sameGeneration) return;
 
-        if (!session.hasToken) {
+        if (!session.hasToken || !session.hasUser) {
           setCurrentUser(null);
           setIsAuthChecking(false);
           return;
         }
 
-        if (session.hasUser) {
-          // Открываем приложение мгновенно с локальными данными
-          setCurrentUser(session.user);
-          setIsAuthChecking(false);
+        // Только локальная сессия с подтверждённым владельцем допускает фоновую проверку.
+        setCurrentUser(session.user);
+        setIsAuthChecking(false);
 
-          const offlineSession = getOfflineSession();
-          readCollection(offlineSession, LAST_PLAYED_COLLECTION).then(async (snapshot) => {
-            const track = snapshot?.tracks[0];
-            if (track && isMounted && isOfflineSessionCurrent(offlineSession)) {
-              if (await restoreSavedWave(offlineSession, track)) return;
-              if (isMounted && isOfflineSessionCurrent(offlineSession))
-                setCurrentTrack(current => current || track);
-            }
-          }).catch(() => {});
-
-          // Проверяем сессию на сервере в фоне
-          runBackgroundSessionCheck();
-          return;
-        }
-
-        // Есть токен, но пользователь не сохранен: восстанавливаем профиль через сервер
-        await restoreProfileFromServer();
+        const offlineSession = getOfflineSession();
+        readCollection(offlineSession, LAST_PLAYED_COLLECTION).then(async (snapshot) => {
+          const track = snapshot?.tracks[0];
+          if (track && isMounted && isOfflineSessionCurrent(offlineSession)) {
+            if (await restoreSavedWave(offlineSession, track)) return;
+            if (isMounted && isOfflineSessionCurrent(offlineSession))
+              setCurrentTrack(current => current || track);
+          }
+        }).catch(() => {});
+        runBackgroundSessionCheck();
       } catch (e) {
-        console.warn('[App init error]', e);
+        console.warn('[App] Unable to restore the session');
         if (isMounted) {
+          if (e?.code === 'ERR_OFFLINE_STORAGE') setRestoreError({ isStorage: true });
           finishBackgroundDownloadRestore();
           setIsAuthChecking(false);
         }
@@ -936,7 +930,7 @@ function AppContent() {
       isMounted = false;
       unsubscribe();
     };
-  }, [runBackgroundSessionCheck, restoreProfileFromServer, restoreSavedWave]);
+  }, [runBackgroundSessionCheck, restoreAttempt, restoreSavedWave]);
 
   const playbackOwner = getOfflineSession();
   useEffect(() => {
@@ -953,13 +947,8 @@ function AppContent() {
         isChecking={isAuthChecking}
         currentUser={currentUser}
         restoreError={restoreError}
-        onRetryRestore={restoreProfileFromServer}
-        onLogout={async () => {
-          await logout();
-          setRestoreError(null);
-          setCurrentUser(null);
-          setIsAuthChecking(false);
-        }}
+        onRetryRestore={retrySessionRestore}
+        onLogout={() => reportLogout(logout())}
         accentColor={accentColor}
       />
     );
@@ -1043,6 +1032,7 @@ function AppContent() {
         ]}
         pointerEvents={isPlayerVisible ? 'none' : 'auto'}
       >
+        <PlaybackLoadingContext.Provider value={isLoadingQueue || isStartingPlayback || isBufferingTrack}>
           <NavigationContainer ref={navigationRef}>
             <RootNavigator
               tracks={tracks}
@@ -1078,6 +1068,7 @@ function AppContent() {
               onRetry={handleRetrySync}
             />
           </NavigationContainer>
+        </PlaybackLoadingContext.Provider>
 
         {/* Светящаяся полоса-индикатор прогресса трека вдоль нижней скругленной границы */}
         <Animated.View style={glowBoundaryAnimatedStyle} pointerEvents="none">

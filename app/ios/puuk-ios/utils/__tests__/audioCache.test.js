@@ -22,6 +22,18 @@ class MockDirectory {
     mockFs.set(this.uri, { isDir: true });
   }
 
+  moveSync(parent) {
+    const target = new MockDirectory(parent, this.name);
+    if (!parent.exists || target.exists) throw new Error('Invalid destination');
+    for (const [path, entry] of [...mockFs]) {
+      if (path === this.uri || path.startsWith(this.uri + '/')) {
+        mockFs.set(target.uri + path.slice(this.uri.length), entry);
+        mockFs.delete(path);
+      }
+    }
+    this.uri = target.uri;
+  }
+
   delete() {
     for (const key of Array.from(mockFs.keys())) {
       if (key === this.uri || key.startsWith(this.uri + '/')) {
@@ -154,8 +166,11 @@ jest.mock('expo-file-system', () => {
     },
     File: MockFile,
     Paths: {
+      get cache() {
+        return new MockDirectory('file:///mock/Library/Caches');
+      },
       get document() {
-        return new MockDirectory('file:///mock/documents');
+        return new MockDirectory('file:///mock/Documents');
       },
       availableDiskSpace: 500 * 1024 * 1024,
     },
@@ -164,6 +179,7 @@ jest.mock('expo-file-system', () => {
 
 // Import AudioCache AFTER jest.mock
 const { AudioCache, classifyDownloadError } = require('../audioCache');
+const { Paths } = require('expo-file-system');
 
 function httpError(status) {
   const err = new Error(`HTTP ${status}`);
@@ -192,6 +208,115 @@ beforeEach(async () => {
   cache = new AudioCache(options()); await cache.init();
 });
 afterEach(() => { cache.revoke(); jest.useRealTimers(); });
+
+describe('migration from Documents', () => {
+  function legacySnapshot(directory, uri) {
+    directory.create();
+    const file = new MockFile(directory, 'object-legacy.mp3');
+    file.write('audio');
+    const key = JSON.stringify([session.origin, session.userId, ID, HASH]);
+    const data = JSON.stringify({ [key]: {
+      origin: session.origin, userId: session.userId, trackId: ID, contentVersion: HASH,
+      size: 5, expectedLength: 5, verification: 'bound-transfer-v1', complete: true, uri,
+    } });
+    let hash = 2166136261;
+    for (let i = 0; i < data.length; i++) hash = Math.imul(hash ^ data.charCodeAt(i), 16777619);
+    new MockFile(directory, 'index-1-old.json').write(JSON.stringify({
+      format: 1, data, checksum: (hash >>> 0).toString(16), end: 'complete',
+    }));
+  }
+
+  test('moves the directory once and rebases old snapshots for playback, promotion and budget', async () => {
+    cache.cacheDir.delete();
+    const legacy = new MockDirectory(Paths.document, 'audio-cache');
+    legacySnapshot(legacy, 'file:///previous-container/Documents/audio-cache/object-legacy.mp3');
+    const move = jest.spyOn(MockDirectory.prototype, 'moveSync');
+    const next = new AudioCache(options());
+    await Promise.all([next.init(), next.init()]);
+    expect(move).toHaveBeenCalledTimes(1);
+    expect(legacy.exists).toBe(false);
+    const uri = new MockFile(Paths.cache, 'audio-cache/object-legacy.mp3').uri;
+    next.setOnline(false);
+    expect(next.getCachedUri(ID)).toBe(uri);
+    expect(next.budgetFiles().get(uri)).toBe(5);
+    const borrowed = next.borrowVersion(session, ID, HASH);
+    expect(borrowed.file.uri).toBe(uri);
+    await next.clear();
+    expect(borrowed.file.exists).toBe(true);
+    borrowed.release();
+
+    await next.getOrFetch(ID2, descriptor(ID2));
+    const index = next.cacheDir.list().find(f => f.name.startsWith('index-2-'));
+    const snapshot = JSON.parse(await index.text());
+    expect(snapshot.format).toBe(2);
+    expect(snapshot.data).not.toContain('file:');
+    const restarted = new AudioCache(options());
+    await restarted.init();
+    restarted.setOnline(false);
+    expect(restarted.getCachedUri(ID)).toBe(uri);
+    expect(restarted.getCachedUri(ID2)).toBeTruthy();
+  });
+
+  test('resumes after the directory move even if iOS has changed the container path', async () => {
+    legacySnapshot(cache.cacheDir, 'file:///previous/Documents/audio-cache/object-legacy.mp3');
+    const restarted = new AudioCache(options());
+    await restarted.init();
+    restarted.setOnline(false);
+    expect(restarted.getCachedUri(ID)).toBe(new MockFile(cache.cacheDir, 'object-legacy.mp3').uri);
+  });
+
+  test('never follows a manifest path into the offline library', async () => {
+    const durable = new MockFile(Paths.document, 'puuk-offline/media/object-legacy.mp3');
+    durable.write('audio');
+    legacySnapshot(cache.cacheDir, durable.uri);
+    const restarted = new AudioCache(options());
+    await restarted.init();
+    restarted.setOnline(false);
+    expect(restarted.getCachedUri(ID)).toBeNull();
+    await restarted.clear();
+    expect(await durable.text()).toBe('audio');
+  });
+
+  test('the current directory wins after a downgrade and unrelated documents survive cleanup', async () => {
+    const fresh = await cache.getOrFetch(ID2, descriptor(ID2));
+    const legacy = new MockDirectory(Paths.document, 'audio-cache');
+    legacySnapshot(legacy, new MockFile(legacy, 'object-legacy.mp3').uri);
+    const db = new MockFile(Paths.document, 'puuk-offline/index.sqlite');
+    db.write('unsynced');
+    const restarted = new AudioCache(options());
+    await restarted.init();
+    restarted.setOnline(false);
+    expect(restarted.getCachedUri(ID2)).toBe(fresh);
+    expect(restarted.getCachedUri(ID)).toBeNull();
+    expect(legacy.exists).toBe(false);
+    expect(await db.text()).toBe('unsynced');
+  });
+
+  test('on move failure new downloads never fall back to Documents and cleanup retries next start', async () => {
+    cache.cacheDir.delete();
+    const legacy = new MockDirectory(Paths.document, 'audio-cache');
+    legacySnapshot(legacy, new MockFile(legacy, 'object-legacy.mp3').uri);
+    jest.spyOn(MockDirectory.prototype, 'moveSync').mockImplementationOnce(() => { throw new Error('locked'); });
+    jest.spyOn(console, 'warn').mockImplementation(() => {});
+    const next = new AudioCache(options());
+    await next.init();
+    const uri = await next.getOrFetch(ID2, descriptor(ID2));
+    expect(uri).toMatch(/\/Library\/Caches\/audio-cache\//);
+    expect(legacy.exists).toBe(true);
+    await new AudioCache(options()).init();
+    expect(legacy.exists).toBe(false);
+    expect(new MockFile(uri).exists).toBe(true);
+  });
+
+  test('recreates cache directories after an OS purge', async () => {
+    await cache.getOrFetch(ID, descriptor());
+    cache.cacheDir.delete();
+    const uri = await cache.getOrFetch(ID2, descriptor(ID2));
+    expect(cache.tempDir.exists).toBe(true);
+    expect(cache.getCachedUri(ID2)).toBe(uri);
+    expect(await cache.getSize()).toBe(5000);
+  });
+});
 
 describe('bound transfer admission and crash recovery', () => {
   test('direct GET sends exact If-Match, foreground session, no Range; manifest never stores capability', async () => {
@@ -407,6 +532,37 @@ describe('additional publication/capacity faults',()=>{
 });
 
 describe('ordinary cache clearing', () => {
+  test('explicitly clearing all audio also discards the obsolete manifest', async () => {
+    cache.manifestFile.write('legacy track metadata');
+    await cache.clear();
+    expect(cache.manifestFile.exists).toBe(false);
+  });
+
+  test('profile deletion removes only its objects and old indexes, including after restart', async () => {
+    const original = session;
+    const one = await cache.getOrFetch(ID, descriptor());
+    session = { ...original, origin: 'https://other.test' };
+    const otherServer = await cache.getOrFetch(ID, descriptor(ID, { uri: `${session.origin}/api/stream/${ID}?mt=a.b.c` }));
+    session = { ...original, userId: '44' };
+    const otherUser = await cache.getOrFetch(ID2, descriptor(ID2));
+    const result = await cache.clear(original);
+    expect(result).toEqual({ freedBytes: 5000, failedFiles: 0, skippedFiles: 0 });
+    expect(mockFs.has(one)).toBe(false);
+    const indexes = cache.cacheDir.list().filter(f => f.name.endsWith('.json'));
+    expect(indexes).toHaveLength(1);
+    const data = JSON.parse(JSON.parse(await indexes[0].text()).data);
+    expect(Object.values(data)).toHaveLength(2);
+    expect(Object.values(data).some(e => e.origin === original.origin && e.userId === original.userId)).toBe(false);
+    const cold = new AudioCache(options());
+    await cold.init();
+    cold.setOnline(false);
+    expect(cold.getCachedUri(ID2)).toBe(otherUser);
+    session = { ...original, origin: 'https://other.test' };
+    expect(cold.getCachedUri(ID)).toBe(otherServer);
+    session = original;
+    expect(cold.getCachedUri(ID)).toBeNull();
+  });
+
   test('preserves a file that fails to delete, frees its neighbor, and retries only the remaining file', async () => {
     const blockedUri = await cache.getOrFetch(ID, descriptor());
     const removableUri = await cache.getOrFetch(ID2, descriptor(ID2));
@@ -417,8 +573,9 @@ describe('ordinary cache clearing', () => {
     });
     cache.setOnline(false);
 
-    await expect(cache.clear()).resolves.toEqual({ freedBytes: 5000, failedFiles: 1 });
-    expect(deleteFile.mock.contexts.map(file => file.uri)).toEqual([blockedUri, removableUri]);
+    await expect(cache.clear()).resolves.toEqual({ freedBytes: 5000, failedFiles: 1, skippedFiles: 0 });
+    const audioDeletes = () => deleteFile.mock.contexts.filter(file => file.name.endsWith('.mp3')).map(file => file.uri);
+    expect(audioDeletes()).toEqual([blockedUri, removableUri]);
     expect(cache.getCachedUri(ID)).toBe(blockedUri);
     expect(cache.getCachedUri(ID2)).toBeNull();
     expect(mockFs.has(removableUri)).toBe(false);
@@ -433,13 +590,14 @@ describe('ordinary cache clearing', () => {
     expect(restarted.getCachedUri(ID2)).toBeNull();
 
     deleteFile.mockClear();
-    await expect(restarted.clear()).resolves.toEqual({ freedBytes: 0, failedFiles: 1 });
-    expect(deleteFile.mock.contexts.map(file => file.uri)).toEqual([blockedUri]);
+    await expect(restarted.clear()).resolves.toEqual({ freedBytes: 0, failedFiles: 1, skippedFiles: 0 });
+    expect(audioDeletes()).toEqual([blockedUri]);
     deleteFile.mockRestore();
-    await expect(restarted.clear()).resolves.toEqual({ freedBytes: 5000, failedFiles: 0 });
+    await expect(restarted.clear()).resolves.toEqual({ freedBytes: 5000, failedFiles: 0, skippedFiles: 0 });
+    expect(restarted.cacheDir.list().some(file => file.name.endsWith('.json'))).toBe(false);
     expect(restarted.budgetFiles().has(blockedUri)).toBe(false);
     await expect(restarted.getSize()).resolves.toBe(0);
-    await expect(restarted.clear()).resolves.toEqual({ freedBytes: 0, failedFiles: 0 });
+    await expect(restarted.clear()).resolves.toEqual({ freedBytes: 0, failedFiles: 0, skippedFiles: 0 });
   });
 
   test.each(['borrowed', 'active'])('skips a %s file until it is released', async protection => {
@@ -453,13 +611,13 @@ describe('ordinary cache clearing', () => {
     }
     const deleteFile = jest.spyOn(MockFile.prototype, 'delete');
 
-    await expect(cache.clear()).resolves.toEqual({ freedBytes: 0, failedFiles: 0 });
+    await expect(cache.clear()).resolves.toEqual({ freedBytes: 0, failedFiles: 0, skippedFiles: 1 });
     expect(deleteFile).not.toHaveBeenCalled();
     expect(cache.budgetFiles().get(retainedUri)).toBe(5000);
 
     borrow?.release();
     cache.setActiveTrackId(null);
-    await expect(cache.clear()).resolves.toEqual({ freedBytes: 5000, failedFiles: 0 });
+    await expect(cache.clear()).resolves.toEqual({ freedBytes: 5000, failedFiles: 0, skippedFiles: 0 });
   });
 
   test('budget eviction stays best effort and checks the target against bytes actually freed', async () => {

@@ -53,6 +53,12 @@ let mockReopenDatabase;
 let mockDisposeDatabase;
 
 jest.mock('expo/fetch', () => ({ fetch: jest.fn() }));
+jest.mock('expo', () => ({
+  ...jest.requireActual('expo'),
+  requireOptionalNativeModule: name => name === 'PuukBackgroundDownloads'
+    ? { prepareStorage: async () => {} }
+    : jest.requireActual('expo').requireOptionalNativeModule(name),
+}));
 
 jest.mock('expo-crypto', () => ({
   randomUUID: () => (++mockNextId).toString(16),
@@ -1290,9 +1296,18 @@ test('genre page cursors become stale when an eligible download is deleted', asy
   const first = await localGenrePage({ kind: 'style', id: 'jungle', limit: 1, run_id: 'delete-run' }, session, () => {});
   expect(first).toMatchObject({ exhausted: false, next_cursor: expect.any(String) });
 
-  removeDownloadedTrack(session, 'B');
-  await expect(localGenrePage({ kind: 'style', id: 'jungle', limit: 1, run_id: 'delete-run', cursor: first.next_cursor }, session, () => {}))
-    .rejects.toMatchObject({ status: 409 });
+  const nextPage = () => localGenrePage({
+    kind: 'style', id: 'jungle', limit: 1, run_id: 'delete-run', cursor: first.next_cursor,
+  }, session, () => {});
+  jest.useFakeTimers();
+  try {
+    await removeDownloadedTrack(session, 'B');
+    await expect(nextPage()).rejects.toMatchObject({ status: 409 });
+    await jest.runOnlyPendingTimersAsync();
+    await expect(nextPage()).rejects.toMatchObject({ status: 409 });
+  } finally {
+    jest.useRealTimers();
+  }
 });
 
 test('genre projection survives database reopen and remains isolated by account', async () => {

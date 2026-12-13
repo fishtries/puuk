@@ -1,5 +1,6 @@
 import { requireOptionalNativeModule } from 'expo';
 import { mediaDelivery } from '../../shared/api/media';
+import { prepareOfflineStorage } from '../storage';
 export { createDownloadScheduler } from './scheduler';
 
 export function getIOSBackgroundDownloadTransport() {
@@ -9,7 +10,7 @@ export function getIOSBackgroundDownloadTransport() {
     start: request => native.start(request),
     snapshot: () => native.snapshot(),
     discard: operationId => native.discard(operationId),
-    prepareStorage: () => native.prepareStorage(),
+    prepareStorage: prepareOfflineStorage,
     addListener: listener => native.addListener('change', listener),
   };
 }

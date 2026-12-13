@@ -94,7 +94,8 @@ export function startOfflineArtwork() {
             bytes.byteLength,
             () => {
               prepareOfflineCovers();
-              file.write(bytes);
+              // Keep the owner check and the write in the same JS turn as deletion.
+              file.writeSync(bytes);
               notifyOfflineIndex({ type: 'cover', session, trackId });
               return true;
             },

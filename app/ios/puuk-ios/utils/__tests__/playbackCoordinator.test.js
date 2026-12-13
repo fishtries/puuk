@@ -969,7 +969,7 @@ describe('PlaybackCoordinator', () => {
       expect(url).toBe('https://web.puuk.fun/api/stream/42');
     });
 
-    test('strictly preserves https:// and http:// protocol double slashes', async () => {
+    test('preserves HTTPS and refuses cleartext stream origins', async () => {
       const httpsUrl = normalizeStreamUrl({ id: 123 }, 'https://web.puuk.fun');
       expect(httpsUrl).toBe('https://web.puuk.fun/api/stream/123');
       expect(httpsUrl.startsWith('https://')).toBe(true);
@@ -979,9 +979,7 @@ describe('PlaybackCoordinator', () => {
         { id: 123 },
         'http://192.168.1.50:8000',
       );
-      expect(httpUrl).toBe('http://192.168.1.50:8000/api/stream/123');
-      expect(httpUrl.startsWith('http://')).toBe(true);
-      expect(httpUrl.includes('http:/1')).toBe(false);
+      expect(httpUrl).toBe('');
     });
   });
 

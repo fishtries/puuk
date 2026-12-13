@@ -942,5 +942,15 @@ function cleanupMediaFiles(db, owner, session) {
       db.runSync('DELETE FROM media_cleanup WHERE path=? AND owner=?', row.path, owner);
     } catch { /* Leave the tombstone for a later retry. */ }
   }
-  if (freed) notifyOfflineIndex({ type: 'budget', session });
+  if (freed && isOfflineSessionCurrent(session)) notifyOfflineIndex({ type: 'budget', session });
+}
+
+// The session is closed synchronously after the removal transaction. Reuse
+// the normal lease checks and leave any failed unlinks in the retry journal.
+export async function finishProfileCleanup(db, session) {
+  const owner = ownerKey(session.owner);
+  cleanupMediaFiles(db, owner, session);
+  const pending = db.getFirstSync('SELECT count(*) AS n FROM media_cleanup WHERE owner=?', owner).n;
+  const checkpoint = await db.getFirstAsync('PRAGMA wal_checkpoint(TRUNCATE)');
+  return { pending, busy: Boolean(checkpoint?.busy) };
 }

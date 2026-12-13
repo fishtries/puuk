@@ -18,6 +18,11 @@ jest.mock('react-native-safe-area-context', () => ({
 }));
 
 jest.mock('../../../shared/media/CoverImage', () => 'CoverImage');
+jest.mock('react-native-reanimated', () => ({
+  __esModule: true,
+  default: { createAnimatedComponent: component => component },
+  useReducedMotion: () => false,
+}));
 jest.mock('../../../shared/api/artistCredits', () => ({ renameArtist: jest.fn() }));
 jest.mock('@react-navigation/native-stack', () => ({
   createNativeStackNavigator: () => ({
@@ -27,6 +32,7 @@ jest.mock('@react-navigation/native-stack', () => ({
   }),
 }));
 jest.mock('../../../navigation/MainTabs', () => () => null);
+jest.mock('../../search/GenrePillTransition', () => () => null);
 jest.mock('../../../features/albums/AlbumScreen', () => () => null);
 jest.mock('../../../features/albums/AlbumEditScreen', () => () => null);
 jest.mock('../../../features/playlists/PlaylistScreen', () => () => null);
@@ -36,9 +42,8 @@ jest.mock('../ArtistScreen', () => () => null);
 jest.mock('../ArtistCreditBulkScreen', () => () => null);
 
 jest.mock('expo-image-picker', () => ({
-  requestMediaLibraryPermissionsAsync: jest
-    .fn()
-    .mockResolvedValue({ granted: true }),
+  requestMediaLibraryPermissionsAsync: jest.fn().mockResolvedValue({ granted: false }),
+  getMediaLibraryPermissionsAsync: jest.fn().mockResolvedValue({ granted: false }),
   launchImageLibraryAsync: jest.fn(),
 }));
 
@@ -442,6 +447,36 @@ describe('ArtistArtworkEditScreen', () => {
   });
 
   describe('Upload Flow, Multipart, Cache-Busting and Error States', () => {
+    test('выбирает одно фото без доступа к медиатеке и без имени исходного файла', async () => {
+      const uri = 'file:///cache/cropped.jpg';
+      ImagePicker.launchImageLibraryAsync.mockResolvedValueOnce({
+        canceled: false,
+        assets: [{ uri, fileName: null, assetId: null, mimeType: 'image/jpeg' }],
+      });
+      updateArtistArtwork.mockResolvedValueOnce({ artwork_version: 2 });
+      let renderer;
+      await act(async () => {
+        renderer = TestRenderer.create(
+          <ArtistArtworkEditScreen
+            route={{ params: { artistId: sampleArtist.id, artist: sampleArtist } }}
+            navigation={mockNavigation}
+            currentUser={adminUser}
+          />,
+        );
+      });
+      const press = testID => act(async () => renderer.root.findByProps({ testID }).props.onPress());
+      await press('pick-image-button');
+      expect(ImagePicker.requestMediaLibraryPermissionsAsync).not.toHaveBeenCalled();
+      expect(ImagePicker.getMediaLibraryPermissionsAsync).not.toHaveBeenCalled();
+      expect(ImagePicker.launchImageLibraryAsync).toHaveBeenCalledTimes(1);
+      expect(updateArtistArtwork).not.toHaveBeenCalled();
+      await press('save-artwork-button');
+      expect(updateArtistArtwork).toHaveBeenCalledWith(sampleArtist.id, {
+        uri, name: 'artist-artwork.jpg', type: 'image/jpeg',
+      });
+      await act(async () => renderer.unmount());
+    });
+
     test('успешно загружает изображение через updateArtistArtwork и выполняет cache-busting', async () => {
       const onArtworkUpdated = jest.fn();
       ImagePicker.launchImageLibraryAsync.mockResolvedValueOnce({

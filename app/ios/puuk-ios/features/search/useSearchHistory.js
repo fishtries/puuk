@@ -1,7 +1,7 @@
 import React, { createContext, useContext, useEffect, useRef, useState } from 'react';
 import { markTabTrace } from '../../shared/diagnostics/tabTrace';
-import Storage from 'expo-sqlite/kv-store';
-import { SERVER_URL } from '../../shared/api/api';
+import * as Storage from './historyStorage';
+import { getAuthSessionGeneration, SERVER_URL } from '../../shared/api/api';
 import { getCacheKey } from '../../shared/api/apiCache';
 import { getTrackId } from '../../shared/domain/trackAdapter';
 
@@ -40,11 +40,20 @@ function readHistory(stored) {
 }
 
 export function SearchHistoryProvider({ userId, serverUrl, children }) {
+  const storageKey = getCacheKey(key, serverUrl, userId);
+  return (
+    <HistoryForAccount key={storageKey} storageKey={storageKey} userId={userId} serverUrl={serverUrl}>
+      {children}
+    </HistoryForAccount>
+  );
+}
+
+function HistoryForAccount({ storageKey, userId, serverUrl, children }) {
   const [history, setHistory] = useState(null);
   const snapshot = useRef(empty);
   const pending = useRef(Promise.resolve());
   const lifecycle = useRef(null);
-  const storageKey = getCacheKey(key, serverUrl, userId);
+  const generation = useRef(getAuthSessionGeneration?.());
 
   useEffect(() => {
     if (userId == null) return;
@@ -52,7 +61,7 @@ export function SearchHistoryProvider({ userId, serverUrl, children }) {
     lifecycle.current = controller;
     markTabTrace('search-history-read');
     pending.current = Storage.getItemAsync(storageKey).then((cached) => {
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted || generation.current !== getAuthSessionGeneration?.()) return;
       snapshot.current = readHistory(JSON.parse(cached));
       markTabTrace('search-history-restored');
       setHistory(snapshot.current);
@@ -67,7 +76,8 @@ export function SearchHistoryProvider({ userId, serverUrl, children }) {
 
   function updateHistory(update) {
     const signal = lifecycle.current?.signal;
-    const active = () => userId != null && signal && !signal.aborted && SERVER_URL === serverUrl;
+    const active = () => userId != null && signal && !signal.aborted &&
+      SERVER_URL === serverUrl && generation.current === getAuthSessionGeneration?.();
     const operation = pending.current.then(async () => {
       if (!active()) return false;
       const updatedSnapshot = update(snapshot.current);

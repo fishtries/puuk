@@ -1,9 +1,10 @@
 import React from 'react';
 import TestRenderer, { act } from 'react-test-renderer';
-import { ActivityIndicator } from 'react-native';
+import { ActivityIndicator, TouchableOpacity } from 'react-native';
 
 import AppAuthGate from '../AppAuthGate';
 import AccountScreen from '../AccountScreen';
+import { t } from '../../../shared/storage/settings';
 
 jest.mock('../AccountScreen', () => jest.fn(() => null));
 
@@ -29,6 +30,23 @@ describe('AppAuthGate', () => {
       color: '#FA243C',
     });
     expect(AccountScreen).not.toHaveBeenCalled();
+  });
+
+  test('a failed storage check offers a local retry without discarding the saved session', () => {
+    let renderer;
+    const retry = jest.fn();
+    const logout = jest.fn();
+    act(() => {
+      renderer = TestRenderer.create(
+        <AppAuthGate restoreError={{ isStorage: true }} onRetryRestore={retry} onLogout={logout} />,
+      );
+    });
+    expect(renderer.root.findByProps({ children: t('protectedStorageUnavailable') })).toBeTruthy();
+    act(() => { renderer.root.findAllByType(TouchableOpacity)[0].props.onPress(); });
+    expect(retry).toHaveBeenCalledTimes(1);
+    expect(logout).not.toHaveBeenCalled();
+    expect(AccountScreen).not.toHaveBeenCalled();
+    act(() => renderer.unmount());
   });
 
   test('shows mandatory login for a signed-out user and forwards login success', () => {

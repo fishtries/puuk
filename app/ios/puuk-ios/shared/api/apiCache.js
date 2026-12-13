@@ -4,14 +4,21 @@
  * concurrency deduplication, and atomic file persistence.
  */
 
-import { File, Directory, Paths } from 'expo-file-system';
+import { File } from 'expo-file-system';
 import { authFetch, SERVER_URL, getSavedUser, addAuthListener } from './api';
 import { getTrackId, normalizeTrack } from '../domain/trackAdapter';
+import { migrateDocumentCache } from '../storage/cacheDirectory';
 
 if (typeof addAuthListener === 'function') {
+  let activeOwner;
   addAuthListener((user) => {
-    if (!user) {
-      clearCatalogCache().catch(() => {});
+    if (user?.id != null) {
+      activeOwner = { serverUrl: SERVER_URL, userId: user.id };
+    } else if (!user) {
+      // The server may already have changed by the time logout fires.
+      if (activeOwner) clearProfileCatalog(activeOwner);
+      activeOwner = null;
+      resetMemoryCache();
     }
   });
 }
@@ -102,9 +109,7 @@ let cacheDirectoryInstance = null;
 
 export const getCacheDirectory = () => {
   if (!cacheDirectoryInstance) {
-    const baseDir =
-      (Paths && (Paths.document || Paths.cache)) || 'file://documents';
-    cacheDirectoryInstance = new Directory(baseDir, CATALOG_CACHE_DIR_NAME);
+    cacheDirectoryInstance = migrateDocumentCache(CATALOG_CACHE_DIR_NAME);
   }
   return cacheDirectoryInstance;
 };
@@ -139,7 +144,7 @@ export const resetMemoryCache = () => {
   inFlightRequests.clear();
   requestEpochs.clear();
   userClearGenerations.clear();
-  cacheClearGeneration = 0;
+  cacheClearGeneration += 1;
   globalEpochCounter = 0;
 };
 
@@ -150,6 +155,7 @@ export const resetMemoryCache = () => {
  * @returns {Promise<{ version: number, savedAt: number, serverUrl: string, userId: any, data: any, isStale: boolean } | null>}
  */
 export const getCachedCatalog = async (key, options = {}) => {
+  const generation = cacheClearGeneration;
   const serverUrl = normalizeServerUrl(options.serverUrl || SERVER_URL || '');
   let userId = options.userId;
   if (userId === undefined) {
@@ -158,6 +164,9 @@ export const getCachedCatalog = async (key, options = {}) => {
   }
 
   const cacheKey = getCacheKey(key, serverUrl, userId);
+  if (generation !== cacheClearGeneration) return null;
+  const namespace = getCacheKey('', serverUrl, userId);
+  const revision = namespaceGenerations.get(namespace);
   const ttlMs =
     typeof options.ttlMs === 'number'
       ? options.ttlMs
@@ -188,6 +197,7 @@ export const getCachedCatalog = async (key, options = {}) => {
     }
 
     const text = await file.text();
+    if (generation !== cacheClearGeneration || revision !== namespaceGenerations.get(namespace)) return null;
     let parsed;
     try {
       parsed = JSON.parse(text);
@@ -237,6 +247,7 @@ export const getCachedCatalog = async (key, options = {}) => {
  * @param {object} options
  */
 export const setCachedCatalog = async (key, data, options = {}) => {
+  const startGlobalGen = options.expectedClearGeneration ?? cacheClearGeneration;
   const serverUrl = normalizeServerUrl(options.serverUrl || SERVER_URL || '');
   let userId = options.userId;
   if (userId === undefined) {
@@ -246,10 +257,8 @@ export const setCachedCatalog = async (key, data, options = {}) => {
 
   const userKeyStr =
     userId !== undefined && userId !== null ? String(userId).trim() : null;
-  const startGlobalGen =
-    typeof options.expectedClearGeneration === 'number'
-      ? options.expectedClearGeneration
-      : cacheClearGeneration;
+  const namespace = getCacheKey('', serverUrl, userId);
+  const namespaceGeneration = namespaceGenerations.get(namespace) || 0;
   const startUserGen =
     typeof options.expectedUserClearGeneration === 'number'
       ? options.expectedUserClearGeneration
@@ -259,6 +268,7 @@ export const setCachedCatalog = async (key, data, options = {}) => {
 
   const isInvalidated = () => {
     if (options.signal?.aborted) return true;
+    if ((namespaceGenerations.get(namespace) || 0) !== namespaceGeneration) return true;
     if (options.expectedNamespace && (namespaceGenerations.get(options.expectedNamespace) || 0) !== options.expectedNamespaceGeneration) return true;
     if (cacheClearGeneration !== startGlobalGen) return true;
     if (
@@ -289,7 +299,7 @@ export const setCachedCatalog = async (key, data, options = {}) => {
     const tempFile = new File(getCacheDirectory(), tempFileName);
 
     const jsonStr = JSON.stringify(entry);
-    tempFile.write(jsonStr);
+    await tempFile.write(jsonStr);
 
     // Проверяем актуальность перед перемещением файла в целевой
     if (isInvalidated()) {
@@ -303,13 +313,13 @@ export const setCachedCatalog = async (key, data, options = {}) => {
       if (typeof tempFile.move === 'function') {
         await tempFile.move(targetFile);
       } else {
-        targetFile.write(jsonStr);
+        await targetFile.write(jsonStr);
         try {
           tempFile.delete();
         } catch {}
       }
     } catch {
-      targetFile.write(jsonStr);
+      await targetFile.write(jsonStr);
       try {
         tempFile.delete();
       } catch {}
@@ -463,11 +473,8 @@ export const clearCatalogCache = async (options = {}) => {
 };
 
 
-// Invalidate the active server/user namespace, including in-flight writes.
-export const invalidateArtistCreditsCache = async (options = {}) => {
-  const serverUrl = normalizeServerUrl(options.serverUrl || SERVER_URL || '');
-  const user = options.userId === undefined ? await getSavedUser().catch(() => null) : null;
-  const userId = options.userId === undefined ? user?.id ?? null : options.userId;
+// Invalidate one server/account namespace, including in-flight writes.
+export function clearProfileCatalog({ serverUrl, userId }) {
   const prefix = getCacheKey('', serverUrl, userId);
   namespaceGenerations.set(prefix, (namespaceGenerations.get(prefix) || 0) + 1);
   for (const [key, controller] of inFlightAbortControllers) {
@@ -476,12 +483,24 @@ export const invalidateArtistCreditsCache = async (options = {}) => {
   for (const map of [memoryCache, inFlightRequests, requestEpochs]) {
     for (const key of map.keys()) if (key.startsWith(prefix)) map.delete(key);
   }
+  let failedFiles = 0;
   try {
     const dir = getCacheDirectory();
     if (dir.exists && typeof dir.list === 'function') {
-      for (const file of dir.list()) if (file.name?.startsWith(prefix)) file.delete();
+      for (const file of dir.list()) {
+        if (!file.name?.startsWith(prefix)) continue;
+        try { file.delete(); } catch { failedFiles++; }
+      }
     }
-  } catch (err) { console.warn('[apiCache] Error invalidating artist credits:', err?.message); }
+  } catch { failedFiles++; }
+  return { failedFiles };
+}
+
+export const invalidateArtistCreditsCache = async (options = {}) => {
+  const serverUrl = normalizeServerUrl(options.serverUrl || SERVER_URL || '');
+  const user = options.userId === undefined ? await getSavedUser().catch(() => null) : null;
+  const userId = options.userId === undefined ? user?.id ?? null : options.userId;
+  clearProfileCatalog({ serverUrl, userId });
 };
 
 /**
@@ -536,6 +555,7 @@ export const mergeTracks = (current = [], incoming = []) => {
  * @returns {Promise<{ data: any, fromCache: boolean, isStale: boolean, error?: Error }>}
  */
 export const fetchCatalogWithCache = async (endpoint, options = {}) => {
+  const startGlobalGen = cacheClearGeneration;
   const key = options.key || deriveCacheKeyFromEndpoint(endpoint);
   const serverUrl = normalizeServerUrl(options.serverUrl || SERVER_URL || '');
   let userId = options.userId;
@@ -557,7 +577,6 @@ export const fetchCatalogWithCache = async (endpoint, options = {}) => {
   const startUserGen = userKeyStr
     ? userClearGenerations.get(userKeyStr) || 0
     : 0;
-  const startGlobalGen = cacheClearGeneration;
   const namespace = getCacheKey('', serverUrl, userId);
   const startNamespaceGen = namespaceGenerations.get(namespace) || 0;
 

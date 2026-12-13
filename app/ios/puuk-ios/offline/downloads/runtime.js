@@ -54,9 +54,9 @@ export async function cancelBackgroundDownload(session, jobId) {
 
 export function finishBackgroundDownloadRestore({ clearOrphans = false } = {}) {
   if (!runtime || runtime.restored) return;
-  runtime.restored = true;
-  setStatus('available');
-  if (clearOrphans || index.getOfflineSession()) runtime.sessionChanged();
+  runtime.authReady = true;
+  if (clearOrphans) runtime.clearOrphans = true;
+  runtime.activate();
 }
 
 export function startBackgroundDownloads({ orderJobs, promoteCache } = {}) {
@@ -69,7 +69,7 @@ export function startBackgroundDownloads({ orderJobs, promoteCache } = {}) {
 
   let network;
   let networkRevision = 0;
-  const lifecycle = { restored: false };
+  const lifecycle = { restored: false, authReady: false, storageReady: false, preparing: false };
   let scheduled;
   let progressKey;
   const reconsiderSpace = () => {
@@ -124,6 +124,26 @@ export function startBackgroundDownloads({ orderJobs, promoteCache } = {}) {
   runtime = lifecycle;
   setStatus('initializing');
 
+  lifecycle.activate = () => {
+    if (runtime !== lifecycle || lifecycle.restored || !lifecycle.authReady || !lifecycle.storageReady) return;
+    lifecycle.restored = true;
+    setStatus('available');
+    if (lifecycle.clearOrphans || index.getOfflineSession()) lifecycle.sessionChanged();
+  };
+  const prepare = async () => {
+    if (lifecycle.storageReady || lifecycle.preparing) return;
+    lifecycle.preparing = true;
+    try {
+      await transport.prepareStorage();
+      lifecycle.storageReady = true;
+      lifecycle.activate();
+    } catch {
+      if (runtime === lifecycle) setStatus('unavailable');
+    } finally {
+      lifecycle.preparing = false;
+    }
+  };
+
   const wake = () => {
     if (runtime === lifecycle && lifecycle.restored) void scheduler.wake();
   };
@@ -145,16 +165,20 @@ export function startBackgroundDownloads({ orderJobs, promoteCache } = {}) {
     if (key === 'offlineBudgetBytes') reconsiderSpace();
   });
   const indexSubscription = index.subscribeOfflineIndex(({ type }) => {
-    if (lifecycle.restored && (type === 'opened' || type === 'closed'))
+    if (!lifecycle.storageReady && type === 'opened') void prepare();
+    else if (lifecycle.restored && (type === 'opened' || type === 'closed'))
       lifecycle.sessionChanged();
     else if (type === 'cache-cleared') reconsiderSpace();
     else if (type === 'missing' || type === 'published' || type === 'budget') wake();
   });
   const appSubscription = AppState.addEventListener('change', (state) => {
-    if (state === 'active') void refreshNetwork();
+    if (state === 'active') {
+      void prepare();
+      void refreshNetwork();
+    }
   });
   void refreshNetwork();
-  void transport.prepareStorage().catch(() => {});
+  void prepare();
 
   return () => {
     runtime = undefined;

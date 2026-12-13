@@ -27,7 +27,7 @@ jest.mock('@expo/ui/swift-ui', () => ({
   Button: 'SwiftUIButton',
 }));
 jest.mock('react-native-safe-area-context', () => ({ useSafeAreaInsets: () => ({ bottom: 34 }) }));
-jest.mock('expo-sqlite/kv-store', () => ({ getItemAsync: jest.fn().mockResolvedValue(null), setItemAsync: jest.fn().mockResolvedValue(undefined) }));
+jest.mock('../historyStorage', () => ({ getItemAsync: jest.fn().mockResolvedValue(null), setItemAsync: jest.fn().mockResolvedValue(undefined) }));
 jest.mock('react-native-reanimated', () => {
   const { View } = require('react-native');
   const noAnimation = { duration: () => ({ delay: () => ({}) }), delay: () => ({ duration: () => ({}) }), springify: () => ({}) };

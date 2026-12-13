@@ -31,7 +31,7 @@
         ],
         "ITSAppUsesNonExemptEncryption": false,
         "NSAppTransportSecurity": {
-          "NSAllowsArbitraryLoads": true
+          "NSAllowsArbitraryLoads": false
         },
         "NSPhotoLibraryUsageDescription": "Puuk uses your photo library so you can choose artwork for tracks, albums and artists."
       }

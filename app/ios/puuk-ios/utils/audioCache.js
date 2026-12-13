@@ -6,6 +6,7 @@ import { getOfflineSession } from '../offline/session';
 import { reserveCacheTransfer, setBudgetCache } from '../offline/budget';
 import { acquirePlayable } from '../offline';
 import { authFetch, addSessionListener } from '../shared/api/api';
+import { migrateDocumentCache } from '../shared/storage/cacheDirectory';
 import { mediaSession, hasOfflineSession, isMediaSessionCurrent, validateMediaUrl,
   boundedMediaOperation, monotonicNow, MediaDeliveryError } from '../shared/api/media';
 export const CACHE_DIR_NAME = 'audio-cache';
@@ -113,13 +114,15 @@ export function classifyDownloadError(error) {
 
 const hashPattern = /^[0-9a-f]{64}$/;
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const objectName = /^object-[A-Za-z0-9.-]+\.mp3$/;
 const keyOf = (s, id, version) => JSON.stringify([s.origin, s.userId, id, version]);
 const safeDelete = file => { try { if (file?.exists) file.delete(); } catch {} };
 // Metadata corruption detector, not an audio cryptographic checksum.
 function checksum(text) { let n = 2166136261; for (let i = 0; i < text.length; i++) n = Math.imul(n ^ text.charCodeAt(i), 16777619); return (n >>> 0).toString(16); }
 export class AudioCache {
   constructor(options = {}) {
-    this.cacheDir = new Directory(options.baseDir || Paths.document, options.cacheDirName || CACHE_DIR_NAME);
+    this.cacheDir = new Directory(options.baseDir || Paths.cache, options.cacheDirName || CACHE_DIR_NAME);
+    this._migrateDocuments = !options.baseDir && !options.cacheDirName;
     this.tempDir = new Directory(this.cacheDir, TEMP_DIR_NAME);
     this.manifestFile = new File(this.cacheDir, MANIFEST_FILE_NAME);
     this.manifest = {};
@@ -156,8 +159,12 @@ export class AudioCache {
   setActiveTrackId(id) { this.activeTrackId = id; }
   setProtectedTrackIds(ids) { this.protectedTrackIds = new Set((ids || []).map(String)); }
   async init() {
-    if (this.isInitialized) return this;
+    if (this.isInitialized && this.cacheDir.exists) {
+      if (!this.tempDir.exists) this.tempDir.create({ intermediates: true, idempotent: true });
+      return this;
+    }
     if (this._initPromise) return this._initPromise;
+    this.isInitialized = false;
     this._initPromise = this._runInit();
     try { return await this._initPromise; } finally { this._initPromise = null; }
   }
@@ -166,11 +173,27 @@ export class AudioCache {
       !hashPattern.test(e.contentVersion) || typeof e.userId !== 'string' || !e.userId ||
       e.size !== e.expectedLength || !Number.isSafeInteger(e.size) || e.size <= 0 || e.size > DEFAULT_MAX_SIZE_BYTES ||
       key !== keyOf(e, e.trackId, e.contentVersion) || typeof e.uri !== 'string' ||
-      !e.uri.startsWith(`${this.cacheDir.uri.replace(/\/$/, '')}/object-`) || !/^object-[A-Za-z0-9.-]+\.mp3$/.test(e.uri.split('/').pop()) ||
+      !objectName.test(e.uri.slice(e.uri.lastIndexOf('/') + 1)) ||
+      e.uri.slice(0, e.uri.lastIndexOf('/')) !== this.cacheDir.uri.replace(/\/$/, '') ||
       Object.keys(e).some(k => /source|headers|url|token/i.test(k))) return false;
     try { return new URL(e.origin).origin === e.origin && new File(e.uri).exists && new File(e.uri).size === e.size; } catch { return false; }
   }
+  _restoreEntry(entry, format) {
+    if (typeof entry?.uri !== 'string') return null;
+    let name = entry.uri;
+    if (format === 1) {
+      // Old snapshots contain the absolute URL of a previous iOS container.
+      // Only reuse a direct child's name, never open a path from the snapshot.
+      const directory = name.slice(0, name.lastIndexOf('/'));
+      if (directory !== this.cacheDir.uri.replace(/\/$/, '') &&
+          !(this._migrateDocuments && /^file:\/\/[^?#]*\/(?:Documents|Library\/Caches)\/audio-cache$/i.test(directory))) return null;
+      name = name.slice(name.lastIndexOf('/') + 1);
+    }
+    if (!objectName.test(name)) return null;
+    return { ...entry, uri: new File(this.cacheDir, name).uri };
+  }
   async _runInit() {
+    if (this._migrateDocuments) migrateDocumentCache(CACHE_DIR_NAME);
     this.cacheDir.create({ intermediates: true, idempotent: true });
     this.tempDir.create({ intermediates: true, idempotent: true });
     for (const file of this.tempDir.list()) safeDelete(file);
@@ -181,10 +204,12 @@ export class AudioCache {
       try {
         if (f.size > 4 * 1024 * 1024) continue;
         const envelope = JSON.parse(await f.text());
-        if (envelope.format !== 1 || typeof envelope.data !== 'string' || checksum(envelope.data) !== envelope.checksum || envelope.end !== 'complete') continue;
+        if (![1, 2].includes(envelope.format) || typeof envelope.data !== 'string' || checksum(envelope.data) !== envelope.checksum || envelope.end !== 'complete') continue;
         const data = JSON.parse(envelope.data);
         if (!data || Array.isArray(data) || typeof data !== 'object') continue;
-        this.manifest = Object.fromEntries(Object.entries(data).filter(([k, e]) => this._validEntry(e, k)));
+        this.manifest = Object.fromEntries(Object.entries(data)
+          .map(([key, entry]) => [key, this._restoreEntry(entry, envelope.format)])
+          .filter(([key, entry]) => this._validEntry(entry, key)));
         this._sequence = Number(f.name.split('-')[1]);
         break;
       } catch { /* incomplete/corrupt snapshot is never a cache hit */ }
@@ -401,31 +426,47 @@ export class AudioCache {
         if (total > this.maxSizeBytes) throw new MediaDeliveryError('space');
       }
       if (Object.keys(next).length > 4096) throw new MediaDeliveryError('space');
-      const data = JSON.stringify(next);
-      const expectedChecksum = checksum(data);
-      const pending = new File(this.tempDir, `index-${this._nonce}-${++this._counter}.part`);
-      const name = `index-${++this._sequence}-${this._nonce}-${this._counter}.json`;
-      try {
-        pending.write(JSON.stringify({ format: 1, data, checksum: expectedChecksum, end: 'complete' }));
-        const readback = JSON.parse(await pending.text());
-        if (readback.data !== data || readback.checksum !== expectedChecksum) throw new MediaDeliveryError('manifest');
-        guard();
-        // SDK rename is synchronous, refuses existing destination, same directory.
-        // Stage in cacheDir via async move; only the final rename is the commit.
-        const staged = new File(this.cacheDir, `${name}.part`);
-        await pending.move(staged, { overwrite: false });
-        try {
-          guard();
-          staged.rename(name); // no await: revocation cannot interleave here
-          this.manifest = next;
-        } catch (e) { safeDelete(staged); throw e; }
-        for (const uri of evict) safeDelete(new File(uri));
-        const indexes = this.cacheDir.list().filter(f => /^index-.*\.json$/.test(f.name)).sort((a, b) => Number(b.name.split('-')[1]) - Number(a.name.split('-')[1]));
-        for (const f of indexes.slice(2)) safeDelete(f);
-      } finally { safeDelete(pending); }
+      await this._commitManifest(next, { guard, evict });
     });
     this._publication = operation;
     return operation;
+  }
+  async _commitManifest(next, { guard = () => {}, evict = [], eraseOld = false }) {
+    // Persist relative names so a new application container can reuse the files.
+    const data = JSON.stringify(next, (field, value) =>
+      field === 'uri' ? value.slice(value.lastIndexOf('/') + 1) : value);
+    const expectedChecksum = checksum(data);
+    const pending = new File(this.tempDir, `index-${this._nonce}-${++this._counter}.part`);
+    const name = `index-${++this._sequence}-${this._nonce}-${this._counter}.json`;
+    try {
+      await pending.write(JSON.stringify({ format: 2, data, checksum: expectedChecksum, end: 'complete' }));
+      const readback = JSON.parse(await pending.text());
+      if (readback.data !== data || readback.checksum !== expectedChecksum) throw new MediaDeliveryError('manifest');
+      guard();
+      // SDK rename is synchronous, refuses existing destination, same directory.
+      // Stage in cacheDir via async move; only the final rename is the commit.
+      const staged = new File(this.cacheDir, `${name}.part`);
+      await pending.move(staged, { overwrite: false });
+      try {
+        guard();
+        staged.rename(name); // no await: revocation cannot interleave here
+        this.manifest = next;
+      } catch (e) { safeDelete(staged); throw e; }
+      for (const uri of evict) safeDelete(new File(uri));
+    } finally { safeDelete(pending); }
+    return this._pruneIndexes(eraseOld ? name : null);
+  }
+  _pruneIndexes(keepName) {
+    // Deletion must also retire recovery snapshots containing private metadata.
+    const indexes = this.cacheDir.list().filter(f => /^index-.*\.json$/.test(f.name))
+      .sort((a, b) => Number(b.name.split('-')[1]) - Number(a.name.split('-')[1]));
+    const stale = keepName === null ? indexes.slice(2) : indexes.filter(f => f.name !== keepName);
+    let failed = 0;
+    for (const file of stale) {
+      safeDelete(file);
+      if (file.exists) failed++;
+    }
+    return failed;
   }
   cancel(id) { this.ongoingDownloads.get(String(id))?.cancel(); }
   async invalidate(id, expectedUri) {
@@ -469,18 +510,23 @@ export class AudioCache {
     return sizes;
   }
   async evictForBudget(fits, { clear = false } = {}) {
-    await this._evict(fits, clear);
+    await this._evict(fits, { ignoreProtectedTracks: clear });
   }
-  async _evict(fits, ignoreProtectedTracks) {
+  async _evict(fits, { ignoreProtectedTracks, erase = false, owner = null }) {
     await this.init();
-    const operation = this._publication.catch(() => {}).then(() => {
+    const operation = this._publication.catch(() => {}).then(async () => {
+      let skippedFiles = 0;
       let freedBytes = 0;
       let failedFiles = 0;
       for (const [key, entry] of Object.entries(this.manifest).sort((a, b) =>
         a[1].lastAccessed - b[1].lastAccessed)) {
+        if (owner && (entry.origin !== owner.origin || entry.userId !== owner.userId)) continue;
         if (fits(freedBytes)) break;
         if (this.pinned.has(entry.uri) || this.activeTrackId === entry.trackId ||
-            (!ignoreProtectedTracks && this.protectedTrackIds.has(entry.trackId))) continue;
+            (!ignoreProtectedTracks && this.protectedTrackIds.has(entry.trackId))) {
+          skippedFiles++;
+          continue;
+        }
         const file = new File(entry.uri);
         const bytes = file.exists ? Number(file.size) || 0 : 0;
         safeDelete(file);
@@ -491,14 +537,25 @@ export class AudioCache {
         delete this.manifest[key];
         freedBytes += bytes;
       }
-      return { freedBytes, failedFiles };
+      if (erase && (freedBytes || !skippedFiles)) {
+        if (!owner) {
+          safeDelete(this.manifestFile);
+          if (this.manifestFile.exists) failedFiles++;
+        }
+        if (Object.keys(this.manifest).length) {
+          failedFiles += await this._commitManifest(this.manifest, { eraseOld: true });
+        } else {
+          failedFiles += this._pruneIndexes('');
+        }
+      }
+      return { freedBytes, failedFiles, skippedFiles };
     });
     this._publication = operation;
     return operation;
   }
-  async clear() {
-    this.revoke();
-    return this._evict(() => false, true);
+  async clear(owner = null) {
+    if (!owner) this.revoke();
+    return this._evict(() => false, { ignoreProtectedTracks: true, erase: true, owner });
   }
   async getSize() { await this.init(); return Object.values(this.manifest).reduce((n, e) => n + e.size, 0); }
   async setMaxSize(size) { this.maxSizeBytes = Math.min(size, DEFAULT_MAX_SIZE_BYTES); }

@@ -5,13 +5,14 @@ import { Ionicons } from '@expo/vector-icons';
 import TabContentPlaceholder from '../../../shared/components/TabContentPlaceholder';
 import SearchScreen from '../SearchScreen';
 import SearchTracksScreen from '../SearchTracksScreen';
-import { SearchHistoryProvider } from '../useSearchHistory';
-import Storage from 'expo-sqlite/kv-store';
-import { authFetch } from '../../../shared/api/api';
+import { SearchHistoryProvider, useSearchHistory } from '../useSearchHistory';
+import * as Storage from '../historyStorage';
+import { authFetch, getAuthSessionGeneration } from '../../../shared/api/api';
 
 jest.mock('../../../shared/api/api', () => ({
   SERVER_URL: 'https://puuk.app',
   authFetch: jest.fn(),
+  getAuthSessionGeneration: jest.fn().mockReturnValue(1),
 }));
 
 jest.mock('../../../shared/storage/settings', () => ({
@@ -21,7 +22,7 @@ jest.mock('../../../shared/storage/settings', () => ({
 
 jest.mock('../../../shared/media/CoverImage', () => 'CoverImage');
 jest.mock('react-native-safe-area-context', () => ({ useSafeAreaInsets: () => ({ bottom: 34 }) }));
-jest.mock('expo-sqlite/kv-store', () => ({
+jest.mock('../historyStorage', () => ({
   getItemAsync: jest.fn().mockResolvedValue(null),
   setItemAsync: jest.fn().mockResolvedValue(undefined),
 }));
@@ -68,6 +69,63 @@ describe('SearchScreen - Stage 8 Slice 4 track normalization & identity', () => 
 
   afterEach(() => {
     jest.useRealTimers();
+  });
+
+  test('switching accounts hides the previous history during restore and ignores stale edits', async () => {
+    let current;
+    let resolveNext;
+    const Probe = () => {
+      current = useSearchHistory();
+      return null;
+    };
+    const account = id => (
+      <SearchHistoryProvider userId={id} serverUrl="https://puuk.app">
+        <Probe />
+      </SearchHistoryProvider>
+    );
+    Storage.getItemAsync
+      .mockResolvedValueOnce(JSON.stringify({ queries: ['Jungle'] }))
+      .mockImplementationOnce(() => new Promise(resolve => { resolveNext = resolve; }));
+    let renderer;
+    await act(async () => { renderer = TestRenderer.create(account(1)); });
+    try {
+      const previous = current;
+      expect(previous.history.queries).toEqual(['Jungle']);
+      await act(async () => { renderer.update(account(2)); });
+      expect(current.isRestoring).toBe(true);
+      expect(current.history).toEqual({ queries: [], findings: [] });
+      await act(async () => {
+        previous.save('Old profile');
+        resolveNext(JSON.stringify({ queries: ['Ambient'] }));
+      });
+      expect(Storage.setItemAsync).not.toHaveBeenCalled();
+      expect(current.history.queries).toEqual(['Ambient']);
+    } finally {
+      act(() => renderer.unmount());
+    }
+  });
+
+  test('a queued edit cannot recreate deleted searches after logout', async () => {
+    let history;
+    let finishRead;
+    function Probe() { history = useSearchHistory(); return null; }
+    Storage.getItemAsync.mockImplementationOnce(() => new Promise(resolve => { finishRead = resolve; }));
+    let renderer;
+    await act(async () => {
+      renderer = TestRenderer.create(
+        <SearchHistoryProvider userId={1} serverUrl="https://puuk.app"><Probe /></SearchHistoryProvider>,
+      );
+    });
+    try {
+      history.save('Unfinished');
+      getAuthSessionGeneration.mockReturnValue(2);
+      await act(async () => finishRead(JSON.stringify({ queries: ['Private'] })));
+      expect(Storage.setItemAsync).not.toHaveBeenCalled();
+      expect(history.history.queries).toEqual([]);
+    } finally {
+      getAuthSessionGeneration.mockReturnValue(1);
+      act(() => renderer.unmount());
+    }
   });
 
   test('keeps search available while history is restoring and clears the placeholder on read failure', async () => {

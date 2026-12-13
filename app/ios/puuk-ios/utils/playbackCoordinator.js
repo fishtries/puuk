@@ -1875,8 +1875,7 @@ export class PlaybackCoordinator {
       }
       if (
         !normalizedStreamUrl ||
-        (!normalizedStreamUrl.startsWith('http://') &&
-          !normalizedStreamUrl.startsWith('https://'))
+        !normalizedStreamUrl.startsWith('https://')
       ) {
         const urlErr = new PlaybackError(
           'Invalid stream URL',

@@ -14,7 +14,7 @@ import {
   View,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
-import * as ImagePicker from 'expo-image-picker';
+import { pickArtistPhoto } from '../../shared/media/pickArtwork';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import {
   deleteArtistArtwork,
@@ -139,28 +139,8 @@ export default function ArtistArtworkEditScreen({
   const pickImage = async () => {
     setStatusMessage(null);
     try {
-      const permission =
-        await ImagePicker.requestMediaLibraryPermissionsAsync();
-      if (!permission.granted) {
-        const errorText =
-          translate('allowPhotoAccess');
-        setStatusMessage({ type: 'error', text: errorText });
-        Alert.alert(translate('permissionDenied'), errorText);
-        return;
-      }
-
-      const result = await ImagePicker.launchImageLibraryAsync({
-        mediaTypes: ['images'],
-        allowsEditing: true,
-        aspect: [1, 1],
-        quality: 0.9,
-      });
-
-      if (result.canceled || !result.assets?.[0]) {
-        return;
-      }
-
-      const selectedAsset = result.assets[0];
+      const selectedAsset = await pickArtistPhoto();
+      if (!selectedAsset) return;
       const validationError = validateAsset(selectedAsset);
       if (validationError) {
         setStatusMessage({ type: 'error', text: validationError });
@@ -170,8 +150,8 @@ export default function ArtistArtworkEditScreen({
 
       setAsset(selectedAsset);
       setStatusMessage(null);
-    } catch (err) {
-      const msg = localizedErrorMessage(err?.message, translate('chooseImageFailed'), language);
+    } catch {
+      const msg = translate('chooseImageFailed');
       setStatusMessage({ type: 'error', text: msg });
       Alert.alert(translate('error'), msg);
     }

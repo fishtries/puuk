@@ -45,8 +45,22 @@ test('legacy server exact API-origin direct response remains streaming-only',()=
  expect(()=>validateMediaTicket({url:`https://evil.test/api/stream/${ID}?mt=a.b.c`,expires_in:600,expires_at:2000000600},{trackId:ID,session,startedAt:0,now:10})).toThrow();
 });
 test('direct fallback request cannot accept a CDN-selected response',()=>expect(()=>validateMediaTicket(ticket(),{trackId:ID,session,startedAt:0,now:1,requested:'direct'})).toThrow());
-test('CDN flag defaults off and accepted direct mode does not force CDN',async()=>{
- const r=new MediaDelivery({fetch:jest.fn(async()=>response(direct())),session:()=>session,clock:()=>0});await r.resolve(ID);expect(r.fetch.mock.calls[0][1].body).toEqual({track_id:ID,delivery:'direct'});
+test.each([
+  [undefined, 'direct'],
+  ['false', 'direct'],
+  ['true', 'cdn'],
+])('CDN flag %p requests %s and accepts direct delivery', async (flag, delivery) => {
+  const env = { ...process.env };
+  if (flag === undefined) delete env.EXPO_PUBLIC_CDN_DELIVERY_ENABLED;
+  else env.EXPO_PUBLIC_CDN_DELIVERY_ENABLED = flag;
+  jest.replaceProperty(process, 'env', env);
+  let client;
+  jest.isolateModules(() => {
+    const { MediaDelivery } = require('../../shared/api/media');
+    client = new MediaDelivery({ fetch: jest.fn(async () => response(direct())), session: () => session, clock: () => 0 });
+  });
+  await expect(client.resolve(ID)).resolves.toMatchObject({ delivery: 'direct' });
+  expect(client.fetch.mock.calls[0][1].body).toEqual({ track_id: ID, delivery });
 });
 test('dedupes and expires reuse lease at 30s without persisting a source URL',async()=>{
  const a=resolver.resolve({id:ID,stream_url:'https://evil.test/audio?token=canary'}),b=resolver.resolve(ID);await Promise.all([a,b]);expect(fetcher).toHaveBeenCalledTimes(1);
@@ -95,7 +109,7 @@ describe('actual authFetch transport/session integration',()=>{
  beforeEach(async()=>{setServerUrl('https://api.test');await setAuthToken('access-canary');await setSavedUser({id:17});global.fetch=jest.fn(async()=>response(direct()));});
  afterEach(async()=>{await logout();mediaDelivery.invalidate();});
  test('never reads credentials or fetches an external API destination',async()=>{
-   const spy=jest.spyOn(SecureStore,'getItemAsync');await expect(authFetch('https://evil.test/api/media-ticket')).rejects.toThrow();expect(global.fetch).not.toHaveBeenCalled();expect(spy).not.toHaveBeenCalled();
+   const spy=jest.spyOn(SecureStore,'getItemAsync').mockClear();await expect(authFetch('https://evil.test/api/media-ticket')).rejects.toThrow();expect(global.fetch).not.toHaveBeenCalled();expect(spy).not.toHaveBeenCalled();
  });
  test('actual transport honors retry:0 and redirects/error/omit for ticket request',async()=>{
    global.fetch.mockResolvedValue(response({},503));const r=new MediaDelivery();await expect(r.resolve(ID)).rejects.toMatchObject({status:503});expect(global.fetch).toHaveBeenCalledTimes(1);
@@ -105,7 +119,7 @@ describe('actual authFetch transport/session integration',()=>{
    jest.useFakeTimers();const gate=deferred();global.fetch.mockResolvedValue({ok:true,status:200,json:()=>gate.promise});const r=new MediaDelivery();const p=r.resolve(ID);p.catch(()=>{});await ticks();jest.advanceTimersByTime(3000);await expect(p).rejects.toMatchObject({code:'timeout'});gate.resolve(direct());await ticks();expect(r.cache.size).toBe(0);
  });
  test('SecureStore completion after logout cannot restore an old token',async()=>{
-   await setAuthToken(null);const gate=deferred();jest.spyOn(SecureStore,'getItemAsync').mockImplementation(()=>gate.promise);
+   await setAuthToken(null);const gate=deferred();jest.spyOn(SecureStore,'getItemAsync').mockImplementationOnce(()=>gate.promise);
    const { restoreLocalSession } = require('../../shared/api/api');
    const p=restoreLocalSession();await ticks();await logout();gate.resolve('old-token');await expect(p).resolves.toMatchObject({hasToken:false,hasUser:false});expect(global.fetch).not.toHaveBeenCalled();
  });

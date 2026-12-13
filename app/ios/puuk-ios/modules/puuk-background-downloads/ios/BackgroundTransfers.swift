@@ -115,7 +115,7 @@ final class BackgroundTransfers: NSObject, URLSessionDownloadDelegate {
     if let observer { DispatchQueue.main.async { observer() } }
   }
 
-  private enum TransferError: Error { case invalid, occupied }
+  private enum TransferError: Error { case invalid, occupied, backupProtection }
 
   private func recordUrl(_ id: String) throws -> URL {
     guard id.range(of: "^[a-zA-Z0-9_-]{1,128}$", options: .regularExpression) != nil else {
@@ -146,21 +146,48 @@ final class BackgroundTransfers: NSObject, URLSessionDownloadDelegate {
   private func protectAndExclude(_ url: URL) throws {
     try files.setAttributes([.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
                             ofItemAtPath: url.path)
+    try excludeFromBackup(url)
+  }
+
+  private func excludeFromBackup(_ url: URL) throws {
     var target = url
     var values = URLResourceValues()
     values.isExcludedFromBackup = true
     try target.setResourceValues(values)
+    let verified = try URL(fileURLWithPath: url.path).resourceValues(forKeys: [.isExcludedFromBackupKey])
+    guard verified.isExcludedFromBackup == true else { throw TransferError.backupProtection }
+  }
+
+  // Migration runs in JS. Cover leftovers from interrupted upgrades without
+  // excluding all of Documents or unrelated SQLite databases.
+  private func excludeLegacyCaches() {
+    let documents = root.deletingLastPathComponent()
+    let store = documents.appendingPathComponent("SQLite/ExpoSQLiteStorage")
+    let caches = ["audio-cache", "catalog-cache"].map { documents.appendingPathComponent($0) }
+    let database = ["", "-wal", "-shm", "-journal"].map { URL(fileURLWithPath: store.path + $0) }
+    for item in caches + database where files.fileExists(atPath: item.path) {
+      do {
+        try excludeFromBackup(item)
+      } catch {
+        // A simultaneous successful move or cleanup can remove the old path.
+        if files.fileExists(atPath: item.path) {
+          NSLog("[Puuk] Could not exclude a legacy cache from backup")
+        }
+      }
+    }
   }
 
   private func prepareOfflineStorage() throws {
     try prepareDirectory(root)
     try prepareDirectory(root.appendingPathComponent("staging", isDirectory: true))
     try prepareDirectory(root.appendingPathComponent("media", isDirectory: true))
+    try prepareDirectory(root.appendingPathComponent("covers", isDirectory: true))
     try prepareDirectory(journal)
   }
 
   func prepareStorage(_ promise: Promise) {
     queue.async {
+      self.excludeLegacyCaches()
       do {
         try self.prepareOfflineStorage()
         promise.resolve(nil)
@@ -209,7 +236,7 @@ final class BackgroundTransfers: NSObject, URLSessionDownloadDelegate {
               supplied.lastPathComponent == target.lastPathComponent,
               input.contentLength > 0, input.contentLength <= 500 * 1024 * 1024,
               input.contentVersion.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil,
-              let url = URL(string: input.uri), ["http", "https"].contains(url.scheme ?? ""),
+              let url = URL(string: input.uri), url.scheme == "https",
               url.host != nil, url.user == nil, url.password == nil else { throw TransferError.invalid }
         let record = try self.recordUrl(input.operationId)
         guard !self.files.fileExists(atPath: record.path),

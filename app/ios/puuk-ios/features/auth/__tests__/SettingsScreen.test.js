@@ -2,6 +2,10 @@ import React from 'react';
 import TestRenderer, { act } from 'react-test-renderer';
 import { AccessibilityInfo, Animated, AppState, StyleSheet, Switch, Text, Alert, TouchableOpacity } from 'react-native';
 import { clearOrdinaryAudioCache } from '../../../offline/availability';
+import { getOfflineSession } from '../../../offline/session';
+import { removeLocalProfile } from '../../../offline/profileRemoval';
+jest.mock('../../../offline/session', () => ({ getOfflineSession: jest.fn() }));
+jest.mock('../../../offline/profileRemoval', () => ({ removeLocalProfile: jest.fn() }));
 jest.mock('../../../offline/availability', () => ({
   clearOrdinaryAudioCache: jest.fn(),
 }));
@@ -31,7 +35,13 @@ jest.mock('react-native-safe-area-context', () => ({
 describe('SettingsScreen', () => {
   beforeEach(() => {
     jest.clearAllMocks();
+    // Both APIs are mocks in the Expo preset. Restore their return values
+    // for every render so tests can run in any order.
+    jest.spyOn(AccessibilityInfo, 'isReduceMotionEnabled').mockResolvedValue(false);
+    jest.spyOn(AppState, 'addEventListener').mockImplementation(() => ({ remove: jest.fn() }));
   });
+
+  afterEach(() => jest.restoreAllMocks());
 
   test('profile and storage rows open their own routes and Back returns to the previous screen', async () => {
     const navigation = { navigate: jest.fn(), goBack: jest.fn() };
@@ -142,7 +152,6 @@ describe('SettingsScreen', () => {
 
   test('Appearance uses the current palette color for the selected preview', async () => {
     const { accentColor, smoothLyricScroll } = getSettings();
-    const appState = jest.spyOn(AppState, 'addEventListener').mockReturnValue({ remove: jest.fn() });
     let screen;
     try {
       await updateSetting('smoothLyricScroll', false);
@@ -160,7 +169,6 @@ describe('SettingsScreen', () => {
       expect(styles(title('lyricsMotionWave')).color).toBe('#FFF');
     } finally {
       await act(async () => screen?.unmount());
-      appState.mockRestore();
       await updateSetting('accentColor', accentColor);
       await updateSetting('smoothLyricScroll', smoothLyricScroll);
     }
@@ -168,7 +176,7 @@ describe('SettingsScreen', () => {
 
   test.each([false, true])('plays one step per tap and respects Reduce Motion (%s)', async (reduced) => {
     const previous = getSettings().smoothLyricScroll;
-    const preference = jest.spyOn(AccessibilityInfo, 'isReduceMotionEnabled').mockResolvedValue(reduced);
+    AccessibilityInfo.isReduceMotionEnabled.mockResolvedValue(reduced);
     const animations = [];
     const play = jest.spyOn(Animated, 'timing').mockImplementation(() => {
       const animation = { start: jest.fn(), stop: jest.fn() };
@@ -184,7 +192,7 @@ describe('SettingsScreen', () => {
         return unsubscribe;
       }),
     };
-    const appState = jest.spyOn(AppState, 'addEventListener').mockImplementation(() => ({ remove: jest.fn() }));
+    const appState = AppState.addEventListener;
     let screen;
     try {
       await updateSetting('smoothLyricScroll', false);
@@ -261,9 +269,7 @@ describe('SettingsScreen', () => {
       expect(unsubscribe).toHaveBeenCalledTimes(1);
     } finally {
       await act(async () => screen?.unmount());
-      appState.mockRestore();
       play.mockRestore();
-      preference.mockRestore();
       await updateSetting('smoothLyricScroll', previous);
     }
   });
@@ -314,7 +320,45 @@ describe('SettingsScreen', () => {
     expect(getSettings().soundCheck).toBe(true);
   });
   test.each([
+    ['removed', 'profileRemoved'],
+    ['partial', 'profileRemovalPartial'],
+    ['changed', 'profileChanged'],
+    ['busy', 'profileBusy'],
+  ])('profile deletion requires confirmation and reports %s', async (status, message) => {
+    const alert = jest.spyOn(Alert, 'alert').mockImplementation(() => {});
+    const session = { owner: { origin: 'https://library.test', userId: '4' }, activationId: 'first' };
+    getOfflineSession.mockReturnValue(session);
+    removeLocalProfile.mockResolvedValueOnce({ status, logout: status === 'removed' ? 'pending' : undefined });
+    let tree;
+    await act(async () => {
+      tree = TestRenderer.create(
+        <SettingsScreen navigation={{ goBack: jest.fn() }} currentUser={{ id: 4, username: 'Listener' }} />,
+      );
+    });
+    try {
+      const control = tree.root.findAllByType(TouchableOpacity)
+        .find(node => node.findAllByProps({ children: t('removeLocalProfile') }).length);
+      act(() => control.props.onPress());
+      const [, prompt, buttons] = alert.mock.calls[0];
+      expect(prompt).toContain('Listener');
+      expect(prompt).toContain(session.owner.origin);
+      expect(prompt).toMatch(/Unsynced changes will be lost/);
+      expect(buttons.find(button => button.style === 'cancel').onPress).toBeUndefined();
+      expect(removeLocalProfile).not.toHaveBeenCalled();
+      await act(async () => buttons.find(button => button.style === 'destructive').onPress());
+      expect(removeLocalProfile).toHaveBeenCalledWith(session);
+      expect(clearOrdinaryAudioCache).not.toHaveBeenCalled();
+      expect(alert.mock.calls[1][1]).toContain(t(message));
+      if (status === 'removed') expect(alert.mock.calls[1][1]).toContain(t('logoutPending'));
+    } finally {
+      alert.mockRestore();
+      act(() => tree.unmount());
+    }
+  });
+
+  test.each([
     ['complete', { freedBytes: 5000, failedFiles: 0 }, t('cacheCleared')],
+    ['busy', { freedBytes: 0, failedFiles: 0, skippedFiles: 1 }, t('cacheBusy')],
     [
       'partial',
       { freedBytes: 5000, failedFiles: 1 },
@@ -326,7 +370,7 @@ describe('SettingsScreen', () => {
       'Could not clear cache',
     ],
     [
-      'protected or absent files',
+      'absent files',
       { freedBytes: 0, failedFiles: 0 },
       t('cacheCleared'),
     ],

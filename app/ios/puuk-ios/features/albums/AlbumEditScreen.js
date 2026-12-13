@@ -15,7 +15,7 @@ import {
   DeviceEventEmitter,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
-import * as ImagePicker from 'expo-image-picker';
+import { pickCover } from '../../shared/media/pickArtwork';
 import CoverImage from '../../shared/media/CoverImage';
 import { authFetch, parseApiErrorMessage } from '../../shared/api/api';
 import { normalizeAlbum } from '../../shared/domain/artistCredits';
@@ -96,26 +96,15 @@ export default function AlbumEditScreen({ route, navigation }) {
   };
 
   const handlePickCover = async () => {
-    const permission = await ImagePicker.requestMediaLibraryPermissionsAsync();
-    if (!permission.granted) {
-      Alert.alert(translate('permissionRequired'), translate('photoPermission'));
-      return;
-    }
-
-    const result = await ImagePicker.launchImageLibraryAsync({
-      mediaTypes: ['images'],
-      allowsEditing: true,
-      aspect: [1, 1],
-      quality: 0.85,
-      base64: true,
-    });
-
-    if (!result.canceled && result.assets && result.assets.length > 0) {
-      const asset = result.assets[0];
+    try {
+      const cover = await pickCover();
+      if (!cover) return;
       edited.current.cover = true;
-      setCoverPreview(asset.uri);
-      setCoverBase64(asset.base64 ? `data:image/jpeg;base64,${asset.base64}` : null);
+      setCoverPreview(cover.uri);
+      setCoverBase64(cover.dataUri);
       setCoverAction('replace');
+    } catch {
+      Alert.alert(translate('error'), translate('imagePickFailed'));
     }
   };
 

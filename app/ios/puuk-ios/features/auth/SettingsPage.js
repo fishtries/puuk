@@ -16,7 +16,8 @@ import {
   addSettingsListener,
   t,
 } from '../../shared/storage/settings';
-import { setServerUrl } from '../../shared/api/api';
+import { parseServerOrigin } from '../../shared/api/serverOrigin';
+import { reportLogout } from './logoutNotice';
 import styles from './settingsStyles';
 
 export function usePageSettings() {
@@ -63,8 +64,8 @@ export function SettingsPage({
   );
 }
 
-export function ServerRow({ lang }) {
-  const { serverUrl } = usePageSettings();
+export function ServerRow({ lang, disabled = false }) {
+  const { serverUrl, savingServer } = usePageSettings();
   const handleChangeServerUrl = () => {
     if (Platform.OS === 'ios') {
       Alert.prompt(
@@ -75,21 +76,21 @@ export function ServerRow({ lang }) {
           {
             text: t('ok', lang),
             onPress: async (url) => {
-              if (!url || !url.trim()) return;
-              let formatted = url.trim();
-              if (
-                !formatted.startsWith('http://') &&
-                !formatted.startsWith('https://')
-              ) {
-                formatted = `http://${formatted}`;
+              const origin = parseServerOrigin(url);
+              if (!origin) {
+                Alert.alert(t('serverUrl', lang), t('invalidServerUrl', lang));
+                return;
               }
-              await updateSetting('serverUrl', formatted);
-              setServerUrl(formatted);
+              try {
+                await updateSetting('serverUrl', origin, { onSignOut: reportLogout });
+              } catch {
+                Alert.alert(t('serverUrl', lang), t('serverSaveFailed', lang));
+              }
             },
           },
         ],
         'plain-text',
-        serverUrl,
+        serverUrl || '',
         'url',
       );
     }
@@ -99,15 +100,19 @@ export function ServerRow({ lang }) {
     <TouchableOpacity
       style={styles.rowItem}
       onPress={handleChangeServerUrl}
+      accessibilityRole="button"
+      disabled={disabled || savingServer}
       activeOpacity={0.7}
     >
       <View style={[styles.rowIconBox, { backgroundColor: '#5AC8FA' }]}>
         <Ionicons name="cloud-outline" size={18} color="#fff" />
       </View>
-      <Text style={styles.rowLabel}>{t('serverUrl', lang)}</Text>
-      <Text style={[styles.rowValue, { maxWidth: 140 }]} numberOfLines={1}>
-        {(serverUrl || '').replace(/^https?:\/\//, '')}
-      </Text>
+      <View style={{ flex: 1 }}>
+        <Text style={[styles.rowLabel, { flex: 0 }]}>{t('serverUrl', lang)}</Text>
+        <Text style={styles.rowValue}>
+          {savingServer ? t('serverSaving', lang) : serverUrl || t('chooseHttpsServer', lang)}
+        </Text>
+      </View>
       <Ionicons name="chevron-forward" size={16} color="#636366" />
     </TouchableOpacity>
   );

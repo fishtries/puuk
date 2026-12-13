@@ -6,6 +6,8 @@ import { View, Text, TouchableOpacity, Switch, Alert } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { updateSetting, t } from '../../shared/storage/settings';
 import { clearOrdinaryAudioCache } from '../../offline/availability';
+import { getOfflineSession } from '../../offline/session';
+import { removeLocalProfile } from '../../offline/profileRemoval';
 import {
   SettingsPage,
   LanguageRow,
@@ -27,6 +29,7 @@ export default function SettingsScreen({ navigation, currentUser }) {
   const presetSelected = ACCENT_COLORS.some((color) => color.hex === accent);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [draggingColor, setDraggingColor] = useState(false);
+  const [cleaning, setCleaning] = useState(false);
   const closePalette = () => {
     setPaletteOpen(false);
     setDraggingColor(false);
@@ -42,22 +45,56 @@ export default function SettingsScreen({ navigation, currentUser }) {
         text: t('clear', lang),
         style: 'destructive',
         onPress: async () => {
-          const failureMessage =
-            lang === 'ru' ? 'Не удалось очистить кэш' : 'Could not clear cache';
+          setCleaning(true);
           try {
-            const { freedBytes, failedFiles } = await clearOrdinaryAudioCache();
-            let message = t('cacheCleared', lang);
-            if (failedFiles && freedBytes) {
-              message =
-                lang === 'ru'
-                  ? 'Кэш очищен частично'
-                  : 'Cache partially cleared';
-            } else if (failedFiles) {
-              message = failureMessage;
-            }
-            Alert.alert(t('clearCache', lang), message);
+            const { freedBytes, failedFiles, skippedFiles } = await clearOrdinaryAudioCache();
+            const message = failedFiles
+              ? (freedBytes ? 'cachePartial' : 'cacheFailed')
+              : (skippedFiles ? 'cacheBusy' : 'cacheCleared');
+            Alert.alert(t('clearCache', lang), t(message, lang));
           } catch {
-            Alert.alert(t('clearCache', lang), failureMessage);
+            Alert.alert(t('clearCache', lang), t('cacheFailed', lang));
+          } finally {
+            setCleaning(false);
+          }
+        },
+      },
+    ]);
+  };
+
+  const handleRemoveProfile = () => {
+    const session = getOfflineSession();
+    const title = t('removeLocalProfile', lang);
+    if (!session || session.owner.userId !== String(currentUser?.id) ||
+        (settings.serverUrl && settings.serverUrl !== session.owner.origin)) {
+      Alert.alert(title, t('profileChanged', lang));
+      return;
+    }
+    const confirm = t('removeLocalProfileConfirm', lang, {
+      name: currentUser.username || session.owner.userId,
+      server: session.owner.origin,
+    });
+    Alert.alert(title, confirm, [
+      { text: t('cancel', lang), style: 'cancel' },
+      {
+        text: t('removeAndLogOut', lang),
+        style: 'destructive',
+        onPress: async () => {
+          setCleaning(true);
+          try {
+            const result = await removeLocalProfile(session);
+            const message = {
+              changed: 'profileChanged', busy: 'profileBusy',
+              partial: 'profileRemovalPartial', removed: 'profileRemoved',
+            }[result.status];
+            const notice = {
+              pending: 'logoutPending', unconfirmed: 'logoutUnconfirmed', storageFailed: 'logoutStorageFailed',
+            }[result.logout];
+            Alert.alert(title, [message, notice].filter(Boolean).map(key => t(key, lang)).join('\n\n'));
+          } catch {
+            Alert.alert(title, t('profileRemovalFailed', lang));
+          } finally {
+            setCleaning(false);
           }
         },
       },
@@ -237,6 +274,9 @@ export default function SettingsScreen({ navigation, currentUser }) {
         <TouchableOpacity
           style={styles.rowItem}
           onPress={handleClearCache}
+          accessibilityRole="button"
+          accessibilityState={{ disabled: cleaning, busy: cleaning }}
+          disabled={cleaning}
           activeOpacity={0.7}
         >
           <View style={[styles.rowIconBox, { backgroundColor: '#FF3B30' }]}>
@@ -245,6 +285,24 @@ export default function SettingsScreen({ navigation, currentUser }) {
           <Text style={styles.rowLabel}>{t('clearCache', lang)}</Text>
           <Ionicons name="chevron-forward" size={16} color="#636366" />
         </TouchableOpacity>
+        {currentUser?.id != null && (
+          <>
+            <View style={styles.rowDivider} />
+            <TouchableOpacity
+              style={styles.rowItem}
+              onPress={handleRemoveProfile}
+              accessibilityRole="button"
+              accessibilityState={{ disabled: cleaning, busy: cleaning }}
+              disabled={cleaning}
+            >
+              <View style={[styles.rowIconBox, { backgroundColor: '#FF3B30' }]}>
+                <Ionicons name="person-remove-outline" size={18} color="#fff" />
+              </View>
+              <Text style={styles.rowLabel}>{t('removeLocalProfile', lang)}</Text>
+              <Ionicons name="chevron-forward" size={16} color="#636366" />
+            </TouchableOpacity>
+          </>
+        )}
       </View>
 
       {tracingTabs && <TabTraceSettings lang={lang} />}

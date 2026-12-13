@@ -93,7 +93,7 @@ export function validateMediaUrl(raw, { origin, trackId, delivery, contentVersio
   } else if (!query || !/^mt=[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(query)) throw new MediaDeliveryError('invalid_url');
   const uri = `${base}${relative}`;
   const parsed = new URL(uri);
-  if (parsed.origin !== base || parsed.username || parsed.password) throw new MediaDeliveryError('invalid_url');
+  if (parsed.protocol !== 'https:' || parsed.origin !== base || parsed.username || parsed.password) throw new MediaDeliveryError('invalid_url');
   return uri;
 }
 

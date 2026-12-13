@@ -1,4 +1,5 @@
 import { SERVER_URL } from '../shared/api/api';
+import { parseServerOrigin } from '../shared/api/serverOrigin';
 import { getTrackId } from '../shared/domain/trackAdapter';
 
 /**
@@ -19,10 +20,8 @@ export function normalizeStreamUrl(track, serverUrl = SERVER_URL) {
   const trackIdStr = String(trackId).trim().replace(/['"]/g, '');
 
   const effectiveServerUrl = serverUrl || SERVER_URL || 'https://web.puuk.fun';
-  const cleanServerUrl = String(effectiveServerUrl)
-    .trim()
-    .replace(/['"]/g, '')
-    .replace(/\/+$/, '');
+  const cleanServerUrl = parseServerOrigin(effectiveServerUrl);
+  if (!cleanServerUrl) return '';
 
   // Catalog metadata is never an authority for a capability or remote origin.
   return `${cleanServerUrl}/api/stream/${encodeURIComponent(trackIdStr)}`;

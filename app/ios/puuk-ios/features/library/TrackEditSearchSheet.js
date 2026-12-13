@@ -71,48 +71,11 @@ export default function TrackEditSearchSheet({
       isLyrics ? 'lyricsSearchFailed' : isArtist ? 'artistMetadataSearchFailed' : 'metadataSearchFailed',
     );
 
-    const searchDirectLrclib = async () => {
-      const directController = new AbortController();
-      const onParentAbort = () => directController.abort();
-      signal.addEventListener('abort', onParentAbort, { once: true });
-      const timer = setTimeout(() => directController.abort(), 12000);
-      try {
-        const directRes = await fetch(
-          `https://lrclib.net/api/search?q=${encodeURIComponent(submission.term)}`,
-          {
-            signal: directController.signal,
-            headers: { Accept: 'application/json' },
-          },
-        );
-        if (!directRes.ok) return null;
-        const raw = await directRes.json();
-        if (!Array.isArray(raw)) return null;
-        return raw.map((item) => ({
-          id: item.id,
-          trackName: item.trackName || item.name || '',
-          artistName: item.artistName || '',
-          albumName: item.albumName || '',
-          duration: item.duration || 0,
-          syncedLyrics: item.syncedLyrics || '',
-          plainLyrics: item.plainLyrics || '',
-          hasWordSync: Boolean(item.hasWordSync),
-          lyricsfile: item.lyricsfile || undefined,
-        }));
-      } catch {
-        return null;
-      } finally {
-        clearTimeout(timer);
-        signal.removeEventListener('abort', onParentAbort);
-      }
-    };
-
     const search = async () => {
-      let data = null;
-      let serverError = null;
       try {
         const res = await authFetch(
           `${endpoint}?q=${encodeURIComponent(submission.term)}`,
-          { signal, timeout: isLyrics ? 8000 : 30000 },
+          isLyrics ? { signal, timeout: 20000, retry: 0, cache: 'no-store' } : { signal, timeout: 30000 },
         );
         if (!res.ok) {
           if (isArtist && res.status === 404) throw new Error(translate('artistMetadataSearchUnavailable'));
@@ -121,26 +84,14 @@ export default function TrackEditSearchSheet({
           throw new Error(parseApiErrorMessage(errData, failure));
         }
         const parsed = await res.json();
-        data = Array.isArray(parsed) ? parsed : [];
-      } catch (e) {
-        serverError = e;
-      }
-
-      if (!signal.aborted && isLyrics && (!data || data.length === 0)) {
-        const direct = await searchDirectLrclib();
-        if (direct && (direct.length > 0 || !serverError)) {
-          data = direct;
-          serverError = null;
+        if (!signal.aborted) {
+          setResponse({ submission, results: Array.isArray(parsed) ? parsed : [] });
         }
-      }
-
-      if (signal.aborted) return;
-      if (data) {
-        setResponse({ submission, results: data });
-      } else {
+      } catch (error) {
+        if (signal.aborted) return;
         setResponse({
           submission,
-          error: localizedErrorMessage(serverError?.message, failure, language),
+          error: isLyrics ? failure : localizedErrorMessage(error?.message, failure, language),
         });
       }
     };

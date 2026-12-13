@@ -45,6 +45,48 @@ test('reports unsupported builds without accepting background jobs', async () =>
   expect(createDownloadScheduler).not.toHaveBeenCalled();
 });
 
+test('download scheduling waits for storage protection and retries on foreground after failure', async () => {
+  const remove = jest.fn();
+  const appState = jest.spyOn(AppState, 'addEventListener').mockReturnValue({ remove });
+  const scheduler = {
+    wake: jest.fn(), sessionChanged: jest.fn().mockResolvedValue(), stop: jest.fn(),
+    enqueue: jest.fn().mockResolvedValue({ jobId: 'job' }),
+  };
+  let fail;
+  const prepareStorage = jest.fn()
+    .mockImplementationOnce(() => new Promise((_, reject) => { fail = reject; }))
+    .mockResolvedValueOnce();
+  getIOSBackgroundDownloadTransport.mockReturnValue({ prepareStorage });
+  getNetworkStateAsync.mockResolvedValue({ isConnected: true, type: 'WIFI' });
+  createDownloadScheduler.mockReturnValue(scheduler);
+  addNetworkStateListener.mockReturnValue({ remove });
+  index.subscribeOfflineIndex.mockReturnValue(remove);
+  addSettingsListener.mockReturnValue(remove);
+  const session = { activationId: 'test' };
+  index.getOfflineSession.mockReturnValue(session);
+  index.isOfflineSessionCurrent.mockReturnValue(true);
+  const stop = startBackgroundDownloads();
+  try {
+    finishBackgroundDownloadRestore();
+    expect(getBackgroundDownloadStatus()).toBe('initializing');
+    fail(new Error('cannot exclude from backup'));
+    await Promise.resolve();
+    expect(await enqueueBackgroundDownload(session, 'track', 'playlist')).toEqual({ status: 'unavailable' });
+    expect(scheduler.sessionChanged).not.toHaveBeenCalled();
+    expect(scheduler.enqueue).not.toHaveBeenCalled();
+    appState.mock.lastCall[1]('active');
+    await Promise.resolve();
+    expect(prepareStorage).toHaveBeenCalledTimes(2);
+    expect(getBackgroundDownloadStatus()).toBe('available');
+    expect(scheduler.sessionChanged).toHaveBeenCalledTimes(1);
+    expect(await enqueueBackgroundDownload(session, 'track', 'playlist')).toMatchObject({ status: 'queued' });
+  } finally {
+    stop();
+    appState.mockRestore();
+    jest.clearAllMocks();
+  }
+});
+
 test('gates startup on auth restore and wires the singleton to session, network and settings', async () => {
   const session = { activationId: 'login' };
   const scheduler = {

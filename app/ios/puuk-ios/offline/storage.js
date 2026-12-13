@@ -1,4 +1,5 @@
 import { Directory, File, Paths } from 'expo-file-system';
+import { Platform } from 'react-native';
 
 export const getOfflineRootUri = () =>
   new Directory(Paths.document, 'puuk-offline').uri;
@@ -9,17 +10,40 @@ export const offlineFile = (path) => {
   return new File(getOfflineRootUri(), path);
 };
 
+// This root also contains offline activations and pending user actions.
+// Never relocate it to purgeable storage. Both startup paths share the
+// native check and a failed check can be retried.
+let protection;
+export function prepareOfflineStorage() {
+  const { isRunningInExpoGo, requireOptionalNativeModule } = require('expo');
+  if (Platform.OS !== 'ios' || isRunningInExpoGo()) return Promise.resolve(false);
+  if (!protection) {
+    protection = (async () => {
+      const native = requireOptionalNativeModule('PuukBackgroundDownloads');
+      if (!native?.prepareStorage) throw new Error('Offline storage protection unavailable');
+      await native.prepareStorage();
+      return true;
+    })().catch(error => {
+      protection = null;
+      throw Object.assign(new Error(error?.message || 'Offline storage protection failed'), {
+        code: 'ERR_OFFLINE_STORAGE',
+      });
+    });
+  }
+  return protection;
+}
+
 let connection;
 export function offlineDatabase() {
   if (!connection) {
     connection = (async () => {
       const root = new Directory(getOfflineRootUri());
-      root.create({ intermediates: true, idempotent: true });
-      for (const name of ['staging', 'media']) {
-        new Directory(root, name).create({
-          intermediates: true,
-          idempotent: true,
-        });
+      if (!await prepareOfflineStorage()) {
+        // Expo Go and non-iOS hosts do not load the app's custom iOS module.
+        root.create({ intermediates: true, idempotent: true });
+        for (const name of ['staging', 'media']) {
+          new Directory(root, name).create({ intermediates: true, idempotent: true });
+        }
       }
       const { openDatabaseAsync } = require('expo-sqlite');
       const db = await openDatabaseAsync('index.sqlite', {}, root.uri);

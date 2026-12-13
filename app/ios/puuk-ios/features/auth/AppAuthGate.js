@@ -27,9 +27,10 @@ export default function AppAuthGate({
     const title = isServer
       ? translate('serverTemporarilyUnavailable')
       : translate('profileLoadFailed');
-    const subtitle = isServer
-      ? translate('authServerUnavailable')
-      : translate('checkInternetRetryMessage');
+    const subtitle = restoreError.isStorage
+      ? translate('protectedStorageUnavailable')
+      : translate(isServer ? 'authServerUnavailable' : 'checkInternetRetryMessage');
+    const icon = restoreError.isStorage ? 'lock-closed-outline' : isServer ? 'cloud-offline-outline' : 'wifi-outline';
 
     return (
       <View style={styles.errorContainer}>
@@ -37,7 +38,7 @@ export default function AppAuthGate({
         <View style={styles.card}>
           <View style={styles.iconWrapper}>
             <Ionicons
-              name={isServer ? 'cloud-offline-outline' : 'wifi-outline'}
+              name={icon}
               size={36}
               color="#E5A93C"
             />

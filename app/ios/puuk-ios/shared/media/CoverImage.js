@@ -46,7 +46,7 @@ function parseCoverUri(rawUri) {
       rebased.search = url.search;
       return rebased;
     }
-    return url;
+    return url.protocol === 'http:' ? null : url;
   } catch { return null; }
 }
 

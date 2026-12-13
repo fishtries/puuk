@@ -10,8 +10,9 @@ import {
   Alert,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
-import { loginWithCode, loginWithPassword, logout } from '../../shared/api/api';
-import { t } from '../../shared/storage/settings';
+import { loginWithCode, loginWithPassword, logout, SERVER_URL } from '../../shared/api/api';
+import { reportLogout } from './logoutNotice';
+import { getSettings, t } from '../../shared/storage/settings';
 import {
   SettingsPage,
   LanguageRow,
@@ -20,19 +21,32 @@ import {
 } from './SettingsPage';
 import styles from './settingsStyles';
 
-export default function AccountScreen({
+export default function AccountScreen(props) {
+  const settings = usePageSettings();
+  const [tab, setTab] = useState('otp');
+  // Never render credentials typed for one origin next to a different one.
+  return <AccountForm key={settings.serverUrl} {...props} settings={settings} tab={tab} setTab={setTab} />;
+}
+
+function AccountForm({
   navigation,
   currentUser,
   onLoginSuccess,
+  settings,
+  tab,
+  setTab,
 }) {
   const translate = useTranslation();
-  const { language: lang, accentColor: accent } = usePageSettings();
-  const [tab, setTab] = useState('otp'); // 'otp' | 'password'
+  const { language: lang, accentColor: accent, serverUrl, savingServer } = settings;
   const [code, setCode] = useState('');
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [isLoading, setIsLoading] = useState(false);
   const [errorMessage, setErrorMessage] = useState('');
+  const loginDisabled = !serverUrl || serverUrl !== SERVER_URL || savingServer || isLoading;
+  const loginError = (error, fallback) => error?.code === 'ERR_OFFLINE_STORAGE'
+    ? translate('protectedStorageUnavailable')
+    : localizedErrorMessage(error?.message, fallback, lang);
 
   const resetForm = () => {
     setCode('');
@@ -42,7 +56,14 @@ export default function AccountScreen({
     setIsLoading(false);
   };
 
+  const canSubmit = () => {
+    const current = getSettings();
+    return !loginDisabled && !current.savingServer &&
+      serverUrl === current.serverUrl && serverUrl === SERVER_URL;
+  };
+
   const handleLoginOtp = async () => {
+    if (!canSubmit()) return;
     if (!code.trim()) {
       setErrorMessage(
         lang === 'ru'
@@ -59,10 +80,9 @@ export default function AccountScreen({
       if (onLoginSuccess) onLoginSuccess(user);
       navigation?.goBack();
     } catch (e) {
-      setErrorMessage(localizedErrorMessage(
-        e?.message,
+      setErrorMessage(loginError(
+        e,
         lang === 'ru' ? 'Не удалось войти по коду' : 'Failed to sign in with code',
-        lang,
       ));
     } finally {
       setIsLoading(false);
@@ -70,6 +90,7 @@ export default function AccountScreen({
   };
 
   const handleLoginPassword = async () => {
+    if (!canSubmit()) return;
     if (!username.trim() || !password) {
       setErrorMessage(
         lang === 'ru'
@@ -86,10 +107,9 @@ export default function AccountScreen({
       if (onLoginSuccess) onLoginSuccess(user);
       navigation?.goBack();
     } catch (e) {
-      setErrorMessage(localizedErrorMessage(
-        e?.message,
+      setErrorMessage(loginError(
+        e,
         lang === 'ru' ? 'Не удалось войти. Проверьте имя пользователя и пароль.' : 'Invalid username or password',
-        lang,
       ));
     } finally {
       setIsLoading(false);
@@ -102,9 +122,7 @@ export default function AccountScreen({
       {
         text: t('logOut', lang),
         style: 'destructive',
-        onPress: async () => {
-          await logout();
-        },
+        onPress: () => reportLogout(logout()),
       },
     ]);
   };
@@ -217,10 +235,10 @@ export default function AccountScreen({
                 style={[
                   styles.actionBtn,
                   { backgroundColor: accent },
-                  isLoading && styles.actionBtnDisabled,
+                  loginDisabled && styles.actionBtnDisabled,
                 ]}
                 onPress={handleLoginOtp}
-                disabled={isLoading}
+                disabled={loginDisabled}
               >
                 {isLoading ? (
                   <ActivityIndicator color="#000" />
@@ -253,10 +271,10 @@ export default function AccountScreen({
                 style={[
                   styles.actionBtn,
                   { backgroundColor: accent },
-                  isLoading && styles.actionBtnDisabled,
+                  loginDisabled && styles.actionBtnDisabled,
                 ]}
                 onPress={handleLoginPassword}
-                disabled={isLoading}
+                disabled={loginDisabled}
               >
                 {isLoading ? (
                   <ActivityIndicator color="#000" />
@@ -294,7 +312,7 @@ export default function AccountScreen({
         <View style={styles.groupCard}>
           <LanguageRow lang={lang} />
           <View style={styles.rowDivider} />
-          <ServerRow lang={lang} />
+          <ServerRow lang={lang} disabled={isLoading} />
         </View>
       )}
     </SettingsPage>
