@@ -98,6 +98,8 @@ class PurgeSupervisor(OwnerSupervisor):
         try:
             data={**credential_payload(),'resource':config.CDN_RESOURCE_ID,
                 'operation':row['operation_id'] if polling else None,'paths':[row['path']]}
+            if config.CDN_PURGE_URL:
+                data['purge_url']=config.CDN_PURGE_URL
             raw=json.dumps(data,separators=(',',':')).encode()
             if len(raw)>8192:
                 raise ValueError('configuration_invalid')
@@ -170,7 +172,17 @@ def http_job():
         paths=data.get('paths')
         if not isinstance(paths,list) or not 1<=len(paths)<=10 or any(not isinstance(p,str) or not _PATH.fullmatch(p) for p in paths):
             raise ValueError()
-        host='cdn.api.cloud.yandex.net'; path='/cdn/v1/cache/'+data['resource']+':purge'; method='POST'
+        purge_url=data.get('purge_url','')
+        if purge_url:
+            from urllib.parse import urlsplit
+            if not isinstance(purge_url,str) or len(purge_url)>256 or any(ord(c)<33 or ord(c)>126 for c in purge_url):
+                raise ValueError()
+            pu=urlsplit(purge_url)
+            if pu.scheme!='https' or not pu.hostname or pu.netloc!=pu.hostname or not pu.path.startswith('/') or len(pu.path)<=1 or pu.query or pu.fragment or pu.username:
+                raise ValueError()
+            host=pu.hostname; path=pu.path; method='POST'
+        else:
+            host='cdn.api.cloud.yandex.net'; path='/cdn/v1/cache/'+data['resource']+':purge'; method='POST'
         body=json.dumps({'paths':paths}).encode()
     if 'service_account_key' in data:
         if token:raise ValueError('ambiguous_credentials')

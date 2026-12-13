@@ -216,3 +216,75 @@ def test_drained_status_transition_for_expired_jobs(purge_env):
         # Job must be in 'drained' state (not 'succeeded'!)
         row_drained = dict(conn.execute('SELECT * FROM cdn_purge_outbox').fetchone())
         assert row_drained['state'] == 'drained'
+
+
+def test_custom_purge_url_validation_and_http_job(monkeypatch, capsys):
+    """CDN_PURGE_URL validates strictly and routes http_job POST to the self-hosted edge purge endpoint."""
+    import io
+    from services import cdn_purge_service
+
+    monkeypatch.setattr(config, 'CDN_PURGE_ENABLED', True)
+    monkeypatch.setattr(config, 'CDN_DELIVERY_ENABLED', False)
+    monkeypatch.setattr(config, 'CDN_RESOURCE_ID', 'puuk-nl-edge')
+    monkeypatch.setattr(config, 'CDN_PURGE_TOKEN', 'a' * 64)
+    monkeypatch.setattr(config, 'CDN_PURGE_SERVICE_ACCOUNT_KEY_PATH', '')
+
+    monkeypatch.setattr(config, 'CDN_PURGE_URL', 'https://media.puuk.fun/_puuk-purge')
+    assert config.validate_delivery_config() is True
+
+    for bad in (
+        'http://media.puuk.fun/_puuk-purge',
+        'https://media.puuk.fun/_puuk-purge?x=1',
+        'https://media.puuk.fun',
+        'https://user@media.puuk.fun/_puuk-purge',
+    ):
+        monkeypatch.setattr(config, 'CDN_PURGE_URL', bad)
+        with pytest.raises(ValueError):
+            config.validate_delivery_config()
+
+    monkeypatch.setattr(config, 'CDN_PURGE_URL', 'https://media.puuk.fun/_puuk-purge')
+
+    captured = {}
+
+    class FakeResp:
+        status = 200
+        def __init__(self):
+            self._buf = io.BytesIO(b'{"id":"edgeop123","done":true,"response":{"purged":2}}')
+        def read(self, n):
+            return self._buf.read(n)
+
+    class FakeConn:
+        sock = None
+        def __init__(self, host, timeout=None, context=None):
+            captured['host'] = host
+        def request(self, method, path, body=None, headers=None):
+            captured['method'] = method
+            captured['path'] = path
+            captured['body'] = json.loads(body)
+            captured['auth'] = headers.get('Authorization')
+        def getresponse(self):
+            return FakeResp()
+        def close(self):
+            pass
+
+    payload = json.dumps({
+        'token': 'a' * 64,
+        'resource': 'puuk-nl-edge',
+        'operation': None,
+        'paths': ['/cdn/audio/00000000-0000-0000-0000-000000000000/*'],
+        'purge_url': 'https://media.puuk.fun/_puuk-purge',
+    }).encode()
+
+    fake_stdin = mock.Mock()
+    fake_stdin.buffer = io.BytesIO(payload)
+    with mock.patch('http.client.HTTPSConnection', FakeConn), mock.patch('sys.stdin', fake_stdin):
+        cdn_purge_service.http_job()
+
+    out = json.loads(capsys.readouterr().out.strip())
+    assert out == {'status': 'succeeded', 'operation_id': 'edgeop123'}
+    assert captured['host'] == 'media.puuk.fun'
+    assert captured['method'] == 'POST'
+    assert captured['path'] == '/_puuk-purge'
+    assert captured['auth'] == 'Bearer ' + 'a' * 64
+    assert captured['body'] == {'paths': ['/cdn/audio/00000000-0000-0000-0000-000000000000/*']}
+
