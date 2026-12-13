@@ -1,0 +1,43 @@
+Пакет,Затронутые версии в package-lock.json,Уровень npm для бюллетеня,GHSA,CVE по OSV,Модули в карте iOS,Модули в карте iOS с CDN,Бюллетень GitHub
+cross-spawn,7.0.6,critical,GHSA-ghv9-86vm-4v8m,CVE-2026-137199,0,0,https://github.com/advisories/GHSA-ghv9-86vm-4v8m
+brace-expansion,5.0.9,high,GHSA-6j4f-fj2g-mc7p,CVE-2026-102276,0,0,https://github.com/advisories/GHSA-6j4f-fj2g-mc7p
+brace-expansion,5.0.9,high,GHSA-qhr7-859c-m2p7,CVE-2026-102278,0,0,https://github.com/advisories/GHSA-qhr7-859c-m2p7
+browserslist,4.28.4,high,GHSA-73wf-gq98-2v4g,CVE-2026-73088,0,0,https://github.com/advisories/GHSA-73wf-gq98-2v4g
+browserslist,4.28.4,high,GHSA-c83g-rgw3-j3cx,CVE-2026-73089,0,0,https://github.com/advisories/GHSA-c83g-rgw3-j3cx
+cross-spawn,7.0.6,high,GHSA-m6qr-m48x-3xhh,CVE-2026-137198,0,0,https://github.com/advisories/GHSA-m6qr-m48x-3xhh
+cross-spawn,7.0.6,high,GHSA-w3gc-668g-rf8f,CVE-2026-137197,0,0,https://github.com/advisories/GHSA-w3gc-668g-rf8f
+node-forge,1.4.0,high,GHSA-2g46-22mc-6gwp,CVE-2026-85393,0,0,https://github.com/advisories/GHSA-2g46-22mc-6gwp
+node-forge,1.4.0,high,GHSA-5x38-2vff-x55p,CVE-2026-119190,0,0,https://github.com/advisories/GHSA-5x38-2vff-x55p
+node-forge,1.4.0,high,GHSA-6qrw-m8cv-hcxf,CVE-2026-119192,0,0,https://github.com/advisories/GHSA-6qrw-m8cv-hcxf
+node-forge,1.4.0,high,GHSA-7wch-p9px-956x,CVE-2026-118779,0,0,https://github.com/advisories/GHSA-7wch-p9px-956x
+node-forge,1.4.0,high,GHSA-8hrf-8g6f-7xwp,CVE-2026-119188,0,0,https://github.com/advisories/GHSA-8hrf-8g6f-7xwp
+node-forge,1.4.0,high,GHSA-hqq3-7jhf-c5jx,CVE-2026-119187,0,0,https://github.com/advisories/GHSA-hqq3-7jhf-c5jx
+node-forge,1.4.0,high,GHSA-jc66-7q78-782g,CVE-2026-118782,0,0,https://github.com/advisories/GHSA-jc66-7q78-782g
+node-forge,1.4.0,high,GHSA-rhr8-3pm8-cq29,CVE-2026-119191,0,0,https://github.com/advisories/GHSA-rhr8-3pm8-cq29
+ws,"7.5.13, 8.22.0",high,GHSA-37g9-w4hg-h9qr,CVE-2026-140009,0,0,https://github.com/advisories/GHSA-37g9-w4hg-h9qr
+zod,3.25.76,high,GHSA-mrhx-c7xc-m3w5,CVE-2023-54404,0,0,https://github.com/advisories/GHSA-mrhx-c7xc-m3w5
+baseline-browser-mapping,2.10.40,moderate,GHSA-w5vr-8v7q-w6rv,CVE-2026-45819,0,0,https://github.com/advisories/GHSA-w5vr-8v7q-w6rv
+brace-expansion,5.0.9,moderate,GHSA-q2hr-2g5m-vwhr,CVE-2026-102277,0,0,https://github.com/advisories/GHSA-q2hr-2g5m-vwhr
+css-what,6.2.2,moderate,GHSA-2xp8-p559-r942,CVE-2026-141400,0,0,https://github.com/advisories/GHSA-2xp8-p559-r942
+css-what,6.2.2,moderate,GHSA-4x64-245j-54h4,CVE-2026-141401,0,0,https://github.com/advisories/GHSA-4x64-245j-54h4
+css-what,6.2.2,moderate,GHSA-9j36-46c5-8qff,CVE-2026-141399,0,0,https://github.com/advisories/GHSA-9j36-46c5-8qff
+glob,"10.5.0, 13.0.6",moderate,GHSA-3g3m-2fjr-6pw4,CVE-2026-118773,0,0,https://github.com/advisories/GHSA-3g3m-2fjr-6pw4
+glob,"10.5.0, 13.0.6, 7.2.3",moderate,GHSA-c6wh-w8c3-cv3g,CVE-2026-144291,0,0,https://github.com/advisories/GHSA-c6wh-w8c3-cv3g
+glob,13.0.6,moderate,GHSA-qxr8-q827-836c,CVE-2026-137196,0,0,https://github.com/advisories/GHSA-qxr8-q827-836c
+minimatch,"10.2.6, 9.0.9",moderate,GHSA-c859-jr93-m5j4,CVE-2026-140006,0,0,https://github.com/advisories/GHSA-c859-jr93-m5j4
+minimatch,"10.2.6, 9.0.9",moderate,GHSA-g3hv-75wg-m249,CVE-2026-118764,0,0,https://github.com/advisories/GHSA-g3hv-75wg-m249
+node-forge,1.4.0,moderate,GHSA-525v-9gp9-w22h,CVE-2026-118778,0,0,https://github.com/advisories/GHSA-525v-9gp9-w22h
+node-forge,1.4.0,moderate,GHSA-5cwg-6vw7-rj6p,CVE-2026-119186,0,0,https://github.com/advisories/GHSA-5cwg-6vw7-rj6p
+node-forge,1.4.0,moderate,GHSA-6cv4-p8m7-4r25,CVE-2026-125333,0,0,https://github.com/advisories/GHSA-6cv4-p8m7-4r25
+node-forge,1.4.0,moderate,GHSA-6wvx-3r32-xmcg,CVE-2026-118777,0,0,https://github.com/advisories/GHSA-6wvx-3r32-xmcg
+node-forge,1.4.0,moderate,GHSA-h46v-rmh6-fq4f,CVE-2026-119189,0,0,https://github.com/advisories/GHSA-h46v-rmh6-fq4f
+node-forge,1.4.0,moderate,GHSA-j8rw-jp99-435v,CVE-2026-125334,0,0,https://github.com/advisories/GHSA-j8rw-jp99-435v
+node-forge,1.4.0,moderate,GHSA-w4xr-hqv8-ch44,CVE-2026-125332,0,0,https://github.com/advisories/GHSA-w4xr-hqv8-ch44
+terser,5.51.2,moderate,GHSA-6jpm-p5cq-9q44,CVE-2026-140012,0,0,https://github.com/advisories/GHSA-6jpm-p5cq-9q44
+node-forge,1.4.0,low,GHSA-2vgq-wchc-25w7,CVE-2026-118776,0,0,https://github.com/advisories/GHSA-2vgq-wchc-25w7
+node-forge,1.4.0,low,GHSA-4487-j8r4-4g2f,CVE-2026-118780,0,0,https://github.com/advisories/GHSA-4487-j8r4-4g2f
+node-forge,1.4.0,low,GHSA-4642-5mcj-2rqw,CVE-2026-118775,0,0,https://github.com/advisories/GHSA-4642-5mcj-2rqw
+node-forge,1.4.0,low,GHSA-6889-vf6x-f3g5,CVE-2026-125335,0,0,https://github.com/advisories/GHSA-6889-vf6x-f3g5
+node-forge,1.4.0,low,GHSA-9wg5-mj3p-v49q,CVE-2026-118774,0,0,https://github.com/advisories/GHSA-9wg5-mj3p-v49q
+node-forge,1.4.0,low,GHSA-h6cr-wjv9-3cpp,CVE-2026-118781,0,0,https://github.com/advisories/GHSA-h6cr-wjv9-3cpp
+node-forge,1.4.0,low,GHSA-w73w-hhm4-q25p,CVE-2026-140099,0,0,https://github.com/advisories/GHSA-w73w-hhm4-q25p
