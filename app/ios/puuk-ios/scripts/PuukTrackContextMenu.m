@@ -4,6 +4,9 @@
 // A menu configuration or drag item owns its lift for the duration of the gesture.
 // Either interaction can ask for it first.
 static char PuukLiftKey;
+static const CGFloat PuukPreviewMaxWidth = 360;
+static const CGFloat PuukPreviewHorizontalInset = 16;
+static const CGFloat PuukRowCornerRadius = 12;
 
 @interface PuukTrackContextMenu () <UIContextMenuInteractionDelegate, UIDragInteractionDelegate>
 @end
@@ -19,6 +22,7 @@ static char PuukLiftKey;
     void (^_opened)(void);
     void (^_closed)(void);
     BOOL _visible;
+    BOOL _dragging;
 }
 
 - (instancetype)initWithSource:(UIView *)source button:(UIButton *)button
@@ -44,6 +48,7 @@ static char PuukLiftKey;
         [_menuInteraction dismissMenu];
         _configuration = nil;
         _dragItem = nil;
+        _dragging = NO;
         [self menuDidClose];
     }
     _dragURL = [url copy];
@@ -55,6 +60,7 @@ static char PuukLiftKey;
         [_source removeInteraction:_dragInteraction];
         _dragInteraction = nil;
         _dragItem = nil;
+        _dragging = NO;
     }
 }
 
@@ -65,6 +71,8 @@ static char PuukLiftKey;
     [_source removeInteraction:_menuInteraction];
     _menuInteraction = nil;
     _configuration = nil;
+    _dragItem = nil;
+    _dragging = NO;
     [self menuDidClose];
 }
 
@@ -76,6 +84,24 @@ static char PuukLiftKey;
     }
 }
 
+- (CGPoint)rowCenterInWindow:(UIWindow *)window
+{
+    UIView *source = _source;
+    return [source convertPoint:CGPointMake(CGRectGetMidX(source.bounds), CGRectGetMidY(source.bounds))
+                         toView:window];
+}
+
+- (UITargetedPreview *)sourceDismissalPreview
+{
+    UIView *source = _source;
+    if (!source || !source.window || CGRectIsEmpty(source.bounds)) return nil;
+    UIPreviewParameters *parameters = [UIPreviewParameters new];
+    parameters.backgroundColor = UIColor.clearColor;
+    parameters.visiblePath = [UIBezierPath bezierPathWithRoundedRect:source.bounds
+                                                        cornerRadius:PuukRowCornerRadius];
+    return [[UITargetedPreview alloc] initWithView:source parameters:parameters];
+}
+
 - (UITargetedDragPreview *)liftAtPoint:(CGPoint)point
 {
     UIView *source = _source;
@@ -83,30 +109,49 @@ static char PuukLiftKey;
     if (!window) return nil;
 
     CGRect safe = UIEdgeInsetsInsetRect(window.bounds, window.safeAreaInsets);
-    CGFloat width = CGRectGetWidth(safe);
+    CGFloat width = MIN(PuukPreviewMaxWidth, CGRectGetWidth(safe) - 2 * PuukPreviewHorizontalInset);
     if (width <= 0) return nil;
     UIViewController *controller = _preview(width);
     if (!controller || controller.preferredContentSize.height <= 0) return nil;
     UIView *card = controller.view;
-    card.bounds = (CGRect){CGPointZero, controller.preferredContentSize};
+    card.frame = (CGRect){CGPointZero, controller.preferredContentSize};
+    [card setNeedsLayout];
     [card layoutIfNeeded];
 
     // The lift is offscreen. Draw its artwork and labels before UIKit snapshots it.
     UIGraphicsImageRendererFormat *format = [UIGraphicsImageRendererFormat preferredFormat];
-    format.scale = window.traitCollection.displayScale;
+    format.opaque = NO;
+    CGFloat displayScale = window.traitCollection.displayScale;
+    if (displayScale > 0) format.scale = displayScale;
     UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:card.bounds.size format:format];
     UIImage *image = [renderer imageWithActions:^(UIGraphicsImageRendererContext *context) {
         [card.layer renderInContext:context.CGContext];
     }];
     UIImageView *snapshot = [[UIImageView alloc] initWithImage:image];
+    snapshot.backgroundColor = UIColor.clearColor;
+    snapshot.opaque = NO;
 
-    CGPoint center = [source convertPoint:point toView:window];
+    CGPoint rowCenter = [self rowCenterInWindow:window];
     CGFloat halfWidth = CGRectGetWidth(card.bounds) / 2;
-    center.x = MAX(CGRectGetMinX(safe) + halfWidth, MIN(center.x, CGRectGetMaxX(safe) - halfWidth));
+    CGFloat halfHeight = CGRectGetHeight(card.bounds) / 2;
+    CGFloat minX = CGRectGetMinX(safe) + PuukPreviewHorizontalInset + halfWidth;
+    CGFloat maxX = CGRectGetMaxX(safe) - PuukPreviewHorizontalInset - halfWidth;
+    CGFloat centerX;
+    if (window.traitCollection.horizontalSizeClass == UIUserInterfaceSizeClassCompact || minX > maxX) {
+        centerX = CGRectGetMidX(safe);
+    } else {
+        CGPoint touch = [source convertPoint:point toView:window];
+        centerX = MAX(minX, MIN(touch.x, maxX));
+    }
+    CGFloat minY = CGRectGetMinY(safe) + halfHeight;
+    CGFloat maxY = CGRectGetMaxY(safe) - halfHeight;
+    CGFloat centerY = (minY <= maxY) ? MAX(minY, MIN(rowCenter.y, maxY)) : CGRectGetMidY(safe);
+
     UIDragPreviewParameters *parameters = [UIDragPreviewParameters new];
     parameters.backgroundColor = UIColor.clearColor;
     parameters.visiblePath = [UIBezierPath bezierPathWithRoundedRect:card.bounds cornerRadius:card.layer.cornerRadius];
-    UIDragPreviewTarget *target = [[UIDragPreviewTarget alloc] initWithContainer:window center:center];
+    UIDragPreviewTarget *target = [[UIDragPreviewTarget alloc] initWithContainer:window
+                                                                          center:CGPointMake(centerX, centerY)];
     return [[UITargetedDragPreview alloc] initWithView:snapshot parameters:parameters target:target];
 }
 
@@ -131,6 +176,14 @@ static char PuukLiftKey;
     return objc_getAssociatedObject(configuration, &PuukLiftKey);
 }
 
+- (UITargetedPreview *)contextMenuInteraction:(UIContextMenuInteraction *)interaction
+                                configuration:(UIContextMenuConfiguration *)configuration
+        dismissalPreviewForItemWithIdentifier:(id<NSCopying>)identifier
+{
+    if (_dragging) return nil;
+    return [self sourceDismissalPreview];
+}
+
 - (void)contextMenuInteraction:(UIContextMenuInteraction *)interaction
    willDisplayMenuForConfiguration:(UIContextMenuConfiguration *)configuration
               animator:(id<UIContextMenuInteractionAnimating>)animator
@@ -146,7 +199,7 @@ static char PuukLiftKey;
 {
     if (configuration != _configuration) return;
     _configuration = nil;
-    [self menuDidClose];
+    if (!_dragging) [self menuDidClose];
 }
 
 - (NSArray<UIDragItem *> *)dragInteraction:(UIDragInteraction *)interaction
@@ -171,6 +224,25 @@ static char PuukLiftKey;
     return objc_getAssociatedObject(item, &PuukLiftKey);
 }
 
+- (UITargetedDragPreview *)dragInteraction:(UIDragInteraction *)interaction
+                  previewForCancellingItem:(UIDragItem *)item
+                               withDefault:(UITargetedDragPreview *)defaultPreview
+{
+    UIView *source = _source;
+    UIWindow *window = source.window;
+    if (!source || !window || CGRectIsEmpty(source.bounds)) return nil;
+    CGPoint rowCenter = [self rowCenterInWindow:window];
+    if (!CGRectContainsPoint(window.bounds, rowCenter)) return nil;
+    UIDragPreviewTarget *target = [[UIDragPreviewTarget alloc] initWithContainer:window center:rowCenter];
+    return [defaultPreview retargetedPreviewWithTarget:target];
+}
+
+- (void)dragInteraction:(UIDragInteraction *)interaction sessionWillBegin:(id<UIDragSession>)session
+{
+    UIDragItem *item = _dragItem;
+    if (item && [session.items containsObject:item]) _dragging = YES;
+}
+
 - (BOOL)dragInteraction:(UIDragInteraction *)interaction sessionAllowsMoveOperation:(id<UIDragSession>)session
 {
     return NO;
@@ -181,5 +253,9 @@ static char PuukLiftKey;
 {
     UIDragItem *item = _dragItem;
     if (item && [session.items containsObject:item]) _dragItem = nil;
+    if (interaction == _dragInteraction && _dragging) {
+        _dragging = NO;
+        if (!_configuration) [self menuDidClose];
+    }
 }
 @end
