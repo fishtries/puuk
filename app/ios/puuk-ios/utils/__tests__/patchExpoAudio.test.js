@@ -1289,7 +1289,8 @@ function withoutPitchInheritance(source) {
 function installHistoricalGeneration(ios, generation) {
   const previousScript = path.join(path.dirname(ios), 'historical-patch.cjs');
   let source = fs.readFileSync(script, 'utf8')
-    .replace('  patchLyricsClock();', '');
+    .replace('  patchPlaybackReliability();', '');
+  if (generation < 13) source = source.replace('  if (!hasLyricsClock) patchLyricsClock();', '');
   if (generation < 12) source = source.replace('  if (!hasFavoriteTitles) patchFavoriteTitles();', '');
   if (generation < 11) source = source.replace('    patchLockScreenHandoff();', '');
   source = source
@@ -1387,4 +1388,76 @@ test('upgrades the localized favorite build and reads only the matching playback
   expect(clock).toContain('isCurrent(context)');
   expect(clock).toContain('context.attemptId == attempt');
   expect(clock).toContain('context.item.currentTime().seconds');
+});
+
+describe('playback audio reliability (Generation 14 + PuukEqualizer coordination)', () => {
+  test('upgrades the lyrics-clock generation and repeats byte-identically', () => {
+    const { ios } = pristine();
+    installHistoricalGeneration(ios, 13);
+    const before = contents(ios);
+    success(run(ios));
+    expect(contents(ios)).toEqual(expected);
+    for (const name of ['MediaController.swift', 'AudioComponentRegistry.swift', 'AudioUtils.swift'])
+      expect(contents(ios)[name]).toBe(before[name]);
+    success(run(ios));
+    expect(contents(ios)).toEqual(expected);
+  });
+
+  test('activates AVAudioSession synchronously before play and serializes audio mode on sessionQueue', () => {
+    const module = expected['AudioModule.swift'];
+    const playForAttempt = method(module, '      Function("playForAttempt")', '      Property("id")');
+    expect(playForAttempt.indexOf('player.canPlayAttempt')).toBeLessThan(
+      playForAttempt.indexOf('self.ensureSessionActiveSync(for: player)'),
+    );
+    expect(playForAttempt.indexOf('self.ensureSessionActiveSync(for: player)')).toBeLessThan(
+      playForAttempt.indexOf('player.playForAttempt('),
+    );
+    const play = method(module, '      Function("play") { player in', '      Function("setPlaybackRate")');
+    expect(play.indexOf('self.ensureSessionActiveSync(for: player)')).toBeLessThan(
+      play.indexOf('player.play(at: rate)'),
+    );
+    const setMode = method(module, '  private func setAudioMode(', '  private func applyAudioModeOnQueue(');
+    expect(setMode).toContain('onSessionQueueSync');
+    expect(module).toContain('player.onNeedsSessionActivation =');
+    expect(module).toContain('player.onActivateSession =');
+    expect(module).toContain('invalidateInactiveSession()');
+  });
+
+  test('starts AVPlayer via defaultRate/play after session and audioMix preparation without playImmediately', () => {
+    const player = expected['AudioPlayer.swift'];
+    expect(player).not.toContain('playImmediately(atRate:');
+    const start = method(player, '  private func startAVPlayerLocked(', '  private func continuePlaybackStart(');
+    expect(start).toContain('ref.defaultRate = playbackRate');
+    expect(start).toContain('ref.play()');
+    const cont = method(player, '  private func continuePlaybackStart(', '  func play(at rate:');
+    expect(cont.indexOf('onNeedsSessionActivation')).toBeLessThan(cont.indexOf('puukPrepareItemForPlayback'));
+    expect(cont.indexOf('puukPrepareItemForPlayback')).toBeLessThan(cont.indexOf('startAVPlayerLocked'));
+    const installMix = method(player, '  public func puukInstallAudioMix(', '  var duration:');
+    expect(installMix.indexOf('ref.pause()')).toBeLessThan(installMix.indexOf('targetItem.audioMix = audioMix'));
+    expect(installMix.indexOf('targetItem.audioMix = audioMix')).toBeLessThan(installMix.indexOf('startAVPlayerLocked'));
+    const replaceItem = method(player, '  private func replacePlayerItem(', '  private func enqueueNextLoopItem()');
+    expect(replaceItem).toContain('puukDidReplaceItem?(item)');
+    const release = method(player, '  public override func sharedObjectWillRelease()', '\n}');
+    expect(release).toContain('puukPrepareItemForPlayback = nil');
+    expect(release).toContain('onActivateSession = nil');
+  });
+
+  test('PuukEqualizer prepares audioMix before playback starts and bounds track loading wait', () => {
+    const eqModule = fs.readFileSync(
+      path.join(app, 'modules/puuk-equalizer/ios/PuukEqualizerModule.swift'),
+      'utf8',
+    );
+    const eqPodspec = fs.readFileSync(
+      path.join(app, 'modules/puuk-equalizer/ios/PuukEqualizer.podspec'),
+      'utf8',
+    );
+    expect(eqPodspec).toContain("s.dependency 'ExpoAudio'");
+    expect(eqModule).toContain('import ExpoAudio');
+    expect(eqModule).toContain('puukSetAudioMixHooks(');
+    expect(eqModule).toContain('preparationTimeoutNanoseconds');
+    const finish = method(eqModule, '  private func finishLoad(', '  private func reportUnavailable(');
+    expect(finish.indexOf('puukInstallAudioMix(audioMix, on: targetItem)')).toBeLessThan(
+      finish.indexOf('completions.forEach'),
+    );
+  });
 });

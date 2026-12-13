@@ -72,6 +72,9 @@ static void unprepare(MTAudioProcessingTapRef tap) {
   free(s->delays);
   free(s->previousDelays);
   s->delays = s->previousDelays = NULL;
+  s->channels = 0;
+  s->rate = 0;
+  s->fade = 0;
 }
 
 static void finalize(MTAudioProcessingTapRef tap) {
@@ -119,6 +122,7 @@ static void process(MTAudioProcessingTapRef tap, CMItemCount requested,
     s->fade = PU_EQ_FADE;
     s->applied = packed;
   }
+  const BOOL startOfStream = ((flags | *outFlags) & kMTAudioProcessingTapFlag_StartOfStream) != 0;
   UInt32 channel = 0;
   unsigned reverbPercent = atomic_load_explicit(s->reverbPercent, memory_order_relaxed);
   for (UInt32 i = 0; i < buffers->mNumberBuffers; ++i) {
@@ -126,12 +130,16 @@ static void process(MTAudioProcessingTapRef tap, CMItemCount requested,
     if (!b.mData || !b.mNumberChannels || channel + b.mNumberChannels > s->channels) return;
     size_t count = MIN((size_t)*frames, b.mDataByteSize / sizeof(float) / b.mNumberChannels);
     for (UInt32 c = 0; c < b.mNumberChannels; ++c, ++channel) {
+      if (startOfStream) {
+        memset(s->delays + channel * PU_EQ_BANDS, 0, PU_EQ_BANDS * sizeof(PUEQDelay));
+        memset(s->previousDelays + channel * PU_EQ_BANDS, 0, PU_EQ_BANDS * sizeof(PUEQDelay));
+      }
       PUEQProcess((float *)b.mData + c, count, b.mNumberChannels, &s->curve,
                   s->delays + channel * PU_EQ_BANDS, &s->previous,
                   s->previousDelays + channel * PU_EQ_BANDS, s->fade);
       if (s->reverbs) {
         PUReverb *reverb = s->reverbs[channel];
-        if ((flags | *outFlags) & kMTAudioProcessingTapFlag_StartOfStream) PUReverbReset(reverb);
+        if (startOfStream) PUReverbReset(reverb);
         PUReverbProcess(reverb, (float *)b.mData + c, count, b.mNumberChannels, reverbPercent);
       }
     }

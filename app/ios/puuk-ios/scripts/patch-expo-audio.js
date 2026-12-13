@@ -2290,6 +2290,19 @@ for (const [name, hashes] of Object.entries(acceptedInputs)) {
     ? 'c543bea55e5ae77b9674de9f521f0c4ca96350138e64ca3306a8544054c15bbd' : hashes[12]);
 }
 
+// Generation 14 serializes audio session activation and audioMix preparation
+// before AVPlayer starts rendering, eliminating intermittent silent playback
+// on track transitions, remote resumes, and live equalizer/reverb toggles.
+for (const [name, hashes] of Object.entries(acceptedInputs)) {
+  hashes.push(
+    name === 'AudioPlayer.swift'
+      ? '3fafec38c0ce7dcc11ce69bee9025405ea7fcc153dbacaf17a6911ffc89cb65b'
+      : name === 'AudioModule.swift'
+        ? '1a4262d8efc2f8f57a9519228501489bc24ab4c37b9d1d245055638cb246802e'
+        : hashes[13],
+  );
+}
+
 function patchLyricsClock() {
   const file = path.join(iosDir, 'AudioPlayer.swift');
   const anchor = '  private func sourceContext() -> SourceContext? {';
@@ -2442,6 +2455,473 @@ function patchFavoriteTitles() {
   fs.writeFileSync(mediaFile, media);
 }
 
+function patchPlaybackReliability() {
+  const playerFile = path.join(iosDir, 'AudioPlayer.swift');
+  let player = fs.readFileSync(playerFile, 'utf8');
+  player = replaceOnce(player, 'import ExpoModulesCore\nimport Combine', `import AVFoundation
+import ExpoModulesCore
+import Combine`);
+  player = replaceOnce(player, `  func playForAttempt(_ attemptId: String, expectedIntentRevision: Int?) -> Bool {
+    sourceLock.lock(); defer { sourceLock.unlock() }
+    guard !released, sourceAttemptId == attemptId, let context = sourceContext(),
+      isCurrent(context) else { return false }
+    if let expectedIntentRevision {
+      guard intentRevision == expectedIntentRevision, puukWantsPlayback else { return false }
+    }
+    play(at: effectiveRate)
+    return true
+  }`, `  func playForAttempt(_ attemptId: String, expectedIntentRevision: Int?) -> Bool {
+    sourceLock.lock(); defer { sourceLock.unlock() }
+    guard !released, sourceAttemptId == attemptId, let context = sourceContext(),
+      isCurrent(context) else { return false }
+    if let expectedIntentRevision {
+      guard intentRevision == expectedIntentRevision, puukWantsPlayback else { return false }
+    }
+    play(at: effectiveRate)
+    return true
+  }
+
+  func canPlayAttempt(_ attemptId: String, expectedIntentRevision: Int?) -> Bool {
+    sourceLock.lock(); defer { sourceLock.unlock() }
+    guard !released, sourceAttemptId == attemptId, let context = sourceContext(),
+      isCurrent(context) else { return false }
+    if let expectedIntentRevision {
+      guard intentRevision == expectedIntentRevision, puukWantsPlayback else { return false }
+    }
+    return true
+  }`);
+  player = replaceOnce(player, '  var onPlaybackComplete: (() -> Void)?', `  var onPlaybackComplete: (() -> Void)?
+  var onNeedsSessionActivation: (() -> Bool)?
+  var onActivateSession: ((@escaping () -> Void) -> Void)?
+  private var puukDidReplaceItem: ((AVPlayerItem?) -> Void)?
+  private var puukPrepareItemForPlayback: ((AVPlayerItem, @escaping () -> Void) -> Bool)?
+
+  public func puukSetAudioMixHooks(
+    onReplace: ((AVPlayerItem?) -> Void)?,
+    prepareForPlayback: ((AVPlayerItem, @escaping () -> Void) -> Bool)?
+  ) {
+    sourceLock.lock(); defer { sourceLock.unlock() }
+    puukDidReplaceItem = onReplace
+    puukPrepareItemForPlayback = prepareForPlayback
+  }
+
+  // Installs or clears AVAudioMix on the active item. If AVPlayer is already
+  // running, briefly pauses and restarts CoreMedia's render pipeline without
+  // altering nativeIntent or emitting a spurious pause event.
+  @discardableResult
+  public func puukInstallAudioMix(
+    _ audioMix: AVAudioMix?,
+    on targetItem: AVPlayerItem,
+    onlyIfMatching expected: AVAudioMix? = nil
+  ) -> AVAudioMix? {
+    sourceLock.lock(); defer { sourceLock.unlock() }
+    guard !released, ref.currentItem === targetItem else { return nil }
+    if let expected, targetItem.audioMix !== expected {
+      return targetItem.audioMix
+    }
+    let shouldRestart = puukWantsPlayback && (ref.timeControlStatus != .paused || ref.rate != 0)
+    if shouldRestart {
+      ref.pause()
+    }
+    targetItem.audioMix = audioMix
+    if shouldRestart {
+      startAVPlayerLocked(at: effectiveRate)
+    }
+    return targetItem.audioMix
+  }`);
+  player = replaceOnce(player, `  private var effectiveRate: Float {
+    currentRate > 0 ? currentRate : 1.0
+  }
+
+  func play(at rate: Float) {
+    sourceLock.lock(); defer { sourceLock.unlock() }
+    guard !released else { return }
+    readySubscription = nil
+    nativeIntent = "play"
+    // Explicit play replaces old eligibility, but cannot pretend an active interruption ended.
+    eligibleAutomaticResumes.removeAll()
+    automaticResumeBlocked = false
+    intentRevision += 1
+    ref.actionAtItemEnd = isLooping ? .advance : .pause
+    if isLooping {
+      enqueueNextLoopItem()
+    }
+    addPlaybackEndNotification()
+    registerTimeObserver()
+    if backgroundTaskIdentifier != .invalid {
+      transitionPlaybackItem = ref.currentItem
+    }
+    ref.playImmediately(atRate: rate)
+    updateStatus(with: ["nativeEvent": "intent"], context: sourceContext())
+    if isPlaying { endBackgroundTaskIfNeeded() }
+
+    if isActiveForLockScreen {
+      MediaController.shared.updateNowPlayingInfo(for: self)
+    }
+  }`, `  private var effectiveRate: Float {
+    currentRate > 0 ? currentRate : 1.0
+  }
+
+  private func startAVPlayerLocked(at rate: Float) {
+    let playbackRate = rate > 0 ? rate : 1.0
+    if #available(iOS 16.0, tvOS 16.0, *) {
+      ref.defaultRate = playbackRate
+      if ref.timeControlStatus == .playing {
+        if ref.rate != playbackRate { ref.rate = playbackRate }
+      } else {
+        ref.play()
+      }
+    } else {
+      ref.rate = playbackRate
+    }
+  }
+
+  private func continuePlaybackStart(
+    context: SourceContext,
+    intentToken: Int,
+    rate: Float,
+    sessionChecked: Bool,
+    itemPrepared: Bool
+  ) {
+    sourceLock.lock(); defer { sourceLock.unlock() }
+    guard !released, isCurrent(context), intentRevision == intentToken, puukWantsPlayback else { return }
+    if !sessionChecked, onNeedsSessionActivation?() == true, let activate = onActivateSession {
+      activate { [weak self] in
+        self?.continuePlaybackStart(
+          context: context,
+          intentToken: intentToken,
+          rate: rate,
+          sessionChecked: true,
+          itemPrepared: itemPrepared
+        )
+      }
+      return
+    }
+    if !itemPrepared, let prepare = puukPrepareItemForPlayback,
+      prepare(context.item, { [weak self] in
+        self?.continuePlaybackStart(
+          context: context,
+          intentToken: intentToken,
+          rate: rate,
+          sessionChecked: true,
+          itemPrepared: true
+        )
+      }) {
+      return
+    }
+    startAVPlayerLocked(at: rate)
+    if isPlaying { endBackgroundTaskIfNeeded() }
+    if isActiveForLockScreen {
+      MediaController.shared.updateNowPlayingInfo(for: self)
+    }
+  }
+
+  func play(at rate: Float) {
+    sourceLock.lock(); defer { sourceLock.unlock() }
+    guard !released else { return }
+    readySubscription = nil
+    nativeIntent = "play"
+    // Explicit play replaces old eligibility, but cannot pretend an active interruption ended.
+    eligibleAutomaticResumes.removeAll()
+    automaticResumeBlocked = false
+    intentRevision += 1
+    ref.actionAtItemEnd = isLooping ? .advance : .pause
+    if isLooping {
+      enqueueNextLoopItem()
+    }
+    addPlaybackEndNotification()
+    registerTimeObserver()
+    if backgroundTaskIdentifier != .invalid {
+      transitionPlaybackItem = ref.currentItem
+    }
+    let playbackRate = rate > 0 ? rate : 1.0
+    let context = sourceContext()
+    if let context {
+      continuePlaybackStart(
+        context: context,
+        intentToken: intentRevision,
+        rate: playbackRate,
+        sessionChecked: false,
+        itemPrepared: false
+      )
+    } else {
+      startAVPlayerLocked(at: playbackRate)
+    }
+    updateStatus(with: ["nativeEvent": "intent"], context: context)
+    if isPlaying { endBackgroundTaskIfNeeded() }
+
+    if isActiveForLockScreen {
+      MediaController.shared.updateNowPlayingInfo(for: self)
+    }
+  }`);
+  player = replaceOnce(player, `  private func replacePlayer(with source: AudioSource, restoreSampling: Bool) {
+    teardownPlayer()
+
+    ref = AudioUtils.createAVPlayer(from: source)
+    if let item = ref.currentItem, let sourceAttemptId {
+      attemptByItem.setObject(sourceAttemptId as NSString, forKey: item)
+    }
+    setupPublisher()
+
+    if restoreSampling {
+      shouldInstallAudioTap = true
+    }
+  }`, `  private func replacePlayer(with source: AudioSource, restoreSampling: Bool) {
+    let savedVolume = ref.volume
+    let savedAllowsExternalPlayback = ref.allowsExternalPlayback
+    teardownPlayer()
+
+    ref = AudioUtils.createAVPlayer(from: source)
+    ref.volume = savedVolume
+    ref.allowsExternalPlayback = savedAllowsExternalPlayback
+    ref.currentItem?.audioTimePitchAlgorithm = shouldCorrectPitch ? pitchCorrectionQuality : .varispeed
+    if let item = ref.currentItem, let sourceAttemptId {
+      attemptByItem.setObject(sourceAttemptId as NSString, forKey: item)
+    }
+    setupPublisher()
+    puukDidReplaceItem?(ref.currentItem)
+
+    if restoreSampling {
+      shouldInstallAudioTap = true
+    }
+  }`);
+  player = replaceOnce(player, `    if let queuePlayer = ref as? AVQueuePlayer {
+      queuePlayer.removeAllItems()
+      if let item {
+        queuePlayer.insert(item, after: nil)
+      }
+    } else {
+      ref.replaceCurrentItem(with: item)
+    }
+  }`, `    if let queuePlayer = ref as? AVQueuePlayer {
+      queuePlayer.removeAllItems()
+      if let item {
+        queuePlayer.insert(item, after: nil)
+      }
+    } else {
+      ref.replaceCurrentItem(with: item)
+    }
+    puukDidReplaceItem?(item)
+  }`);
+  player = replaceOnce(player, `    onRelease?()
+    onRelease = nil`, `    onNeedsSessionActivation = nil
+    onActivateSession = nil
+    puukDidReplaceItem = nil
+    puukPrepareItemForPlayback = nil
+    onRelease?()
+    onRelease = nil`);
+  fs.writeFileSync(playerFile, player);
+
+  const moduleFile = path.join(iosDir, 'AudioModule.swift');
+  let module = fs.readFileSync(moduleFile, 'utf8');
+  module = replaceOnce(module, `  private let sessionQueue = DispatchQueue(label: "expo.modules.audio.session", qos: .userInitiated)
+  private var sessionIsActive = false`, `  private static let sessionQueueKey = DispatchSpecificKey<UInt8>()
+  private let sessionQueue: DispatchQueue = {
+    let queue = DispatchQueue(label: "expo.modules.audio.session", qos: .userInitiated)
+    queue.setSpecific(key: AudioModule.sessionQueueKey, value: 1)
+    return queue
+  }()
+  private let sessionActiveFlag = OSAllocatedUnfairLock(initialState: false)
+  private var sessionIsActive = false {
+    didSet {
+      sessionActiveFlag.withLock { $0 = sessionIsActive }
+    }
+  }`);
+  module = replaceOnce(module, `    OnAppEntersForeground {
+      if !shouldPlayInBackground {
+        resumeAllPlayers()
+      }`, `    OnAppEntersForeground {
+      if !shouldPlayInBackground {
+        resumeAllPlayers()
+      } else {
+        invalidateInactiveSession()
+      }`);
+  module = replaceOnce(module, `        let playerId = player.id
+        player.onRelease = { [weak audioModule = self] in`, `        let playerId = player.id
+        player.onNeedsSessionActivation = { [weak audioModule = self] in
+          guard let audioModule else { return false }
+          return !audioModule.sessionActiveFlag.withLock { $0 }
+        }
+        player.onActivateSession = { [weak audioModule = self] completion in
+          guard let audioModule else {
+            completion()
+            return
+          }
+          audioModule.activateSession(for: playerId, keepSessionActive: keepAudioSessionActive, completion: completion)
+        }
+        player.onRelease = { [weak audioModule = self] in`);
+  module = replaceOnce(module, `      Function("playForAttempt") { (player: AudioPlayer, attemptId: String, expectedIntentRevision: Int?) -> Bool in
+        guard self.canStartPlayback() else { return false }
+        guard player.playForAttempt(attemptId, expectedIntentRevision: expectedIntentRevision) else { return false }
+        self.activateSession(for: player)
+        return true
+      }`, `      Function("playForAttempt") { (player: AudioPlayer, attemptId: String, expectedIntentRevision: Int?) -> Bool in
+        guard self.canStartPlayback() else { return false }
+        guard player.canPlayAttempt(attemptId, expectedIntentRevision: expectedIntentRevision) else { return false }
+        self.ensureSessionActiveSync(for: player)
+        return player.playForAttempt(attemptId, expectedIntentRevision: expectedIntentRevision)
+      }`);
+  module = replaceOnce(module, `      Function("play") { player in
+        guard self.canStartPlayback() else {
+          return
+        }
+        let rate = player.currentRate > 0 ? player.currentRate : 1.0
+        player.play(at: rate)
+        self.activateSession(for: player)
+      }`, `      Function("play") { player in
+        guard self.canStartPlayback() else {
+          return
+        }
+        self.ensureSessionActiveSync(for: player)
+        let rate = player.currentRate > 0 ? player.currentRate : 1.0
+        player.play(at: rate)
+      }`);
+  module = replaceOnce(module, `        if player.isPlaying {
+          player.ref.rate = playerRate
+        }`, `        if #available(iOS 16.0, tvOS 16.0, *), playerRate > 0 {
+          player.ref.defaultRate = playerRate
+        }
+        if player.isPlaying || player.ref.timeControlStatus == .waitingToPlayAtSpecifiedRate {
+          player.ref.rate = playerRate
+        }`);
+  module = replaceOnce(module, `    case .oldDeviceUnavailable:
+      Self.interruptionStateLock.lock()
+      defer { Self.interruptionStateLock.unlock() }
+      registry.allPlayables.forEach { playable in
+        interruptedPlayers.remove(playable.id)
+        if let player = playable as? AudioPlayer {
+          player.pauseForRouteChange()
+        } else {
+          Self.pauseExplicitly(playable)
+        }
+      }
+    default:`, `    case .oldDeviceUnavailable:
+      Self.interruptionStateLock.lock()
+      defer { Self.interruptionStateLock.unlock() }
+      registry.allPlayables.forEach { playable in
+        interruptedPlayers.remove(playable.id)
+        if let player = playable as? AudioPlayer {
+          player.pauseForRouteChange()
+        } else {
+          Self.pauseExplicitly(playable)
+        }
+      }
+      invalidateInactiveSession()
+    case .categoryChange, .override, .wakeFromSleep, .routeConfigurationChange:
+      invalidateInactiveSession()
+    default:`);
+  module = replaceOnce(module, `    do {
+      try sessionQueue.sync {
+        try AVAudioSession.sharedInstance().setActive(isActive, options: activationOptions(isActive: isActive))
+        self.sessionIsActive = isActive
+        if !isActive {
+          audioSessionActivityKeepers.removeAll()
+        }
+      }
+    } catch {
+      throw AudioStateException(error.localizedDescription)
+    }`, `    do {
+      try onSessionQueueSync {
+        try AVAudioSession.sharedInstance().setActive(isActive, options: activationOptions(isActive: isActive))
+        self.sessionIsActive = isActive
+        if !isActive {
+          audioSessionActivityKeepers.removeAll()
+        }
+      }
+    } catch {
+      throw AudioStateException(error.localizedDescription)
+    }`);
+  module = replaceOnce(module, `  private func setAudioMode(mode: AudioMode) throws {
+    try AudioUtils.validateAudioMode(mode: mode)
+    let session = AVAudioSession.sharedInstance()`, `  private func onSessionQueueSync<T>(_ work: () throws -> T) rethrows -> T {
+    if DispatchQueue.getSpecific(key: Self.sessionQueueKey) != nil {
+      return try work()
+    }
+    return try sessionQueue.sync(execute: work)
+  }
+
+  private func setAudioMode(mode: AudioMode) throws {
+    try AudioUtils.validateAudioMode(mode: mode)
+    try onSessionQueueSync {
+      try self.applyAudioModeOnQueue(mode: mode)
+    }
+  }
+
+  private func applyAudioModeOnQueue(mode: AudioMode) throws {
+    let session = AVAudioSession.sharedInstance()`);
+  module = replaceOnce(module, `  private func activateSession(for player: AudioPlayer) {
+    let playerId = player.id
+    let shouldKeepSessionActive = player.keepAudioSessionActive
+    sessionQueue.async { [weak self] in
+      guard let self, self.audioEnabled.withLock({ $0 }) else {
+        return
+      }
+
+      let didRegisterActivityKeeper = shouldKeepSessionActive && self.registerAudioSessionActivityKeeper(playerId)
+      guard !self.sessionIsActive else {
+        return
+      }
+      if !self.applySessionActive(true), didRegisterActivityKeeper {
+        self.audioSessionActivityKeepers.remove(playerId)
+      }
+    }
+  }`, `  private func activateSession(for playerId: String, keepSessionActive: Bool, completion: (() -> Void)? = nil) {
+    sessionQueue.async { [weak self] in
+      guard let self else {
+        completion?()
+        return
+      }
+      self.activateSessionOnQueue(for: playerId, keepSessionActive: keepSessionActive)
+      completion?()
+    }
+  }
+
+  private func ensureSessionActiveSync(for player: AudioPlayer) {
+    let playerId = player.id
+    let keepSessionActive = player.keepAudioSessionActive
+    onSessionQueueSync {
+      self.activateSessionOnQueue(for: playerId, keepSessionActive: keepSessionActive)
+    }
+  }
+
+  private func activateSessionOnQueue(for playerId: String, keepSessionActive: Bool) {
+    guard self.audioEnabled.withLock({ $0 }) else {
+      return
+    }
+
+    let didRegisterActivityKeeper = keepSessionActive && self.registerAudioSessionActivityKeeper(playerId)
+    let session = AVAudioSession.sharedInstance()
+    let expectedCategory: AVAudioSession.Category? = self.lastConfiguredMode.map { mode in
+      if !mode.playsInSilentMode {
+        return mode.interruptionMode.preventsMixing ? .soloAmbient : .ambient
+      }
+      return mode.allowsRecording ? .playAndRecord : .playback
+    }
+    let categoryDrifted = expectedCategory != nil && session.category != expectedCategory
+    if categoryDrifted, let mode = self.lastConfiguredMode {
+      try? self.applyAudioModeOnQueue(mode: mode)
+    }
+    guard !self.sessionIsActive || categoryDrifted else {
+      return
+    }
+    if !self.applySessionActive(true), didRegisterActivityKeeper {
+      self.audioSessionActivityKeepers.remove(playerId)
+    }
+  }
+
+  private func invalidateInactiveSession() {
+    sessionQueue.async { [weak self] in
+      guard let self,
+        !self.isSessionInUse,
+        !self.registry.allPlayers.values.contains(where: { $0.puukWantsPlayback }) else {
+        return
+      }
+      self.sessionIsActive = false
+    }
+  }`);
+  fs.writeFileSync(moduleFile, module);
+}
+
 function run() {
   const before = new Map();
   for (const [name, allowed] of Object.entries(acceptedInputs)) {
@@ -2546,9 +3026,12 @@ function run() {
     patchLockScreenHandoff();
   }
   const hasFavoriteTitles = [...before].every(([file, content]) =>
-    acceptedInputs[path.basename(file)][12] === digest(content));
+    acceptedInputs[path.basename(file)].slice(12).includes(digest(content)));
   if (!hasFavoriteTitles) patchFavoriteTitles();
-  patchLyricsClock();
+  const hasLyricsClock = [...before].every(([file, content]) =>
+    acceptedInputs[path.basename(file)].slice(13).includes(digest(content)));
+  if (!hasLyricsClock) patchLyricsClock();
+  patchPlaybackReliability();
   // Verify complete outputs too: a missing legacy transform must not produce partial success.
   for (const name of Object.keys(acceptedInputs)) {
     const file = path.join(iosDir, name);

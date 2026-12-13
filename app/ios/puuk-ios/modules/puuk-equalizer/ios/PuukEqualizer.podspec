@@ -11,5 +11,6 @@ Pod::Spec.new do |s|
   s.swift_version = '5.9'
   s.source_files = '*.{swift,h,m,c}'
   s.dependency 'ExpoModulesCore'
+  s.dependency 'ExpoAudio'
   s.frameworks = 'AVFoundation', 'MediaToolbox'
 end
