@@ -7,8 +7,7 @@ on:
       - '.github/workflows/build-ios-unsigned.yml'
   workflow_dispatch:
 
-permissions:
-  contents: write
+permissions: {}
 
 concurrency:
   group: build-ios-unsigned
@@ -17,6 +16,11 @@ concurrency:
 jobs:
   build:
     name: Build Unsigned IPA (puuk-ios)
+    permissions:
+      contents: read
+    outputs:
+      ipa_size: ${{ steps.package.outputs.ipa_size }}
+      ipa_sha256: ${{ steps.package.outputs.ipa_sha256 }}
     runs-on: macos-26
     timeout-minutes: 60
     env:
@@ -28,10 +32,12 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           cache: npm
@@ -103,6 +109,7 @@ jobs:
           echo "APP_PATH=$APP_PATH" >> "$GITHUB_ENV"
 
       - name: Package unsigned IPA
+        id: package
         run: |
           mkdir -p build/Payload
           cp -R "$APP_PATH" build/Payload/
@@ -112,19 +119,22 @@ jobs:
           echo "=== Generated IPA ==="
           ls -lh Puuk-unsigned.ipa
           cat Puuk-unsigned.ipa.sha256
+          echo "ipa_size=$(ls -lh Puuk-unsigned.ipa | awk '{print $5}')" >> "$GITHUB_OUTPUT"
+          echo "ipa_sha256=$(awk '{print $1}' Puuk-unsigned.ipa.sha256)" >> "$GITHUB_OUTPUT"
 
       - name: Upload IPA artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: success()
         with:
           name: puuk-ios-unsigned-ipa
+          if-no-files-found: error
           path: |
             app/ios/puuk-ios/build/Puuk-unsigned.ipa
             app/ios/puuk-ios/build/Puuk-unsigned.ipa.sha256
           retention-days: 7
 
       - name: Upload build log
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: puuk-ios-build-log
@@ -132,37 +142,52 @@ jobs:
           retention-days: 7
           if-no-files-found: ignore
 
-      - name: Publish build status to ci branch
-        if: always()
+  publish-status:
+    name: Publish iOS build status
+    needs: build
+    if: always() && !cancelled()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      # No checkout, dependencies, caches or artifact extraction in this job.
+      # Keep the untrusted build log in the read-only job's log artifact.
+      - name: Write status for this run
+        env:
+          BUILD_RESULT: ${{ needs.build.result }}
+          IPA_SIZE: ${{ needs.build.outputs.ipa_size }}
+          IPA_SHA256: ${{ needs.build.outputs.ipa_sha256 }}
         run: |
-          STATUS_DIR="$RUNNER_TEMP/ci-status"
-          rm -rf "$STATUS_DIR"
-          mkdir -p "$STATUS_DIR"
-
-          if [ -f build/Puuk-unsigned.ipa ]; then
-            echo "STATUS=SUCCESS" > "$STATUS_DIR/STATUS.txt"
-            echo "IPA_SIZE=$(ls -lh build/Puuk-unsigned.ipa | awk '{print $5}')" >> "$STATUS_DIR/STATUS.txt"
-            echo -n "SHA256=" >> "$STATUS_DIR/STATUS.txt"
-            cat build/Puuk-unsigned.ipa.sha256 >> "$STATUS_DIR/STATUS.txt"
-          else
-            echo "STATUS=FAILED" > "$STATUS_DIR/STATUS.txt"
-          fi
-
-          echo "JOB_STATUS=${{ job.status }}" >> "$STATUS_DIR/STATUS.txt"
-          echo "RUN_ID=$GITHUB_RUN_ID" >> "$STATUS_DIR/STATUS.txt"
-          echo "RUN_NUMBER=$GITHUB_RUN_NUMBER" >> "$STATUS_DIR/STATUS.txt"
-          echo "COMMIT=$GITHUB_SHA" >> "$STATUS_DIR/STATUS.txt"
-
-          if [ -f build/archive.log ]; then
-            grep -n -C 3 -E 'error:|fatal error:|Build ExpoModulesJSI' build/archive.log > "$STATUS_DIR/errors.txt" || true
-            tail -n 250 build/archive.log > "$STATUS_DIR/tail-log.txt"
-          fi
-
-          cd "$STATUS_DIR"
-          git init
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/ci-status"
+          cd "$RUNNER_TEMP/ci-status"
+          {
+            if [[ "$BUILD_RESULT" == success && "$IPA_SHA256" =~ ^[0-9a-f]{64}$ && "$IPA_SIZE" =~ ^[0-9]{1,15}([.][0-9]+)?[BKMGT]?$ ]]; then
+              echo "STATUS=SUCCESS"
+              echo "IPA_SIZE=$IPA_SIZE"
+              echo "SHA256=$IPA_SHA256  Puuk-unsigned.ipa"
+            else
+              echo "STATUS=FAILED"
+            fi
+            echo "JOB_STATUS=$BUILD_RESULT"
+            echo "RUN_ID=$GITHUB_RUN_ID"
+            echo "RUN_NUMBER=$GITHUB_RUN_NUMBER"
+            echo "COMMIT=$GITHUB_SHA"
+            echo "LOGS=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          } > STATUS.txt
+          git init -b ci/puuk-ios-status
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git checkout -b ci/puuk-ios-status
-          git add .
+          git add -- STATUS.txt
           git commit -m "ci(puuk-ios): build status for run $GITHUB_RUN_ID ($GITHUB_RUN_NUMBER) [skip ci]"
-          git push --force "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/$GITHUB_REPOSITORY.git" ci/puuk-ios-status || echo "Could not push status branch"
+
+      - name: Update only the status branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/ci-status"
+          git -c credential.helper= \
+            -c 'credential.helper=!f() { if [ "$1" = get ]; then echo "username=x-access-token"; echo "password=$GH_TOKEN"; fi; }; f' \
+            push --force "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" HEAD:refs/heads/ci/puuk-ios-status
