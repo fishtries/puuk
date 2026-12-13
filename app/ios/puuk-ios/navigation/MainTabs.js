@@ -13,6 +13,7 @@ import * as Haptics from 'expo-haptics';
 import {
   createBottomTabNavigator,
   BottomTabBar,
+  useBottomTabBarHeight,
 } from '@react-navigation/bottom-tabs';
 import {
   withSpring,
@@ -24,6 +25,7 @@ import { Gesture, GestureDetector } from 'react-native-gesture-handler';
 
 import { experiment, tracingTabs, recordTabTouch, markTabTrace } from '../shared/diagnostics/tabTrace';
 import AppHeader, { APP_HEADER_HEIGHT } from '../shared/components/AppHeader';
+import { getMiniPlayerHeight } from '../components/fullplayer/playerStyles';
 import TabContentPlaceholder from '../shared/components/TabContentPlaceholder';
 import HomeScreen from '../features/catalog/HomeScreen';
 import SearchScreen from '../features/search/SearchScreen';
@@ -60,13 +62,16 @@ const HomeTab = React.memo(function HomeTab({ isCovered, ...props }) {
   const focused = useIsFocused();
   const ready = useFirstTabFrame(focused);
   const insets = useSafeAreaInsets();
+  const tabBarHeight = useBottomTabBarHeight();
   React.useLayoutEffect(() => {
     if (ready) markTabTrace('home-content-commit');
   }, [ready]);
   if (!ready) {
     return <TabContentPlaceholder heroHeight={insets.top + APP_HEADER_HEIGHT + 215} covers />;
   }
-  return <HomeScreen {...props} isVisible={focused} isCovered={isCovered} />;
+  // The tabs overlay the scene, while the mini-player sits below it.
+  const bottomInset = tabBarHeight + (props.currentTrack ? getMiniPlayerHeight(insets.bottom) : 0);
+  return <HomeScreen {...props} bottomInset={bottomInset} isVisible={focused} isCovered={isCovered} />;
 });
 
 function LibraryTab(props) {

@@ -48,7 +48,9 @@ function areRankedMoodsEqual(prev, next) {
 const HeroWaveCard = React.memo(function HeroWaveCard({
   visibilityRef,
   account,
+  bottomInset,
   rankedMoods,
+  genreStyles,
   trackMoodId,
   trackStyle,
   onLayout,
@@ -73,7 +75,9 @@ const HeroWaveCard = React.memo(function HeroWaveCard({
     <View onLayout={onLayout}>
       <YourMixCard
         key={account}
+        bottomInset={bottomInset}
         rankedMoods={rankedMoods}
+        genreStyles={genreStyles}
         trackMoodId={trackMoodId}
         trackStyle={trackStyle}
         onPress={onPress}
@@ -89,6 +93,7 @@ const HeroWaveCard = React.memo(function HeroWaveCard({
 const HomeScreen = React.memo(function HomeScreen({
   isPlaying,
   currentTrack,
+  bottomInset,
   onPlayTrack,
   onPlayTrackList,
   onStartWave,
@@ -229,7 +234,9 @@ const HomeScreen = React.memo(function HomeScreen({
         <HeroWaveCard
           visibilityRef={auroraVisibilityRef}
           account={account}
+          bottomInset={bottomInset}
           rankedMoods={rankedMoods}
+          genreStyles={genreCatalog?.styles}
           trackMoodId={trackMood?.family ?? null}
           trackStyle={trackMood?.style ?? null}
           onLayout={measureCard}

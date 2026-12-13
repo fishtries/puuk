@@ -1,8 +1,12 @@
 import React from 'react';
 import TestRenderer, { act } from 'react-test-renderer';
-import { AccessibilityInfo, AppState, Text } from 'react-native';
+import { AccessibilityInfo, ActivityIndicator, AppState, Dimensions, StyleSheet, Text } from 'react-native';
+import { PlaybackLoadingContext } from '../../../shared/components/TrackCard';
 import * as settings from '../../../shared/storage/settings';
 import YourMixCard from '../YourMixCard';
+
+jest.mock('@expo/ui/community/menu', () => ({ MenuView: 'NativeMenu' }));
+jest.mock('@expo/vector-icons', () => ({ Ionicons: 'Icon' }));
 
 jest.mock('react-native-worklets', () => ({
   scheduleOnRN: (fn, ...args) => fn(...args),
@@ -10,6 +14,16 @@ jest.mock('react-native-worklets', () => ({
 
 jest.mock('react-native-reanimated', () => {
   const { View, Text } = require('react-native');
+  const transition = direction => ({
+    duration: ms => ({
+      direction, ms,
+      delay(value) { this.delayMs = value; return this; },
+      easing(value) { this.curve = value; return this; },
+      withInitialValues(value) { this.from = value; return this; },
+      withTargetValues(value) { this.to = value; return this; },
+      springify: () => ({}),
+    }),
+  });
   return {
     __esModule: true,
     default: {
@@ -17,15 +31,10 @@ jest.mock('react-native-reanimated', () => {
       View,
       Text,
     },
-    FadeIn: { duration: () => ({}) },
-    FadeOut: { duration: () => ({}) },
-    FadeOutUp: { duration: () => ({}) },
-    FadeInDown: {
-      delay: () => ({ duration: () => ({}) }),
-      duration: () => ({
-        springify: () => ({}),
-      }),
-    },
+    Easing: { bezier: (...points) => points },
+    LinearTransition: transition('layout'),
+    FadeOutUp: transition('out-up'),
+    FadeInDown: transition('in-from-below'),
   };
 });
 
@@ -50,6 +59,8 @@ jest.mock('expo-linear-gradient', () => {
 });
 
 describe('YourMixCard', () => {
+  const caption = tree => tree.root.findByProps({ testID: 'your-mix-subtitle' })
+    .findAllByType(Text).map(node => node.props.children).join(' ');
   beforeEach(() => {
     jest.clearAllMocks();
   });
@@ -94,6 +105,34 @@ describe('YourMixCard', () => {
     expect(removeAppState).toHaveBeenCalled();
   });
 
+  test('keeps the five mood labels above the tabs when the mini-player appears', async () => {
+    jest.spyOn(Dimensions, 'get').mockReturnValue({ width: 375, height: 812, scale: 3, fontScale: 1 });
+    jest.spyOn(AccessibilityInfo, 'isReduceMotionEnabled').mockResolvedValue(false);
+    const play = jest.fn();
+    const home = bottomInset => <YourMixCard bottomInset={bottomInset} onPlayGenre={play} />;
+    let tree;
+    await act(async () => { tree = TestRenderer.create(home(83)); });
+    const part = name => tree.root.findByProps({ testID: 'your-mix-' + name });
+    const style = name => StyleSheet.flatten(part(name).props.style);
+    const wave = part('aurora-motion');
+    const height = style('artwork').height;
+    expect(style('hero').maxHeight).toBe(812 - 83 - 20);
+    act(() => tree.root.findByProps({ testID: 'mood-electronic' }).props.onPress());
+    act(() => tree.update(home(83 + 98)));
+    expect(style('hero').maxHeight).toBe(611);
+    expect(style('artwork')).toMatchObject({ height, marginBottom: -49, flexShrink: 1 });
+    expect(style('moods').flexShrink).toBe(0);
+    expect(part('aurora-motion')).toBe(wave);
+    for (const name of ['Electronic', 'Hip-Hop', 'Pop', 'Ambient', 'Latin']) {
+      expect(part('moods').findByProps({ children: name }).props.numberOfLines).toBe(1);
+    }
+    expect(tree.root.findByProps({ testID: 'mood-electronic' }).props.accessibilityState.selected).toBe(true);
+    act(() => tree.update(<YourMixCard bottomInset={181} rankedMoods={[]} onPlayGenre={play} />));
+    expect(style('hero').maxHeight).toBeUndefined();
+    expect(tree.root.findAllByProps({ testID: 'your-mix-moods' })).toHaveLength(0);
+    act(() => tree.unmount());
+  });
+
   test('an unlisted track family colors the same GL surface and yields to a pill preview', async () => {
     jest.spyOn(AccessibilityInfo, 'isReduceMotionEnabled').mockResolvedValue(false);
     const start = jest.fn();
@@ -130,25 +169,214 @@ describe('YourMixCard', () => {
     const card = style => <YourMixCard trackMoodId="hip-hop" trackStyle={style} onPlayGenre={play} />;
     let tree;
     await act(async () => { tree = TestRenderer.create(card('Cloud Rap')); });
-    const subtitle = () => tree.root.findByProps({ testID: 'your-mix-subtitle' }).props.children;
+    const subtitle = () => caption(tree);
     const surface = () => tree.root.findByProps({ testID: 'your-mix-aurora-motion' });
     const title = () => tree.root.findAllByType(Text).find(t => t.props.children === 'your mix');
+    const row = () => tree.root.findByProps({ testID: 'your-mix-subtitle-row' });
     const original = surface();
     const heading = title();
+    const genre = () => tree.root.findByProps({ testID: 'your-mix-genre' });
+    const divider = () => tree.root.findByProps({ testID: 'your-mix-divider' });
+    const style = () => tree.root.findByProps({ testID: 'your-mix-subgenre' });
+    const container = row();
+    const label = genre();
+    const dot = divider();
+    const first = style();
+    expect(container.props.entering).toBeUndefined();
+    expect(first.props.entering).toMatchObject({
+      direction: 'in-from-below', from: { transform: [{ translateY: 20 }] },
+    });
+    expect(first.props.exiting).toMatchObject({
+      direction: 'out-up', to: { transform: [{ translateY: -20 }] },
+    });
     expect(subtitle()).toBe('Хип-хоп · Cloud Rap');
     act(() => tree.update(card('Trap')));
     expect(subtitle()).toBe('Хип-хоп · Trap');
+    expect(row()).toBe(container);
+    expect(genre()).toBe(label);
+    expect(divider()).toBe(dot);
+    expect(style()).not.toBe(first);
+    const second = style();
+    const slideIn = second.props.entering;
+    act(() => tree.update(card('Trap')));
+    expect(style()).toBe(second);
     expect(surface()).toBe(original);
     expect(title()).toBe(heading);
     const preview = () => tree.root.findByProps({ testID: 'mood-pop' }).props.onPress();
     act(preview);
-    expect(subtitle()).toBe('Поп');
+    expect(subtitle()).toBe('микс · pop');
+    expect(genre()).not.toBe(label);
+    expect(genre().props.entering).toBe(slideIn);
+    expect(title()).toBe(heading);
     act(preview);
     expect(subtitle()).toBe('Хип-хоп · Trap');
     act(() => tree.update(card(null)));
     expect(subtitle()).toBe('Хип-хоп');
     act(() => tree.update(<YourMixCard />));
     expect(subtitle()).toBe('на основе твоих вкусов');
+    act(() => tree.unmount());
+  });
+
+  test('the electronic mix fits the selected style and animates the whole row around its slide', async () => {
+    jest.spyOn(AccessibilityInfo, 'isReduceMotionEnabled').mockResolvedValue(false);
+    jest.spyOn(settings, 'getSettings').mockReturnValue({ language: 'en' });
+    const styles = ['House', 'Drum & Bass'].map(name => ({
+      id: name, name_en: name, parent_id: 'electronic', track_count: 7,
+    }));
+    let tree;
+    await act(async () => {
+      tree = TestRenderer.create(<YourMixCard onPlayGenre={jest.fn()} genreStyles={styles} />);
+    });
+    const part = name => tree.root.findByProps({ testID: 'your-mix-' + name });
+    act(() => tree.root.findByProps({ testID: 'mood-electronic' }).props.onPress());
+    const menu = tree.root.findByType('NativeMenu');
+    const choose = name => act(async () => {
+      await menu.props.onPressAction({ nativeEvent: { event: 'style:' + name } });
+    });
+    const row = part('subtitle');
+    const genre = part('genre');
+    const dot = part('divider');
+    const chevron = part('chevron');
+    const layout = row.props.layout;
+    expect(layout).toMatchObject({ direction: 'layout', ms: 400, curve: [0.33, 0, 0.25, 1] });
+    expect(StyleSheet.flatten(row.props.style)).toMatchObject({ gap: 8, minHeight: 44 });
+    expect(StyleSheet.flatten(dot.props.style).marginLeft).toBeUndefined();
+    expect(dot.props.layout).toBe(layout);
+    expect(chevron.props.layout).toBe(layout);
+    expect(menu.findAllByType(Text)).toHaveLength(0);
+    await choose('House');
+    const resize = width => act(() => menu.parent.props.onLayout({
+      nativeEvent: { layout: { width, height: 44 } },
+    }));
+    const trigger = () => menu.findByProps({ accessibilityRole: 'button' });
+    resize(193);
+    expect(trigger().props.style).toEqual({ width: 193, height: 44 });
+    expect(trigger().props.accessibilityValue.text).toBe('electronic mix · House');
+    const house = part('subgenre');
+    expect(caption(tree)).toBe('electronic mix · House');
+    for (const item of [genre, dot, house]) {
+      const style = StyleSheet.flatten(item.props.style);
+      expect(style.textShadowColor).toBeUndefined();
+      expect(style.textShadowRadius).toBeUndefined();
+    }
+    const exit = house.props.exiting;
+    expect(exit).toMatchObject({ direction: 'out-up', ms: 320, curve: layout.curve });
+    const slot = house.parent;
+    expect(slot.props.layout).toBe(layout);
+    expect(StyleSheet.flatten(slot.props.style).width).toBeUndefined();
+    expect(StyleSheet.flatten(slot.props.style).overflow).toBe('visible');
+    await choose('Drum & Bass');
+    resize(236);
+    expect(trigger().props.style).toEqual({ width: 236, height: 44 });
+    expect(trigger().props.accessibilityValue.text).toBe('electronic mix · Drum & Bass');
+    expect(caption(tree)).toBe('electronic mix · Drum & Bass');
+    const enter = part('subgenre').props.entering;
+    expect(enter).toMatchObject({ direction: 'in-from-below', curve: layout.curve });
+    expect(enter.delayMs).toBeLessThan(exit.ms);
+    expect(enter.ms + enter.delayMs).toBe(layout.ms);
+    expect(part('subgenre')).not.toBe(house);
+    expect(part('subgenre').parent).toBe(slot);
+    expect(part('genre')).toBe(genre);
+    expect(part('divider')).toBe(dot);
+    expect(part('chevron')).toBe(chevron);
+    expect(part('subtitle')).toBe(row);
+    expect(tree.root.findByType('NativeMenu')).toBe(menu);
+    act(() => tree.unmount());
+  });
+
+  test('the native subtitle menu selects a playable style without changing the heading or interrupting other music', async () => {
+    jest.spyOn(AccessibilityInfo, 'isReduceMotionEnabled').mockResolvedValue(false);
+    jest.spyOn(settings, 'getSettings').mockReturnValue({ language: 'en' });
+    const play = jest.fn().mockResolvedValue(true);
+    const wave = jest.fn();
+    const pop = { id: 'pop', kind: 'family', name_en: 'Pop' };
+    const dance = { id: 'dance-pop', kind: 'style', parent_id: 'pop', name_en: 'Dance-pop', track_count: 4 };
+    const kpop = { id: 'k-pop', kind: 'style', parent_id: 'pop', name_en: 'K-pop', track_count: 11 };
+    const styles = [
+      dance, { id: 'missing', name_en: 'J-pop', parent_id: 'pop', track_count: 0 },
+      { id: 'house', name_en: 'House', parent_id: 'electronic', track_count: 10 }, kpop,
+    ];
+    const card = (playingGenre, genreStyles = styles) => (
+      <YourMixCard rankedMoods={[pop]} genreStyles={genreStyles} onPress={wave} onPlayGenre={play}
+        playingGenre={playingGenre} trackMoodId="rock" trackStyle="Punk" />
+    );
+    let tree;
+    await act(async () => { tree = TestRenderer.create(card()); });
+    const button = () => tree.root.findByProps({ testID: 'your-mix-card' });
+    const subtitle = () => caption(tree);
+    const menu = () => tree.root.findByType('NativeMenu');
+    const choose = id => act(async () => {
+      await menu().props.onPressAction({ nativeEvent: { event: id } });
+    });
+    const pill = () => tree.root.findByProps({ testID: 'mood-pop' }).props.onPress();
+    expect(tree.root.findAllByType('NativeMenu')).toHaveLength(0);
+    act(pill);
+    const originalMenu = menu();
+    const mixName = tree.root.findByProps({ testID: 'your-mix-genre' });
+    expect(subtitle()).toBe('pop mix · All subgenres');
+    expect(menu().props.shouldOpenOnLongPress).toBe(false);
+    expect(menu().props.actions.map(a => [a.title, a.state])).toEqual([
+      ['All subgenres', 'on'], ['K-pop', 'off'], ['Dance-pop', 'off'],
+    ]);
+    expect(button().findAllByType('NativeMenu')).toHaveLength(0);
+    await choose('style:dance-pop');
+    expect(play).not.toHaveBeenCalled();
+    expect(wave).not.toHaveBeenCalled();
+    expect(subtitle()).toBe('pop mix · Dance-pop');
+    expect(menu()).toBe(originalMenu);
+    expect(tree.root.findByProps({ testID: 'your-mix-genre' })).toBe(mixName);
+    expect(menu().props.actions[2].state).toBe('on');
+    expect(tree.root.findAllByType(Text).some(t => t.props.children === 'your mix')).toBe(true);
+    await act(async () => button().props.onPress());
+    expect(play).toHaveBeenLastCalledWith({ ...dance, parent: pop });
+    act(() => tree.update(card(dance)));
+    expect(button().props.accessibilityLabel).toBe('Pause');
+    await choose('style:dance-pop');
+    await choose('style:house');
+    expect(play).toHaveBeenCalledTimes(1);
+    play.mockResolvedValueOnce(false);
+    await choose('style:k-pop');
+    expect(play).toHaveBeenLastCalledWith({ ...kpop, parent: pop });
+    expect(subtitle()).toBe('pop mix · Dance-pop');
+    await choose('all');
+    expect(play).toHaveBeenLastCalledWith({ kind: 'family', id: 'pop' });
+    expect(subtitle()).toBe('pop mix · All subgenres');
+    expect(menu()).toBe(originalMenu);
+    act(() => tree.update(card(null)));
+    await choose('style:k-pop');
+    const oldAction = menu().props.onPressAction;
+    act(() => tree.update(card(null, [dance])));
+    expect(subtitle()).toBe('pop mix · All subgenres');
+    act(() => oldAction({ nativeEvent: { event: 'style:k-pop' } }));
+    expect(subtitle()).toBe('pop mix · All subgenres');
+    act(() => tree.update(card(null, [])));
+    expect(tree.root.findAllByType('NativeMenu')).toHaveLength(0);
+    act(pill);
+    expect(subtitle()).toBe('Rock · Punk');
+    await act(async () => button().props.onPress());
+    expect(wave).toHaveBeenCalledTimes(1);
+    act(() => tree.unmount());
+  });
+
+  test('reduced motion updates localized mix labels without sliding them', async () => {
+    jest.spyOn(AccessibilityInfo, 'isReduceMotionEnabled').mockResolvedValue(true);
+    jest.spyOn(settings, 'getSettings').mockReturnValue({ language: 'ru' });
+    const style = { id: 'jungle', parent_id: 'electronic', name_en: 'Jungle', name_ru: 'Джангл', track_count: 4 };
+    let tree;
+    await act(async () => {
+      tree = TestRenderer.create(<YourMixCard onPlayGenre={jest.fn()} genreStyles={[style]} />);
+    });
+    act(() => tree.root.findByProps({ testID: 'mood-electronic' }).props.onPress());
+    const menu = tree.root.findByType('NativeMenu');
+    expect(menu.props.actions.map(item => item.title)).toEqual(['Все поджанры', 'Джангл']);
+    await act(async () => menu.props.onPressAction({ nativeEvent: { event: 'style:jungle' } }));
+    for (const testID of ['your-mix-genre', 'your-mix-subgenre', 'your-mix-subtitle', 'your-mix-divider', 'your-mix-chevron']) {
+      const part = tree.root.findByProps({ testID });
+      expect(part.props.layout).toBeUndefined();
+      expect(part.props.entering).toBeUndefined();
+      expect(part.props.exiting).toBeUndefined();
+    }
+    expect(caption(tree)).toBe('микс · electronic · Джангл');
     act(() => tree.unmount());
   });
 
@@ -180,6 +408,7 @@ describe('YourMixCard', () => {
   });
 
   test('shows pending playback immediately and shares a rapid double tap', async () => {
+    jest.spyOn(AccessibilityInfo, 'isReduceMotionEnabled').mockResolvedValue(true);
     let finish;
     const onPress = jest.fn(() => new Promise(resolve => { finish = resolve; }));
     let renderer;
@@ -193,8 +422,41 @@ describe('YourMixCard', () => {
     });
     expect(onPress).toHaveBeenCalledTimes(1);
     expect(button.props.accessibilityState.busy).toBe(true);
+    expect(renderer.root.findAllByType(ActivityIndicator)).toHaveLength(1);
     await act(async () => finish());
     expect(button.props.disabled).toBe(false);
+    expect(renderer.root.findAllByType(ActivityIndicator)).toHaveLength(0);
+    act(() => renderer.unmount());
+  });
+
+  test('the live aurora shows a pending start and buffering without a separate spinner or remount', async () => {
+    jest.spyOn(AccessibilityInfo, 'isReduceMotionEnabled').mockResolvedValue(false);
+    let finish;
+    const start = () => new Promise(resolve => { finish = resolve; });
+    const card = loading => (
+      <PlaybackLoadingContext.Provider value={loading}>
+        <YourMixCard onPress={start} />
+      </PlaybackLoadingContext.Provider>
+    );
+    let tree;
+    await act(async () => { tree = TestRenderer.create(card(false)); });
+    const wave = () => tree.root.findByProps({ testID: 'your-mix-aurora-motion' });
+    const surface = wave();
+    const button = tree.root.findByProps({ testID: 'your-mix-card' });
+    act(() => surface.props.onReady());
+    expect(wave().props.loading).toBe(false);
+    act(() => { button.props.onPress(); });
+    expect(wave().props.loading).toBe(true);
+    expect(tree.root.findAllByType(ActivityIndicator)).toHaveLength(0);
+    act(() => tree.update(card(true)));
+    await act(async () => finish());
+    expect(wave().props.loading).toBe(true);
+    expect(button.props.accessibilityState).toEqual({ busy: true, disabled: false });
+    act(() => tree.update(card(false)));
+    expect(wave().props.loading).toBe(false);
+    expect(button.props.accessibilityState.busy).toBe(false);
+    expect(wave()).toBe(surface);
+    act(() => tree.unmount());
   });
 
 
@@ -211,6 +473,7 @@ describe('YourMixCard', () => {
       const hero = () => tree.root.findByProps({ testID: 'your-mix-card' });
       act(() => pill().props.onPress());
       expect(pill().props.accessibilityState.selected).toBe(true);
+      expect(tree.root.findAllByType(Text).some(t => t.props.children === 'your mix')).toBe(true);
       expect(play).not.toHaveBeenCalled();
       await act(async () => hero().props.onPress());
       expect(play).toHaveBeenCalledWith({ kind: 'family', id });

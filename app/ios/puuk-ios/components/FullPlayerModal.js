@@ -59,7 +59,7 @@ import PlayerControls from './fullplayer/PlayerControls';
 import PlayerHeader from './fullplayer/PlayerHeader';
 import useTrackCoverColors from '../shared/media/useTrackCoverColors';
 import AmbientBackground from './fullplayer/AmbientBackground';
-import styles, { QUEUE_COVER_SIZE, PLAYER_HEADER_CONTENT_GAP } from './fullplayer/playerStyles';
+import styles, { getMiniPlayerHeight, QUEUE_COVER_SIZE, PLAYER_HEADER_CONTENT_GAP } from './fullplayer/playerStyles';
 
 const { width, height } = Dimensions.get('window');
 const controlsLayoutTransition = LinearTransition.springify();
@@ -118,8 +118,7 @@ const FullPlayerModal = ({
     isLiked !== undefined ? isLiked : !!currentTrack?.is_liked;
   const insets = propInsets ||
     initialWindowMetrics?.insets || { top: 47, bottom: 34, left: 0, right: 0 };
-  const effectiveBottomBarHeight =
-    bottomBarHeight || 64 + (insets.bottom || 34);
+  const effectiveBottomBarHeight = bottomBarHeight || getMiniPlayerHeight(insets.bottom);
   const effectiveTopInset = insets?.top || 47;
   const [isQueueVisible, setIsQueueVisible] = useState(false);
   const queueTransition = useSharedValue(0);

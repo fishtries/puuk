@@ -84,6 +84,28 @@ test('cold launch and tab presses keep the header and scene focus in sync', asyn
   }
 });
 
+test('Home reserves the mini-player even when paused, and releases it on dismissal', async () => {
+  jest.useFakeTimers();
+  const app = currentTrack => (
+    <NavigationContainer><MainTabs currentTrack={currentTrack} isPlaying={false} /></NavigationContainer>
+  );
+  let tree;
+  try {
+    await act(async () => { tree = TestRenderer.create(app(null)); });
+    await act(async () => jest.advanceTimersByTime(64));
+    const bottom = () => tree.root.findByType(HomeScreen).props.bottomInset;
+    const tabs = bottom();
+    expect(tabs).toBeGreaterThan(0);
+    await act(async () => tree.update(app({ id: 1 })));
+    expect(bottom()).toBe(tabs + 98);
+    await act(async () => tree.update(app(null)));
+    expect(bottom()).toBe(tabs);
+  } finally {
+    await act(async () => tree?.unmount());
+    jest.useRealTimers();
+  }
+});
+
 test('passes genre catalog, offline state, retry and navigation context to SearchScreen', async () => {
   const catalog = { families: [{ id: 'electronic' }], styles: [] };
   const onRetryGenreCatalog = jest.fn();

@@ -5,6 +5,10 @@ const { width, height } = Dimensions.get('window');
 export const QUEUE_COVER_SIZE = 54;
 export const PLAYER_HEADER_CONTENT_GAP = 12;
 
+export function getMiniPlayerHeight(bottomInset) {
+  return 64 + (bottomInset || 34);
+}
+
 const styles = StyleSheet.create({
   container: {
     ...StyleSheet.absoluteFill,

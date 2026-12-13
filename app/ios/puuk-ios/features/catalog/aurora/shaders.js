@@ -1,5 +1,24 @@
+// Illuminate the existing folds before bloom, so their reflections follow the
+// same sweep. No extra sampling, and empty space never emits any light.
+const loadingLight = `
+uniform float loading;
+vec3 lightOnFolds(vec3 energy){
+  if(loading<=0.) return energy;
+  float peak=max(0.,max(energy.r,max(energy.g,energy.b)));
+  float ridge=smoothstep(.04,1.3,peak);
+  float path=uv.x+.18*(uv.y-.5)+.07*sin(6.6*uv.y+2.7*uv.x)-.06*ridge;
+  float travel=mix(loading,smoothstep(0.,1.,loading),.35);
+  float center=mix(-.23,1.23,travel);
+  float fade=smoothstep(0.,.30,loading)*(1.-smoothstep(.70,1.,loading));
+  float shine=fade*(1.-smoothstep(0.,.68,abs(path-center)));
+  return energy*(1.+shine*(.82+1.02*shine))
+         +vec3(1.,.94,.87)*peak*shine*shine*(.05+.19*ridge);
+}
+`;
+
 export const volumeAmber = `
 precision highp float;varying highp vec2 uv;uniform float timeAngle;
+${loadingLight}
 float sq(float x){return x*x;}
 float pow3(float x){return x*x*x;}
 float pow10(float x){float x2=x*x;float x4=x2*x2;return x4*x4*x2;}
@@ -56,12 +75,13 @@ void main(){
     energy+=3.38*weight*depthDensity*radiance;
   }
   energy/=float(samples);
-  gl_FragColor=vec4(sqrt(max(energy,vec3(0.))*.125),1.);
+  gl_FragColor=vec4(sqrt(max(lightOnFolds(energy),vec3(0.))*.125),1.);
 }
 `;
 
 export const volume = `
 precision highp float;varying highp vec2 uv;uniform float timeAngle;
+${loadingLight}
 float sq(float x){return x*x;}
 float pow3(float x){return x*x*x;}
 float pow4(float x){float x2=x*x;return x2*x2;}
@@ -641,7 +661,7 @@ void main(){
     energy+=ambient*exposure*tideLight(uv);
   }
   // Square-root encoding preserves the dark folds on RGBA8 devices.
-  gl_FragColor=vec4(sqrt(max(energy,vec3(0.))*.125),1.);
+  gl_FragColor=vec4(sqrt(max(lightOnFolds(energy),vec3(0.))*.125),1.);
 }
 `;
 

@@ -34,7 +34,7 @@ test('Expo Go advances the shader clock across mood changes and stops on unmount
   let tree;
   try {
     act(() => {
-      tree = TestRenderer.create(<ExpoAurora index={0} onFailure={fail} />);
+      tree = TestRenderer.create(<ExpoAurora index={0} loading onFailure={fail} />);
     });
     const gl = {};
     act(() => tree.root.findByType('GLView').props.onContextCreate(gl));
@@ -44,7 +44,7 @@ test('Expo Go advances the shader clock across mood changes and stops on unmount
     act(() => frames[2](232));
     expect(createRenderer).toHaveBeenCalledTimes(1);
     expect(createRenderer).toHaveBeenCalledWith(gl, 0);
-    expect(render.mock.calls).toEqual([[0, 0, false], [16, 0, false], [32, 4, true]]);
+    expect(render.mock.calls).toEqual([[0, 0, false, true], [16, 0, false, true], [32, 4, true, false]]);
     expect(fail).not.toHaveBeenCalled();
     act(() => tree.unmount());
     expect(cancel).toHaveBeenCalledWith(4);
@@ -84,7 +84,7 @@ test('disables MSAA, preserves clock across pause/resume, and paces frames via f
     // 32ms after last render draws normally
     act(() => frames[2](132));
     expect(render).toHaveBeenCalledTimes(2);
-    expect(render).toHaveBeenLastCalledWith(32, 0, false);
+    expect(render).toHaveBeenLastCalledWith(32, 0, false, false);
 
     act(() => tree.update(<ExpoAurora index={0} paused frameIntervalMs={32} onReady={onReady} onFailure={fail} />));
     expect(cancel).toHaveBeenCalledWith(4);
@@ -93,17 +93,17 @@ test('disables MSAA, preserves clock across pause/resume, and paces frames via f
     act(() => tree.update(<ExpoAurora index={2} paused={false} isPlaying frameIntervalMs={32} onReady={onReady} onFailure={fail} />));
     act(() => frames[4](5132));
     expect(createRenderer).toHaveBeenCalledTimes(1);
-    expect(render).toHaveBeenLastCalledWith(32, 2, true);
+    expect(render).toHaveBeenLastCalledWith(32, 2, true, false);
     act(() => frames[5](5164));
-    expect(render).toHaveBeenLastCalledWith(64, 2, true);
+    expect(render).toHaveBeenLastCalledWith(64, 2, true, false);
 
     // A 300ms JS stall advances only one bounded step, with no catch-up burst.
     act(() => frames[6](5464));
-    expect(render).toHaveBeenLastCalledWith(64 + 1000 / 30, 2, true);
+    expect(render).toHaveBeenLastCalledWith(64 + 1000 / 30, 2, true, false);
     act(() => frames[7](5480));
     expect(render).toHaveBeenCalledTimes(5);
     act(() => frames[8](5496));
-    expect(render).toHaveBeenLastCalledWith(64 + 1000 / 30 + 32, 2, true);
+    expect(render).toHaveBeenLastCalledWith(64 + 1000 / 30 + 32, 2, true, false);
     expect(createRenderer).toHaveBeenCalledTimes(1);
     act(() => tree.unmount());
   } finally {
@@ -130,7 +130,7 @@ test('UI frames survive track and mood changes without a JS frame loop', () => {
     const firstCallback = mockFrame;
     act(() => mockFrame({ timestamp: 100, timeSincePreviousFrame: null }));
     act(() => mockFrame({ timestamp: 116, timeSincePreviousFrame: 16 }));
-    act(() => tree.update(<ExpoAurora index={4} onReady={onReady} frameIntervalMs={32} isPlaying />));
+    act(() => tree.update(<ExpoAurora index={4} onReady={onReady} frameIntervalMs={32} isPlaying loading />));
     expect(mockFrame).toBe(firstCallback);
     act(() => mockFrame({ timestamp: 132, timeSincePreviousFrame: 16 }));
     act(() => tree.update(<ExpoAurora index={4} paused onReady={onReady} />));
@@ -140,7 +140,7 @@ test('UI frames survive track and mood changes without a JS frame loop', () => {
     expect(mockGLContext).toHaveBeenCalledWith(7);
     expect(createRenderer).toHaveBeenCalledTimes(1);
     expect(createRenderer).toHaveBeenCalledWith(uiGL, 0);
-    expect(render.mock.calls).toEqual([[0, 0, false], [32, 4, true], [32, 4, false]]);
+    expect(render.mock.calls).toEqual([[0, 0, false, false], [32, 4, true, true], [32, 4, false, false]]);
     expect(onReady).toHaveBeenCalledTimes(1);
     expect(raf).not.toHaveBeenCalled();
   } finally {
@@ -148,6 +148,28 @@ test('UI frames survive track and mood changes without a JS frame loop', () => {
     jest.restoreAllMocks();
   }
   expect(mockFrame).toBeNull();
+});
+
+test('a short load on a skipped UI tick reaches exactly one rendered frame', () => {
+  const render = jest.fn();
+  createRenderer.mockReset().mockReturnValue(render);
+  mockGLContext.mockReturnValue({});
+  const scene = loading => <ExpoAurora index={0} frameIntervalMs={32} loading={loading} />;
+  let tree;
+  try {
+    act(() => { tree = TestRenderer.create(scene(false)); });
+    act(() => tree.root.findByType('GLView').props.onContextCreate({ contextId: 8 }));
+    act(() => mockFrame({ timestamp: 100, timeSincePreviousFrame: null }));
+    act(() => tree.update(scene(true)));
+    act(() => mockFrame({ timestamp: 116, timeSincePreviousFrame: 16 }));
+    act(() => tree.update(scene(false)));
+    act(() => mockFrame({ timestamp: 132, timeSincePreviousFrame: 16 }));
+    act(() => mockFrame({ timestamp: 164, timeSincePreviousFrame: 32 }));
+    expect(render.mock.calls.map(call => call[3])).toEqual([false, true, false]);
+    expect(createRenderer).toHaveBeenCalledTimes(1);
+  } finally {
+    act(() => tree.unmount());
+  }
 });
 
 test('missing worklet context switches to a single JS loop on the same surface', () => {
@@ -167,7 +189,7 @@ test('missing worklet context switches to a single JS loop on the same surface',
     expect(frames).toHaveLength(1);
     act(() => frames[0](132));
     expect(createRenderer).toHaveBeenCalledWith(jsGL, 3);
-    expect(render.mock.calls).toEqual([[0, 3, true]]);
+    expect(render.mock.calls).toEqual([[0, 3, true, false]]);
   } finally {
     act(() => tree.unmount());
     jest.restoreAllMocks();

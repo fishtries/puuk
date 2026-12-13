@@ -9,7 +9,7 @@ import { createRenderer } from './renderer';
 // that wrapper so they never cross threads or survive the surface.
 function drawFrame(gl, time, resume, controls) {
   'worklet';
-  const { index, isPlaying, frameIntervalMs } = controls;
+  const { index, isPlaying, loading, frameIntervalMs } = controls;
   const first = !gl.puukAurora;
   if (first) {
     gl.puukAurora = { render: createRenderer(gl, index), elapsed: 0, lastTime: null };
@@ -17,12 +17,17 @@ function drawFrame(gl, time, resume, controls) {
   const state = gl.puukAurora;
   if (!resume && state.lastTime !== null) {
     const delta = time - state.lastTime;
-    if (delta < frameIntervalMs - 1) return false;
+    if (delta < frameIntervalMs - 1) {
+      // A short load can start and finish between two rendered frames.
+      if (loading) state.pendingLoad = true;
+      return false;
+    }
     // A delayed playback callback must not fast-forward the folds or the
     // genre blend. Allow a normal 30 Hz display tick with the 32 ms limiter.
     state.elapsed += Math.min(delta, Math.max(1000 / 30, frameIntervalMs));
   }
-  state.render(state.elapsed, index, isPlaying);
+  state.render(state.elapsed, index, isPlaying, loading || !!state.pendingLoad);
+  state.pendingLoad = false;
   state.lastTime = time;
   return first;
 }
@@ -57,6 +62,7 @@ function UIFrames({ contextId, controls, onReady, onFallback }) {
 const ExpoAurora = React.memo(function ExpoAurora({
   index,
   isPlaying = false,
+  loading = false,
   paused = false,
   frameIntervalMs = 0,
   onReady,
@@ -68,7 +74,10 @@ const ExpoAurora = React.memo(function ExpoAurora({
   const [fallbackId, setFallbackId] = useState(null);
   const contextId = context?.contextId;
   const useUI = typeof getWorkletContext === 'function' && contextId != null && fallbackId !== contextId;
-  const controls = useMemo(() => ({ index, isPlaying, frameIntervalMs }), [index, isPlaying, frameIntervalMs]);
+  const controls = useMemo(
+    () => ({ index, isPlaying, loading, frameIntervalMs }),
+    [index, isPlaying, loading, frameIntervalMs],
+  );
   const controlsRef = useRef(controls);
   const onReadyRef = useRef(onReady);
   const reportReady = useCallback(() => onReadyRef.current?.(), []);

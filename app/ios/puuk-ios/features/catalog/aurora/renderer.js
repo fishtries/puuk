@@ -17,6 +17,8 @@ const sky = [
 ];
 
 const transitionMs = 2400;
+const loadingSweepMs = 3000;
+const loadingSweepIntervalMs = 5000;
 
 // Idle frames reuse the same weight vector and GPU uniforms. Never mutate
 // these vectors: a tap may also retain one as its starting state.
@@ -136,10 +138,10 @@ export function createRenderer(gl, initial) {
     gl.viewport(0, 0, target.width, target.height);
   }
   const draw = () => gl.drawArrays(gl.TRIANGLES, 0, 3);
-  const amberField = program(volumeAmber, ['timeAngle']);
+  const amberField = program(volumeAmber, ['timeAngle', 'loading']);
   // Compile before playback can retarget the wave. The first draw primes
   // the full pipeline, then steady amber frames use the cheaper shader.
-  const field = program(volume, ['timeAngle', 'first', 'second', 'genres', 'styles', 'clocks']);
+  const field = program(volume, ['timeAngle', 'loading', 'first', 'second', 'genres', 'styles', 'clocks']);
   const extract = program(highlights, ['source']);
   const glow = program(blur, ['source', 'direction']);
   const skyLight = program(overhead, ['farGlow']);
@@ -180,17 +182,32 @@ export function createRenderer(gl, initial) {
   const phase = (time, period) => ((time % period) / period) * 2 * Math.PI;
   let previous;
   let lastFullWeights;
-  return (now, selected, isPlaying) => {
+  let wasLoading = false;
+  let sweepStart = -loadingSweepMs;
+  return (now, selected, isPlaying, loading = false) => {
     const time = motionClock(now, isPlaying);
     const angle = phase(time, 24000);
     const w = wave(now, selected);
+    // A new load can start during the quiet gap. Repeats stay on the original
+    // five-second clock even when a frame lands past a cycle boundary.
+    const interval = wasLoading ? loadingSweepIntervalMs : loadingSweepMs;
+    if (loading && now - sweepStart >= interval) {
+      const remainder = wasLoading ? (now - sweepStart) % interval : 0;
+      sweepStart = now - remainder;
+    }
+    wasLoading = loading;
+    const progress = (now - sweepStart) / loadingSweepMs;
+    const sweep = progress < 1 ? progress : 0;
     destination(scene);
-    if (w === resting[0] && previous) {
-      gl.useProgram(amberField.id);
-      gl.uniform1f(amberField.uniforms.timeAngle, angle);
-    } else {
-      gl.useProgram(field.id);
-      gl.uniform1f(field.uniforms.timeAngle, angle);
+    const active = w === resting[0] && previous ? amberField : field;
+    gl.useProgram(active.id);
+    gl.uniform1f(active.uniforms.timeAngle, angle);
+    // Clear each program once, including when it was inactive at the end.
+    if (sweep > 0 || active.hasLight !== false) {
+      gl.uniform1f(active.uniforms.loading, sweep);
+      active.hasLight = sweep > 0;
+    }
+    if (active === field) {
       if (w !== lastFullWeights) {
         gl.uniform3f(field.uniforms.first, w[0], w[1], w[2]);
         gl.uniform3f(field.uniforms.second, w[3], w[4], w[5]);

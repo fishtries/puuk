@@ -30,6 +30,10 @@ const genreKey = name => typeof name === 'string'
   ? name.trim().toLowerCase().replace(/[\s_-]+/g, '-')
   : '';
 
+export function genreLabel(item, language) {
+  return (language === 'ru' && item.name_ru) || item.name_en || item.name_ru;
+}
+
 // Build the lookup once per catalog. Queue entries often have only a track ID.
 export function createTrackMoodResolver(catalog, language = 'en') {
   const families = new Map(Object.keys(motionIndex).map(family => [family, { family, style: null }]));
@@ -37,7 +41,7 @@ export function createTrackMoodResolver(catalog, language = 'en') {
   for (const item of [...(catalog?.families ?? []), ...(catalog?.styles ?? [])]) {
     const base = families.get(item.parent_id) ?? families.get(item.id);
     if (!base) continue;
-    const label = (language === 'ru' && item.name_ru) || item.name_en || item.name_ru;
+    const label = genreLabel(item, language);
     const isStyle = item.parent_id && label && names.get(genreKey(item.name_en)) !== base;
     const info = isStyle ? { family: base.family, style: label } : base;
     for (const name of [item.id, item.name_en, item.name_ru, ...(item.aliases ?? [])]) {

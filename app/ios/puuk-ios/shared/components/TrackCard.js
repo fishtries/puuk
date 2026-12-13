@@ -8,6 +8,8 @@ import { useTranslation } from '../localization/useLanguage';
 import { musicLabel } from '../localization/musicLabel';
 
 export const TrackCardContext = createContext(null);
+// Buffering should only update listeners that display loading feedback.
+export const PlaybackLoadingContext = createContext(false);
 export const TrackSwipeEdgesContext = createContext(false);
 
 export default React.memo(function TrackCard({

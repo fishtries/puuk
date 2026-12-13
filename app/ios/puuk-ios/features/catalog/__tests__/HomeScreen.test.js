@@ -156,12 +156,14 @@ describe('HomeScreen', () => {
       memberships: { 1: ['punk'], 2: ['punk'], 3: ['new-age'] },
     };
     const screen = (id, playing = true) => (
-      <HomeScreen genreCatalog={genreCatalog} currentTrack={{ id }} isPlaying={playing} />
+      <HomeScreen genreCatalog={genreCatalog} currentTrack={{ id }} isPlaying={playing} bottomInset={181} />
     );
     let tree;
     act(() => { tree = TestRenderer.create(screen(1)); });
     const mood = () => YourMixCard.mock.lastCall[0].trackMoodId;
     expect(mood()).toBe('rock');
+    expect(YourMixCard.mock.lastCall[0].bottomInset).toBe(181);
+    expect(YourMixCard.mock.lastCall[0].genreStyles).toBe(genreCatalog.styles);
     const initialRenders = YourMixCard.mock.calls.length;
     act(() => tree.update(screen(2)));
     act(() => tree.update(screen(2, false)));

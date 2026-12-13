@@ -99,7 +99,7 @@ test('the motion clock is independent of the display refresh rate', () => {
   expect(fast(1000, false)).toBeCloseTo(slow(1000, false), 6);
 });
 
-test('createRenderer sets up all passes including precomputed overhead map and renders frames', () => {
+function makeGL() {
   let nextId = 1;
   const boundUnits = [];
   const deletedShaders = [];
@@ -165,6 +165,11 @@ test('createRenderer sets up all passes including precomputed overhead map and r
     endFrameEXP: jest.fn(),
   };
 
+  return { gl, boundUnits, deletedShaders };
+}
+
+test('createRenderer sets up all passes including precomputed overhead map and renders frames', () => {
+  const { gl, boundUnits, deletedShaders } = makeGL();
   const render = createRenderer(gl, 0);
   expect(boundUnits).toEqual([0, 1, 2, 3, 4, 5, 6]);
   expect(gl.createProgram).toHaveBeenCalledTimes(6);
@@ -180,4 +185,51 @@ test('createRenderer sets up all passes including precomputed overhead map and r
   expect(deletedShaders).toHaveLength(7); // 6 fragment shaders + 1 shared vertex shader
   expect(gl.endFrameEXP).toHaveBeenCalledTimes(3);
   expect(gl.drawArrays).toHaveBeenCalledTimes(24); // 8 passes per frame
+});
+
+test('loading repeats a 3 s sweep every 5 s across genre changes without frame drift', () => {
+  const { gl } = makeGL();
+  const render = createRenderer(gl, 0);
+  const frame = (time, index, loading) => {
+    gl.uniform1f.mockClear();
+    render(time, index, !loading, loading);
+    return gl.uniform1f.mock.calls.find(([key]) => key.endsWith(':loading'));
+  };
+  const [full, start] = frame(0, 0, true);
+  const [amber, quarter] = frame(750, 0, true);
+  expect(amber).not.toBe(full);
+  expect(start).toBe(0);
+  expect(quarter).toBeCloseTo(0.25);
+  frame(800, 4, true);
+  expect(frame(1500, 4, true)).toEqual([full, 0.5]);
+  expect(frame(3000, 4, true)).toEqual([full, 0]);
+  expect(frame(3750, 4, true)).toBeUndefined();
+  expect(frame(4999, 4, true)).toBeUndefined();
+  expect(frame(5030, 0, true)).toEqual([full, 0.01]);
+  expect(frame(7250, 0, true)).toEqual([full, 0.75]);
+  expect(frame(11500, 0, true)).toEqual([amber, 0.5]);
+  expect(frame(12250, 0, false)).toEqual([amber, 0.75]);
+  expect(frame(13000, 0, false)).toEqual([amber, 0]);
+  expect(frame(15750, 0, false)).toBeUndefined();
+  expect(gl.createProgram).toHaveBeenCalledTimes(6);
+  expect(gl.drawArrays).toHaveBeenCalledTimes(13 * 8);
+});
+
+test('fast loads still get a full sweep and only a subsequent load can trigger another', () => {
+  const { gl } = makeGL();
+  const render = createRenderer(gl, 3);
+  const frame = (time, loading) => {
+    gl.uniform1f.mockClear();
+    render(time, 3, !loading, loading);
+    return gl.uniform1f.mock.calls.find(([key]) => key.endsWith(':loading'))?.[1];
+  };
+  frame(0, false);
+  frame(6200, true);
+  expect(frame(6230, false)).toBeCloseTo(0.01);
+  expect(frame(7700, true)).toBeCloseTo(0.5);
+  expect(frame(8450, false)).toBeCloseTo(0.75);
+  expect(frame(9200, false)).toBe(0);
+  expect(frame(9500, false)).toBeUndefined();
+  frame(9800, true);
+  expect(frame(10550, true)).toBeCloseTo(0.25);
 });
