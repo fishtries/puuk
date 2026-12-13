@@ -56,9 +56,12 @@
     if (@available(iOS 14.0, *)) {
         UIMenu *menu = ((UIButton *)_view).menu;
         if (menu.children.count) {
-            CGFloat available = self.window ? CGRectGetWidth(self.window.bounds) : 360;
+            CGFloat available = self.window
+                ? CGRectGetWidth(UIEdgeInsetsInsetRect(self.window.bounds, self.window.safeAreaInsets))
+                : 360;
+            CGFloat width = MIN(360, MAX(1, available - 32));
             return [UIContextMenuConfiguration configurationWithIdentifier:nil
-                                                           previewProvider:[self rowPreviewProviderForWidth:MIN(360, available - 32)]
+                                                           previewProvider:[self rowPreviewProviderForWidth:width]
                                                             actionProvider:^UIMenu *(NSArray<UIMenuElement *> *suggestedActions) {
                 return menu;
             }];
