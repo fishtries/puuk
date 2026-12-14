@@ -1,9 +1,12 @@
 import React from 'react';
 import TestRenderer, { act } from 'react-test-renderer';
 import { Alert, TouchableOpacity } from 'react-native';
+import { MenuView } from '@react-native-menu/menu';
 import AddToPlaylistModal from '../AddToPlaylistModal';
 import { authFetch } from '../../../shared/api/api';
 
+jest.mock('@react-native-menu/menu', () => ({ MenuView: 'MenuView' }));
+jest.mock('expo-constants', () => ({ executionEnvironment: 'bare' }));
 jest.mock('../../../shared/api/api', () => ({
   authFetch: jest.fn(),
   getAuthSessionGeneration: () => 1,
@@ -22,6 +25,28 @@ describe('AddToPlaylistModal - Stage 8 Slice 5 payload & validation', () => {
 
   afterEach(() => {
     Alert.alert.mockRestore();
+  });
+
+  test('удержание показывает плейлист и добавляет трек только после выбора команды', async () => {
+    authFetch.mockResolvedValueOnce({ ok: true, json: async () => samplePlaylists })
+      .mockResolvedValueOnce({ ok: true, json: async () => ({ status: 'added' }) });
+    const onClose = jest.fn();
+    let renderer;
+    await act(async () => {
+      renderer = TestRenderer.create(<AddToPlaylistModal visible track={{ id: 'song' }} onClose={onClose} />);
+    });
+    const menu = renderer.root.findAllByType(MenuView)[1];
+    expect(menu.props.puukPreview.title).toBe('Night Drive');
+    expect(menu.props.actions.map(({ id }) => id)).toEqual(['add']);
+    menu.props.onOpenMenu();
+    menu.findByType(TouchableOpacity).props.onPress({ nativeEvent: { identifier: 0 } });
+    expect(authFetch).toHaveBeenCalledTimes(1);
+    expect(onClose).not.toHaveBeenCalled();
+    await act(async () => menu.props.onPressAction({ nativeEvent: { event: 'add' } }));
+    expect(authFetch).toHaveBeenCalledTimes(2);
+    expect(authFetch).toHaveBeenLastCalledWith('/api/playlists/102/tracks', expect.objectContaining({ method: 'POST' }));
+    expect(onClose).toHaveBeenCalledTimes(1);
+    act(() => renderer.unmount());
   });
 
   test('отправляет track_id: getTrackId(track) при добавлении трека с legacy track_id', async () => {

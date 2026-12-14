@@ -7,6 +7,8 @@ import { useLibraryListening } from './LibraryListeningContext';
 import LibrarySearchResults from './LibrarySearchResults';
 import { libraryColors, useLibraryAccent } from './libraryTheme';
 import AlbumPreviewMenu from '../../shared/components/AlbumPreviewMenu';
+import ArtistPreviewMenu from '../../shared/components/ArtistPreviewMenu';
+import PlaylistPreviewMenu from '../../shared/components/PlaylistPreviewMenu';
 import EntityPreviewMenu, { hasNativePreviewMenu } from '../../shared/components/EntityPreviewMenu';
 import TabContentPlaceholder from '../../shared/components/TabContentPlaceholder';
 import TrackCard from '../../shared/components/TrackCard';
@@ -109,16 +111,17 @@ function LibrarySymbol({ name, fallback, size, color = libraryColors.secondaryTe
   );
 }
 
-function LibraryCollectionCard({ title, detail, cover, coverWidth, framed, symbol, fallback, accentColor, onPress }) {
+function LibraryCollectionCard({ title, detail, cover, coverWidth, artist, symbol, fallback, accentColor, onPress }) {
+  const Menu = artist ? ArtistPreviewMenu : EntityPreviewMenu;
   return (
-    <EntityPreviewMenu
-      preview={{ title, subtitle: detail, symbol }}
+    <Menu
+      {...(artist ? { artist } : { preview: { title, subtitle: detail, symbol } })}
       accessibilityRole="button"
       accessibilityLabel={detail ? `${title}, ${detail}` : title}
       activeOpacity={0.7}
       onPress={onPress}
     >
-      <View style={[styles.playlistCardCover, framed && styles.artistCoverFrame]}>
+      <View style={[styles.playlistCardCover, artist && styles.artistCoverFrame]}>
         {cover ? (
           <CoverImage source={cover} style={styles.playlistCardImage} previewWidth={coverWidth} />
         ) : (
@@ -127,7 +130,7 @@ function LibraryCollectionCard({ title, detail, cover, coverWidth, framed, symbo
       </View>
       <Text style={styles.playlistCardTitle} numberOfLines={2}>{title}</Text>
       {!!detail && <Text style={styles.playlistCardSubtitle} numberOfLines={2}>{detail}</Text>}
-    </EntityPreviewMenu>
+    </Menu>
   );
 }
 
@@ -579,12 +582,8 @@ export default function LibraryScreen({
 
   // ─── Playlist Card Render ────────────────────────────────────
   const renderPlaylistCard = (playlist) => (
-    <EntityPreviewMenu
-      preview={{
-        title: playlist.name,
-        subtitle: translate('trackCount', { count: playlist.track_count ?? 0 }),
-        symbol: 'music.note.list',
-      }}
+    <PlaylistPreviewMenu
+      playlist={playlist}
       actions={playlistActions.map(({ label, ...action }) => ({ ...action, title: translate(label) }))}
       onSelect={(action) => selectPlaylistAction(playlist, action)}
       accessibilityRole="button"
@@ -612,7 +611,7 @@ export default function LibraryScreen({
           count: translate('trackCount', { count: playlist.track_count ?? 0 }),
         })}
       </Text>
-    </EntityPreviewMenu>
+    </PlaylistPreviewMenu>
   );
 
   const sortActions = librarySortLabels.map((id, index) => ({
@@ -666,7 +665,7 @@ export default function LibraryScreen({
       return (
         <LibraryCollectionCard
           coverWidth={coverWidth}
-          framed
+          artist={item.entity}
           title={item.title}
           detail={translate('artist')}
           cover={item.entity.artwork_url}

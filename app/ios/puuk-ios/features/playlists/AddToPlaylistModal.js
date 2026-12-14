@@ -15,6 +15,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { authFetch, getAuthSessionGeneration } from '../../shared/api/api';
 import { getTrackId } from '../../shared/domain/trackAdapter';
+import PlaylistPreviewMenu from '../../shared/components/PlaylistPreviewMenu';
 
 export default function AddToPlaylistModal({ visible, track, onClose, onAdded, currentUser }) {
   const translate = useTranslation();
@@ -109,7 +110,11 @@ export default function AddToPlaylistModal({ visible, track, onClose, onAdded, c
               keyExtractor={(item) => item.id.toString()}
               contentContainerStyle={styles.list}
               renderItem={({ item }) => (
-                <TouchableOpacity
+                <PlaylistPreviewMenu
+                  playlist={item}
+                  previewArtwork={item.coverArt}
+                  actions={[{ id: 'add', title: translate('addToPlaylist'), image: 'plus' }]}
+                  onSelect={(action) => action === 'add' && handleAddToPlaylist(item)}
                   style={styles.playlistRow}
                   onPress={() => handleAddToPlaylist(item)}
                 >
@@ -120,7 +125,7 @@ export default function AddToPlaylistModal({ visible, track, onClose, onAdded, c
                     style={{ marginRight: 12 }}
                   />
                   <Text style={styles.playlistName}>{item.name}</Text>
-                </TouchableOpacity>
+                </PlaylistPreviewMenu>
               )}
               ListEmptyComponent={
                 <Text style={styles.emptyText}>{translate('noPlaylists')}</Text>

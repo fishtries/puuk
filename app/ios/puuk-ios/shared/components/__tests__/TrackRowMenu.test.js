@@ -57,7 +57,6 @@ it('preserves ordinary taps and suppresses playback when a hold opens the menu',
   const row = menu.findByType(TouchableOpacity);
   const touch = { nativeEvent: { identifier: 0, touches: [{ identifier: 0 }] } };
 
-  expect(menu.props.puukTrackMenu).toBe(true);
   expect(menu.props.shouldOpenOnLongPress).toBe(true);
   expect(menu.props.puukPreview).toEqual({
     title: 'Song',

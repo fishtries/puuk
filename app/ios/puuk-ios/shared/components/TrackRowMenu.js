@@ -4,7 +4,6 @@ import React, { createContext, useCallback, useContext, useMemo } from 'react';
 import { Platform, TouchableOpacity } from 'react-native';
 import EntityPreviewMenu, { hasNativePreviewMenu } from './EntityPreviewMenu';
 import {
-  formatTrackShareUrl,
   SHARE_LINKS_ENABLED,
   presentShareEntity,
 } from '../../utils/shareLinks';
@@ -116,16 +115,6 @@ export default function TrackRowMenu({
     };
   }, [enabled, track.title, track.artist, track.album, previewAlbumTitle, artists, translate]);
 
-  const dragUrl = useMemo(() => {
-    if (!enabled || !SHARE_LINKS_ENABLED) return undefined;
-    try {
-      return formatTrackShareUrl(track);
-    } catch {
-      // Some local tracks have no shareable catalog ID.
-      return undefined;
-    }
-  }, [enabled, SHARE_LINKS_ENABLED, track]);
-
   const fallbackHandler = handlers?.onOpenFallback;
   const openFallback = useMemo(() => {
     if (!enabled) return undefined;
@@ -159,13 +148,13 @@ export default function TrackRowMenu({
       actions={menuActions}
       preview={preview}
       previewArtwork={previewArtwork}
-      trackMenu
+      shareType="track"
+      shareEntity={track}
       accessibilityActionName="track_actions"
       accessibilityActionLabel={translate('trackOptions')}
       onOpenFallback={openFallback}
       onMenuVisibilityChange={onMenuVisibilityChange}
       onSelect={selectAction}
-      dragUrl={dragUrl}
     />
   );
 }

@@ -4,6 +4,7 @@ import Constants from 'expo-constants';
 import { MenuView } from '@react-native-menu/menu';
 import CoverImage from '../media/CoverImage';
 import { useTranslation } from '../localization/useLanguage';
+import { formatShareUrl, presentShareEntity, SHARE_LINKS_ENABLED } from '../../utils/shareLinks';
 
 export function hasNativePreviewMenu() {
   return (
@@ -26,8 +27,9 @@ const EntityPreviewMenu = React.memo(function EntityPreviewMenu({
   onPressIn,
   accessibilityActionLabel,
   accessibilityActionName = 'menu_actions',
-  trackMenu = false,
-  dragUrl,
+  openTitle,
+  shareType,
+  shareEntity,
   ...rowProps
 }) {
   const translate = useTranslation();
@@ -52,10 +54,22 @@ const EntityPreviewMenu = React.memo(function EntityPreviewMenu({
     [onOpenFallback, accessibilityActionName, accessibilityActionLabel, translate],
   );
 
-  const defaultActions = useMemo(
-    () => [{ id: 'open', title: translate('open'), image: 'arrow.up.right' }],
-    [translate],
-  );
+  const dragUrl = useMemo(() => {
+    if (!SHARE_LINKS_ENABLED || !shareType || !shareEntity) return undefined;
+    try {
+      return formatShareUrl(shareEntity, shareType);
+    } catch {
+      // Local and older catalog entries may have no canonical share ID.
+      return undefined;
+    }
+  }, [shareType, shareEntity]);
+
+  const menuActions = useMemo(() => {
+    if (actions) return actions;
+    const items = [{ id: 'open', title: openTitle ?? translate('open'), image: 'arrow.up.right' }];
+    if (dragUrl) items.push({ id: 'share', title: translate('share'), image: 'square.and.arrow.up' });
+    return items;
+  }, [actions, openTitle, translate, dragUrl]);
 
   const handleTouchStartCapture = useCallback(({ nativeEvent }) => {
     // Pressability can emit another press-in when the same finger slides back into the row.
@@ -75,9 +89,10 @@ const EntityPreviewMenu = React.memo(function EntityPreviewMenu({
   const handlePressAction = useCallback(
     ({ nativeEvent: { event } }) => {
       if (event === 'open') onPress?.();
+      else if (!actions && event === 'share' && dragUrl) presentShareEntity(dragUrl);
       else onSelect?.(event);
     },
-    [onPress, onSelect],
+    [onPress, onSelect, actions, dragUrl],
   );
 
   const handleRowPress = useCallback(
@@ -104,12 +119,11 @@ const EntityPreviewMenu = React.memo(function EntityPreviewMenu({
 
   return (
     <MenuView
-      actions={actions ?? defaultActions}
+      actions={menuActions}
       style={menuStyle}
       themeVariant="dark"
       shouldOpenOnLongPress
       puukPreview={preview}
-      puukTrackMenu={trackMenu}
       puukDragUrl={dragUrl}
       onTouchStartCapture={handleTouchStartCapture}
       onOpenMenu={handleOpenMenu}

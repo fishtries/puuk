@@ -18,6 +18,7 @@ import SearchTrackCard from './SearchTrackCard';
 import { useSearchHistory, findingKey } from './useSearchHistory';
 import { LinearGradient } from 'expo-linear-gradient';
 import AlbumPreviewMenu from '../../shared/components/AlbumPreviewMenu';
+import ArtistPreviewMenu from '../../shared/components/ArtistPreviewMenu';
 import CoverImage from '../../shared/media/CoverImage';
 import Animated, {
   FadeIn,
@@ -45,7 +46,9 @@ const historyExiting = FadeOut.duration(140);
 
 // ─── Artist Card ──────────────────────────────────────────────────────────
 const ArtistCard = ({ artist, onPress, index, accentColor, translate }) => (
-  <AnimatedTouchable
+  <ArtistPreviewMenu
+    artist={artist}
+    as={AnimatedTouchable}
     entering={FadeInRight.delay(index * 35).duration(300)}
     style={styles.artistCard}
     activeOpacity={0.7}
@@ -66,7 +69,7 @@ const ArtistCard = ({ artist, onPress, index, accentColor, translate }) => (
     <Text style={styles.artistName} numberOfLines={1} ellipsizeMode="tail">
       {musicLabel(artist.name, translate)}
     </Text>
-  </AnimatedTouchable>
+  </ArtistPreviewMenu>
 );
 
 // ─── Album Card ───────────────────────────────────────────────────────────
@@ -134,7 +137,7 @@ function SearchEntity({ type, item, featured, onPress, translate }) {
   return isAlbum ? (
     <AlbumPreviewMenu album={item} style={style} {...pressProps}>{contents}</AlbumPreviewMenu>
   ) : (
-    <TouchableOpacity style={style} {...pressProps}>{contents}</TouchableOpacity>
+    <ArtistPreviewMenu artist={item} style={style} {...pressProps}>{contents}</ArtistPreviewMenu>
   );
 }
 

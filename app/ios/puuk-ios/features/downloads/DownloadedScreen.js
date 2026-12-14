@@ -206,6 +206,8 @@ export default function DownloadedScreen({
           return (
             <View style={[s.card, s.cardHeader]}>
               <EntityPreviewMenu
+                shareType={isAlbum ? 'album' : undefined}
+                shareEntity={isAlbum ? { id: key.collectionId } : undefined}
                 accessibilityRole="button"
                 style={s.control}
                 accessibilityLabel={`${title}, ${progress.ready} / ${progress.total}`}

@@ -2,6 +2,7 @@ import React from 'react';
 import TestRenderer, { act } from 'react-test-renderer';
 import { FlatList, Keyboard, TextInput, TouchableOpacity, Text } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
+import ArtistPreviewMenu from '../../../shared/components/ArtistPreviewMenu';
 import TabContentPlaceholder from '../../../shared/components/TabContentPlaceholder';
 import SearchScreen from '../SearchScreen';
 import SearchTracksScreen from '../SearchTracksScreen';
@@ -571,6 +572,35 @@ describe('SearchScreen - Stage 8 Slice 4 track normalization & identity', () => 
 
     const trackCovers = renderer.root.findAllByType('CoverImage');
     expect(trackCovers).toHaveLength(1);
+  });
+
+  test('предпросмотр исполнителя есть в недавних находках, лучшем результате и горизонтальной ленте', async () => {
+    const artist = { id: 'art_echo', name: 'Echo' };
+    Storage.getItemAsync.mockResolvedValueOnce(JSON.stringify({ findings: [{ type: 'artist', item: artist }] }));
+    authFetch.mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({ artists: [artist, { id: 'art_echoes', name: 'Echoes' }] }),
+    });
+    let renderer;
+    await act(async () => {
+      renderer = TestRenderer.create(
+        <SearchHistoryProvider userId={1} serverUrl="https://puuk.app">
+          <SearchScreen navigation={mockNavigation} />
+        </SearchHistoryProvider>,
+      );
+    });
+    const input = renderer.root.findByType(TextInput);
+    const previews = () => renderer.root.findAllByType(ArtistPreviewMenu).map(node => node.props.artist.id);
+    act(() => {
+      input.props.onFocus();
+      input.props.onChangeText('Echo');
+    });
+    expect(previews()).toEqual(['art_echo']);
+    act(() => input.props.onBlur());
+    await act(async () => { jest.advanceTimersByTime(400); });
+    expect(previews()).toEqual(['art_echo', 'art_echoes']);
+    expect(mockNavigation.navigate).not.toHaveBeenCalled();
+    act(() => renderer.unmount());
   });
 
   test('переходит в ArtistDetail по stable artist_id вместо повторного поиска, сохраняя запрос и результаты', async () => {
