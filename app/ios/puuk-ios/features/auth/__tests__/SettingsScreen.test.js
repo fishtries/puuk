@@ -122,6 +122,23 @@ describe('SettingsScreen', () => {
     await updateSetting('accentColor', original);
   });
 
+  test('Appearance toggles accent colors for mix covers independently of lyrics', async () => {
+    const { accentMixCovers, smoothLyricScroll } = getSettings();
+    let screen;
+    try {
+      await act(async () => { screen = TestRenderer.create(<AppearanceScreen />); });
+      const toggle = () => screen.root.findByType(Switch).props;
+      expect(toggle().accessibilityLabel).toBe(t('accentMixCovers'));
+      expect(toggle().value).toBe(false);
+      await act(async () => toggle().onValueChange(true));
+      expect(toggle().value).toBe(true);
+      expect(getSettings()).toMatchObject({ accentMixCovers: true, smoothLyricScroll });
+    } finally {
+      await act(async () => screen?.unmount());
+      await updateSetting('accentMixCovers', accentMixCovers);
+    }
+  });
+
   test('Appearance shows the saved animation and switches between both choices', async () => {
     const previous = getSettings().smoothLyricScroll;
     await updateSetting('smoothLyricScroll', true);

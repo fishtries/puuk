@@ -15,6 +15,7 @@ export const DEFAULT_SETTINGS = {
   hapticsEnabled: true,
   soundCheck: true,
   smoothLyricScroll: false,
+  accentMixCovers: false,
   crossfade: false,
   genreMixEndMode: 'suggest',
   allowCellularDownloads: true,

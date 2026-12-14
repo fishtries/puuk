@@ -13,6 +13,7 @@ import { LinearGradient } from 'expo-linear-gradient';
 import Animated, { FadeInRight, useReducedMotion } from 'react-native-reanimated';
 import * as Haptics from 'expo-haptics';
 import { useTranslation } from '../../shared/localization/useLanguage';
+import { useMixCover } from '../../shared/media/mixCover';
 import { formatMixTitle } from '../../shared/localization/formatMixTitle';
 import EntityPreviewMenu from '../../shared/components/EntityPreviewMenu';
 import { fetchPersonalizedRecommendations } from '../../shared/api/recommendations';
@@ -56,87 +57,45 @@ function areCuratedSectionsEqual(prev, next) {
   return true;
 }
 
-const CURATED_ARTWORK_FALLBACKS = [
-  require('../../assets/your-mix/your-still.jpg'),
-  require('../../assets/your-mix/pop-still.jpg'),
-  require('../../assets/your-mix/ambient-still.jpg'),
-  require('../../assets/your-mix/electronic-still.jpg'),
-  require('../../assets/your-mix/hiphop-still.jpg'),
-  require('../../assets/your-mix/latin-still.jpg'),
-];
-
+// Match subgenres before their broader families (cloud rap before rap, etc.).
 const GENRE_ARTWORK_RULES = [
-  {
-    match: /(ambient|chill|downtempo|drone|new age|lofi|lo-fi|meditat)/i,
-    art: require('../../assets/your-mix/ambient-still.jpg'),
-  },
-  {
-    match: /(electronic|techno|house|trance|idm|drum|dnb|break|synth|electro|dubstep|club|dance|garage|ukg|jungle)/i,
-    art: require('../../assets/your-mix/electronic-still.jpg'),
-  },
-  {
-    match: /(hip[\s-]?hop|rap|trap|drill|grime|boom bap|phonk)/i,
-    art: require('../../assets/your-mix/hiphop-still.jpg'),
-  },
-  {
-    match: /(pop|dream|hyperpop|shoegaze)/i,
-    art: require('../../assets/your-mix/pop-still.jpg'),
-  },
-  {
-    match: /(latin|reggaeton|salsa|bossa|afrobeat)/i,
-    art: require('../../assets/your-mix/latin-still.jpg'),
-  },
-  {
-    match: /(rock|metal|punk|grunge|alternative|indie|post-punk)/i,
-    art: require('../../assets/genre-mixes/rock-still.jpg'),
-  },
-  {
-    match: /(folk|country|acoustic|americana|singer)/i,
-    art: require('../../assets/genre-mixes/folk-country-still.jpg'),
-  },
-  {
-    match: /(funk|disco|boogie|nu-disco)/i,
-    art: require('../../assets/genre-mixes/funk-disco-still.jpg'),
-  },
-  {
-    match: /(r&b|rnb|soul|neo-soul|gospel)/i,
-    art: require('../../assets/genre-mixes/rnb-soul-still.jpg'),
-  },
-  {
-    match: /(jazz|fusion|bebop|blues|swing)/i,
-    art: require('../../assets/genre-mixes/jazz-still.jpg'),
-  },
-  {
-    match: /(reggae|dub|ska|dancehall)/i,
-    art: require('../../assets/genre-mixes/reggae-still.jpg'),
-  },
-  {
-    match: /(soundtrack|score|classical|orchestral|cinematic|stage|screen)/i,
-    art: require('../../assets/genre-mixes/soundtracks-still.jpg'),
-  },
+  ['cloud-rap', /cloud[ -]?rap/i],
+  ['trap', /trap/i],
+  ['breakbeat', /break/i],
+  ['liquid-dnb', /liquid/i],
+  ['jungle', /jungle|джангл/i],
+  ['drum-and-bass', /drum|d[ -]?n[ -]?b|d&b/i],
+  ['techno', /techno/i],
+  ['shoegaze', /shoegaze/i],
+  ['hyperpop', /hyper[ -]?pop/i],
+  ['ambient', /ambient|chill|downtempo|drone|new age|lo-?fi|meditat/i],
+  ['electronic', /electro|house|trance|idm|synth|dubstep|club|dance(?!hall)|garage|ukg/i],
+  ['hip-hop', /hip[ -]?hop|rap|drill|grime|boom bap|phonk/i],
+  ['pop', /pop|dream/i],
+  ['latin', /latin|reggaeton|salsa|bossa|afrobeat/i],
+  ['rock', /rock|metal|punk|grunge|alternative|indie/i],
+  ['folk-country', /folk|country|acoustic|americana|singer/i],
+  ['funk-disco', /funk|disco|boogie/i],
+  ['rnb-soul', /r&b|rnb|soul|gospel/i],
+  ['jazz', /jazz|fusion|bebop|blues|swing/i],
+  ['reggae', /reggae|dub|ska|dancehall/i],
+  ['soundtracks', /soundtrack|score|classical|orchestral|cinematic|stage|screen/i],
 ];
 
-/**
- * Picks an abstract aurora/mood artwork for a curated mix card, avoiding
- * identical artwork on adjacent cards when a fallback is needed.
- */
 export function selectCuratedArtwork(sections) {
   if (!Array.isArray(sections)) return [];
+  const matches = sections.map(section => {
+    const label = section?.genre?.trim() || section?.title || '';
+    return GENRE_ARTWORK_RULES.find(([, pattern]) => pattern.test(label))?.[0];
+  });
+  // An unknown genre must not take the artwork of a later exact match.
+  const available = GENRE_ARTWORK_RULES.map(([key]) => key).filter(key => !matches.includes(key));
   const used = new Set();
-  return sections.map((section, index) => {
-    const label = `${section?.genre || ''} ${section?.title || ''}`.trim();
-    const matched = label
-      ? GENRE_ARTWORK_RULES.find((rule) => rule.match.test(label))?.art
-      : null;
-    if (matched && !used.has(matched)) {
-      used.add(matched);
-      return matched;
-    }
-    const unused = CURATED_ARTWORK_FALLBACKS.find((art) => !used.has(art));
-    const chosen =
-      unused ?? CURATED_ARTWORK_FALLBACKS[index % CURATED_ARTWORK_FALLBACKS.length];
-    used.add(chosen);
-    return chosen;
+  return matches.map((key, index) => {
+    const choice = key && !used.has(key) ? key
+      : available.shift() ?? GENRE_ARTWORK_RULES[index % GENRE_ARTWORK_RULES.length][0];
+    used.add(choice);
+    return choice;
   });
 }
 
@@ -152,6 +111,7 @@ export const CuratedMixCard = React.memo(function CuratedMixCard({
   onPlayPress,
 }) {
   const translate = useTranslation();
+  const cover = useMixCover(artwork);
   const title = formatMixTitle(section, translate).toLowerCase();
   const subtitle = translate('homePersonalizedMix');
   const trackCount = section.tracks?.length || 0;
@@ -212,7 +172,7 @@ export const CuratedMixCard = React.memo(function CuratedMixCard({
       <View style={styles.coverWrapper}>
         <Image
           accessible={false}
-          source={artwork}
+          source={cover}
           resizeMode="cover"
           style={styles.coverImage}
           testID={`curated-mix-artwork-${section.id || index}`}
@@ -397,8 +357,7 @@ const CuratedForYouSection = React.memo(function CuratedForYouSection({
           playlistId: section.id,
           playlistName: mixTitle,
           tracks: section.tracks,
-          genreMix: { genre: section.genre, title: section.title },
-          coverArt: artwork,
+          genreMix: { genre: section.genre, title: section.title, coverKey: artwork },
           isReadOnly: true,
         });
       } else if (onPlayTrackList && section.tracks?.length > 0) {

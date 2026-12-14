@@ -1,5 +1,6 @@
 import React from 'react';
 import TestRenderer, { act } from 'react-test-renderer';
+import { getSettings, updateSetting } from '../../../shared/storage/settings';
 import { Text } from 'react-native';
 import CuratedForYouSection, { selectCuratedArtwork } from '../CuratedForYouSection';
 import PinnedShelfSection from '../PinnedShelfSection';
@@ -62,7 +63,40 @@ describe('CuratedForYouSection', () => {
     expect(renderer.toJSON()).toBeNull();
   });
 
-  test('assigns distinct abstract artwork to each curated card', () => {
+  test('reserves the specific artwork even when broad families or unknown genres come first', () => {
+    const genres = ['Experimental', 'Hip Hop', 'Cloud Rap', 'Trap', 'Breakbeat', 'Liquid DnB', 'D&B', 'Jungle', 'Hyperpop', 'Pop'];
+    const keys = selectCuratedArtwork(genres.map(genre => ({ genre })));
+    expect(new Set(keys).size).toBe(genres.length);
+    expect(keys.slice(1)).toEqual([
+      'hip-hop', 'cloud-rap', 'trap', 'breakbeat', 'liquid-dnb', 'drum-and-bass', 'jungle', 'hyperpop', 'pop',
+    ]);
+  });
+
+  test('mounted mix cards follow the switch and subsequent accent changes', async () => {
+    const { accentColor, accentMixCovers } = getSettings();
+    let screen;
+    try {
+      await act(async () => {
+        screen = TestRenderer.create(<CuratedForYouSection sections={mockSections} />);
+      });
+      const source = () => screen.root.findByProps({ testID: 'curated-mix-artwork-genre-ambient' }).props.source;
+      const original = require('../../../assets/curated/ambient.jpg');
+      expect(source()).toBe(original);
+      await act(async () => updateSetting('accentMixCovers', true));
+      const peach = source();
+      expect(peach.uri.startsWith('data:image/gif;base64,')).toBe(true);
+      await act(async () => updateSetting('accentColor', '#007AFF'));
+      expect(source().uri !== peach.uri).toBe(true);
+      await act(async () => updateSetting('accentMixCovers', false));
+      expect(source()).toBe(original);
+    } finally {
+      await act(async () => screen?.unmount());
+      await updateSetting('accentColor', accentColor);
+      await updateSetting('accentMixCovers', accentMixCovers);
+    }
+  });
+
+  test('assigns distinct artwork to each curated card', () => {
     const arts = selectCuratedArtwork(mockSections);
     expect(arts).toHaveLength(3);
     expect(new Set(arts).size).toBe(3);
@@ -105,6 +139,7 @@ describe('CuratedForYouSection', () => {
       'Playlist',
       expect.objectContaining({
         playlistId: 'genre-ambient',
+        genreMix: expect.objectContaining({ coverKey: 'ambient' }),
         tracks: mockSections[0].tracks,
         isReadOnly: true,
       }),

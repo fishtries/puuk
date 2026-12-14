@@ -1,11 +1,12 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
-  AccessibilityInfo, Animated, AppState, Easing, StyleSheet, Text,
+  AccessibilityInfo, Animated, AppState, Easing, Image, StyleSheet, Switch, Text,
   TouchableOpacity, useWindowDimensions, View,
 } from 'react-native';
 import convert from 'color-convert';
 import { getWaveSpring } from '../../components/fullplayer/lyrics/lyricDepth';
 import { linerProgress } from '../../components/fullplayer/lyrics/linerMotion';
+import { mixCoverSource } from '../../shared/media/mixCover';
 import { DEFAULT_SETTINGS, t, updateSetting } from '../../shared/storage/settings';
 import { SettingsPage, usePageSettings } from './SettingsPage';
 import settingsStyles from './settingsStyles';
@@ -109,7 +110,7 @@ function labelColor(accent) {
 }
 
 export default function AppearanceScreen({ navigation }) {
-  const { language: lang, smoothLyricScroll, accentColor } = usePageSettings();
+  const { language: lang, smoothLyricScroll, accentColor, accentMixCovers } = usePageSettings();
   const accent = accentColor || DEFAULT_SETTINGS.accentColor;
   const [clocks] = useState(() => OPTIONS.map(() => new Animated.Value(0)));
   const { width, fontScale } = useWindowDimensions();
@@ -213,11 +214,41 @@ export default function AppearanceScreen({ navigation }) {
       <Text style={[settingsStyles.hintText, styles.summary]}>
         {t(OPTIONS[smoothLyricScroll === true ? 1 : 0].description, lang)}
       </Text>
+      <View style={[settingsStyles.groupCard, styles.mixGroup]}>
+        <View style={settingsStyles.rowItem}>
+          <Text style={settingsStyles.rowLabel}>{t('accentMixCovers', lang)}</Text>
+          <Switch
+            accessibilityLabel={t('accentMixCovers', lang)}
+            accessibilityHint={t('accentMixCoversHint', lang)}
+            value={accentMixCovers === true}
+            onValueChange={value => updateSetting('accentMixCovers', value)}
+            trackColor={{ false: '#39393d', true: accent }}
+            thumbColor="#fff"
+            ios_backgroundColor="#39393d"
+          />
+        </View>
+        <View style={styles.mixPreview}>
+          {['cloud-rap', 'trap', 'breakbeat'].map(key => (
+            <Image
+              key={key}
+              accessible={false}
+              style={styles.mixCover}
+              source={mixCoverSource(key, accentMixCovers === true ? accent : null)}
+            />
+          ))}
+        </View>
+      </View>
+      <Text style={[settingsStyles.hintText, styles.summary]}>
+        {t('accentMixCoversHint', lang)}
+      </Text>
     </SettingsPage>
   );
 }
 
 const styles = StyleSheet.create({
+  mixGroup: { marginTop: 16, marginBottom: 8 },
+  mixPreview: { flexDirection: 'row', gap: 10, paddingBottom: 14 },
+  mixCover: { flex: 1, aspectRatio: 1, borderRadius: 12, maxWidth: 120 },
   options: { flexDirection: 'row', borderRadius: 23, padding: 14, marginBottom: 8 },
   stacked: { flexDirection: 'column' },
   option: { flex: 1, alignItems: 'center', paddingVertical: 9, paddingHorizontal: 4, gap: 10 },
