@@ -94,8 +94,14 @@ describe('patch-react-native-menu', () => {
     expect(trackMenu).toContain('[_source addInteraction:_dragInteraction]');
     expect(trackMenu).toContain('PuukPreviewMaxWidth = 360');
     expect(trackMenu).toContain('PuukPreviewHorizontalInset = 16');
+    expect(trackMenu).toContain('previewProvider:nil');
+    expect(trackMenu).toContain('highlightPreviewForItemWithIdentifier:');
+    expect(trackMenu).toContain('[window insertSubview:snapshot atIndex:0]');
+    expect(trackMenu).toContain('[[UITargetedPreview alloc] initWithView:snapshot');
+    expect(trackMenu).toContain('[snapshot removeFromSuperview]');
     expect(trackMenu).toContain('dismissalPreviewForItemWithIdentifier:');
     expect(trackMenu).toContain('previewForCancellingItem:');
+    expect(trackMenu).toContain('previewCenterForSize:defaultPreview.size');
     expect(trackMenu).toContain('rowCenterInWindow:');
     expect(trackMenu).not.toContain('_dragInteraction.enabled = NO');
     expect(trackMenu).not.toContain('UITableView');

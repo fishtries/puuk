@@ -18,30 +18,43 @@ final class MenuGestureTests: XCTestCase {
         continueAfterFailure = false
     }
 
-    func testOpenMenuShowsTrackPreview() throws {
-        app.launch()
-        track.press(forDuration: 0.9)
-        XCTAssertTrue(action("Share").waitForExistence(timeout: 4))
-
-        // These strings appear only inside the presented preview. Check pixels so
-        // an empty card with populated accessibility labels cannot pass.
+    private func visibleText() throws -> String {
         let screenshot = try XCTUnwrap(app.screenshot().image.cgImage)
         let request = VNRecognizeTextRequest()
         request.recognitionLanguages = ["en-US"]
         try VNImageRequestHandler(cgImage: screenshot, options: [:]).perform([request])
-        let text = (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }.joined(separator: " ")
+        return (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }.joined(separator: " ")
+    }
+
+    private func checkPreview() throws {
+        app.launch()
+        track.press(forDuration: 0.9)
+        XCTAssertTrue(action("Share").waitForExistence(timeout: 4))
+
+        // Check the settled menu pixels, not the lift or the source's AX labels.
+        let text = try visibleText()
         XCTAssertTrue(text.contains("Singer"), text)
         XCTAssertTrue(text.contains("Album name"), text)
-
-        let measuredWidth = try XCTUnwrap(Double(app.staticTexts["preview-width"].label))
-        let expectedMaxWidth = min(360.0, Double(app.frame.width) - 32.0)
-        XCTAssertGreaterThan(measuredWidth, 200)
-        XCTAssertLessThanOrEqual(measuredWidth, expectedMaxWidth + 0.5)
 
         app.coordinate(withNormalizedOffset: CGVector(dx: 0.95, dy: 0.09)).tap()
         let dismissed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: action("Share"))
         XCTAssertEqual(XCTWaiter.wait(for: [dismissed], timeout: 3), .completed)
         XCTAssertEqual(app.staticTexts["closed"].label, "1")
+        XCTAssertFalse(try visibleText().contains("Singer"))
+
+        // The modal menu can hide the fixture's counters from accessibility.
+        let measuredWidth = try XCTUnwrap(Double(app.staticTexts["preview-width"].label))
+        let expectedWidth = min(360.0, Double(app.frame.width) - 32.0)
+        XCTAssertEqual(measuredWidth, expectedWidth, accuracy: 0.5)
+    }
+
+    func testOpenMenuShowsTrackPreview() throws {
+        try checkPreview()
+    }
+
+    func testPreviewDoesNotDependOnDragInteraction() throws {
+        app.launchArguments = ["-noLink"]
+        try checkPreview()
     }
 
     // Measure the command in a separate presentation, then replay from the row
@@ -73,12 +86,30 @@ final class MenuGestureTests: XCTestCase {
 
     func testHoldAndSlideUpFromBottomRow() {
         app.launchArguments = ["-bottomRow"]
-        selectVertically("Share", from: 0.2)
+        // On a 430 pt iPhone the centered menu starts at x=90, while
+        // the fixture row ends before the drop field on the right.
+        selectVertically("Share", from: 0.3)
     }
 
     func testUnshareableTrackUsesSameSelectionGesture() {
         app.launchArguments = ["-noLink"]
         selectVertically("Artist", from: 0.5)
+    }
+
+    func testCancelledDragClosesOnceAndAllowsAnotherHold() throws {
+        app.launch()
+        let source = track.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+        // Leave the row sideways, below the text field and outside the menu.
+        let emptySpace = app.coordinate(withNormalizedOffset: CGVector(dx: 0.97, dy: 0.44))
+        source.press(forDuration: 0.9, thenDragTo: emptySpace, withVelocity: .slow, thenHoldForDuration: 0.4)
+        let closed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label == '1'"),
+                                              object: app.staticTexts["closed"])
+        XCTAssertEqual(XCTWaiter.wait(for: [closed], timeout: 4), .completed)
+        XCTAssertEqual(app.staticTexts["opened"].label, "1")
+        XCTAssertEqual(app.staticTexts["result"].label, "Ready")
+        source.press(forDuration: 0.9)
+        XCTAssertTrue(action("Share").waitForExistence(timeout: 4))
+        XCTAssertTrue(try visibleText().contains("Singer"))
     }
 
     func testDragSidewaysToInsertLinkWithOpeningTouch() {

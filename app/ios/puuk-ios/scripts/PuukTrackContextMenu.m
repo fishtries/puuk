@@ -1,8 +1,7 @@
 #import "PuukTrackContextMenu.h"
 #import <objc/runtime.h>
 
-// A menu configuration or drag item owns its lift for the duration of the gesture.
-// Either interaction can ask for it first.
+// Either interaction can request the artwork first. Render once per gesture.
 static char PuukLiftKey;
 static const CGFloat PuukPreviewMaxWidth = 360;
 static const CGFloat PuukPreviewHorizontalInset = 16;
@@ -18,6 +17,7 @@ static const CGFloat PuukRowCornerRadius = 12;
     UIDragInteraction *_dragInteraction;
     __weak UIContextMenuConfiguration *_configuration;
     __weak UIDragItem *_dragItem;
+    __weak UIImageView *_menuSnapshot;
     UIViewController *(^_preview)(CGFloat);
     void (^_opened)(void);
     void (^_closed)(void);
@@ -39,6 +39,11 @@ static const CGFloat PuukRowCornerRadius = 12;
         [source addInteraction:_menuInteraction];
     }
     return self;
+}
+
+- (void)dealloc
+{
+    [_menuSnapshot removeFromSuperview];
 }
 
 - (void)setDragURL:(NSURL *)url
@@ -78,6 +83,8 @@ static const CGFloat PuukRowCornerRadius = 12;
 
 - (void)menuDidClose
 {
+    [_menuSnapshot removeFromSuperview];
+    _menuSnapshot = nil;
     if (_visible) {
         _visible = NO;
         _closed();
@@ -89,6 +96,23 @@ static const CGFloat PuukRowCornerRadius = 12;
     UIView *source = _source;
     return [source convertPoint:CGPointMake(CGRectGetMidX(source.bounds), CGRectGetMidY(source.bounds))
                          toView:window];
+}
+
+- (CGPoint)previewCenterForSize:(CGSize)size anchorX:(CGFloat)anchorX inWindow:(UIWindow *)window
+{
+    CGRect safe = UIEdgeInsetsInsetRect(window.bounds, window.safeAreaInsets);
+    CGPoint rowCenter = [self rowCenterInWindow:window];
+    CGFloat halfWidth = size.width / 2;
+    CGFloat halfHeight = size.height / 2;
+    CGFloat minX = CGRectGetMinX(safe) + PuukPreviewHorizontalInset + halfWidth;
+    CGFloat maxX = CGRectGetMaxX(safe) - PuukPreviewHorizontalInset - halfWidth;
+    CGFloat centerX = (window.traitCollection.horizontalSizeClass == UIUserInterfaceSizeClassCompact || minX > maxX)
+        ? CGRectGetMidX(safe)
+        : MAX(minX, MIN(anchorX, maxX));
+    CGFloat minY = CGRectGetMinY(safe) + halfHeight;
+    CGFloat maxY = CGRectGetMaxY(safe) - halfHeight;
+    CGFloat centerY = (minY <= maxY) ? MAX(minY, MIN(rowCenter.y, maxY)) : CGRectGetMidY(safe);
+    return CGPointMake(centerX, centerY);
 }
 
 - (UITargetedPreview *)sourceDismissalPreview
@@ -134,27 +158,13 @@ static const CGFloat PuukRowCornerRadius = 12;
     snapshot.backgroundColor = UIColor.clearColor;
     snapshot.opaque = NO;
 
-    CGPoint rowCenter = [self rowCenterInWindow:window];
-    CGFloat halfWidth = CGRectGetWidth(card.bounds) / 2;
-    CGFloat halfHeight = CGRectGetHeight(card.bounds) / 2;
-    CGFloat minX = CGRectGetMinX(safe) + PuukPreviewHorizontalInset + halfWidth;
-    CGFloat maxX = CGRectGetMaxX(safe) - PuukPreviewHorizontalInset - halfWidth;
-    CGFloat centerX;
-    if (window.traitCollection.horizontalSizeClass == UIUserInterfaceSizeClassCompact || minX > maxX) {
-        centerX = CGRectGetMidX(safe);
-    } else {
-        CGPoint touch = [source convertPoint:point toView:window];
-        centerX = MAX(minX, MIN(touch.x, maxX));
-    }
-    CGFloat minY = CGRectGetMinY(safe) + halfHeight;
-    CGFloat maxY = CGRectGetMaxY(safe) - halfHeight;
-    CGFloat centerY = (minY <= maxY) ? MAX(minY, MIN(rowCenter.y, maxY)) : CGRectGetMidY(safe);
+    CGPoint touch = [source convertPoint:point toView:window];
+    CGPoint center = [self previewCenterForSize:card.bounds.size anchorX:touch.x inWindow:window];
 
     UIDragPreviewParameters *parameters = [UIDragPreviewParameters new];
     parameters.backgroundColor = UIColor.clearColor;
     parameters.visiblePath = [UIBezierPath bezierPathWithRoundedRect:card.bounds cornerRadius:card.layer.cornerRadius];
-    UIDragPreviewTarget *target = [[UIDragPreviewTarget alloc] initWithContainer:window
-                                                                          center:CGPointMake(centerX, centerY)];
+    UIDragPreviewTarget *target = [[UIDragPreviewTarget alloc] initWithContainer:window center:center];
     return [[UITargetedDragPreview alloc] initWithView:snapshot parameters:parameters target:target];
 }
 
@@ -163,6 +173,8 @@ static const CGFloat PuukRowCornerRadius = 12;
 {
     UIMenu *menu = _button.menu;
     if (!menu.children.count) return nil;
+    // A content controller makes vertical movement pan the preview instead
+    // of tracking commands with the opening touch.
     UIContextMenuConfiguration *configuration = [UIContextMenuConfiguration configurationWithIdentifier:_dragURL
         previewProvider:nil actionProvider:^UIMenu *(NSArray<UIMenuElement *> *suggestedActions) { return menu; }];
     UIDragItem *item = _dragItem;
@@ -176,7 +188,20 @@ static const CGFloat PuukRowCornerRadius = 12;
                                 configuration:(UIContextMenuConfiguration *)configuration
         highlightPreviewForItemWithIdentifier:(id<NSCopying>)identifier
 {
-    return objc_getAssociatedObject(configuration, &PuukLiftKey);
+    UITargetedDragPreview *lift = objc_getAssociatedObject(configuration, &PuukLiftKey);
+    UIWindow *window = _source.window;
+    if (!window || lift.target.container != window || configuration != _configuration) return nil;
+
+    // On iOS 27 the detached drag image disappears while the menu is open.
+    // Give UIKit a live, independent highlight source behind the app content.
+    // Only the pixels are shared: the drag can move without hiding the menu view.
+    UIImageView *snapshot = [[UIImageView alloc] initWithImage:((UIImageView *)lift.view).image];
+    snapshot.center = lift.target.center;
+    snapshot.accessibilityElementsHidden = YES;
+    [_menuSnapshot removeFromSuperview];
+    [window insertSubview:snapshot atIndex:0];
+    _menuSnapshot = snapshot;
+    return [[UITargetedPreview alloc] initWithView:snapshot parameters:lift.parameters];
 }
 
 - (UITargetedPreview *)contextMenuInteraction:(UIContextMenuInteraction *)interaction
@@ -202,6 +227,13 @@ static const CGFloat PuukRowCornerRadius = 12;
 {
     if (configuration != _configuration) return;
     _configuration = nil;
+    UIImageView *snapshot = _menuSnapshot;
+    _menuSnapshot = nil;
+    if (animator) {
+        [animator addCompletion:^{ [snapshot removeFromSuperview]; }];
+    } else {
+        [snapshot removeFromSuperview];
+    }
     if (!_dragging) [self menuDidClose];
 }
 
@@ -233,10 +265,12 @@ static const CGFloat PuukRowCornerRadius = 12;
 {
     UIView *source = _source;
     UIWindow *window = source.window;
-    if (!source || !window || CGRectIsEmpty(source.bounds)) return nil;
+    if (interaction != _dragInteraction || ![item.localObject isEqual:_dragURL] ||
+        !window || source.hidden || source.alpha < 0.01 || CGRectIsEmpty(source.bounds)) return nil;
     CGPoint rowCenter = [self rowCenterInWindow:window];
     if (!CGRectContainsPoint(window.bounds, rowCenter)) return nil;
-    UIDragPreviewTarget *target = [[UIDragPreviewTarget alloc] initWithContainer:window center:rowCenter];
+    CGPoint center = [self previewCenterForSize:defaultPreview.size anchorX:rowCenter.x inWindow:window];
+    UIDragPreviewTarget *target = [[UIDragPreviewTarget alloc] initWithContainer:window center:center];
     return [defaultPreview retargetedPreviewWithTarget:target];
 }
 

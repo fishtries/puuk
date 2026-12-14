@@ -38,12 +38,15 @@ async function touch(actions) {
 }
 const down = { type: 'pointerDown', button: 0 };
 const up = { type: 'pointerUp', button: 0 };
-const hold = { type: 'pause', duration: 1200 };
 
 try {
   const row = await request('GET', await element('accessibility id', 'track-row') + '/rect');
   const x = Math.round(row.x + row.width / 2);
-  const start = move(x, row.y + row.height / 2);
+  const y = row.y + row.height / 2;
+  const start = move(x, y);
+  // Give XCTest a stationary point. A pause alone can be interpolated
+  // into the first move and scroll the list before the long press fires.
+  const hold = move(x, y, 1200);
   await touch([start, down, hold, up]);
 
   const destinations = {};
