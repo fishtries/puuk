@@ -64,6 +64,19 @@ try {
   assert.equal(await request('GET', result + '/attribute/value'), '1');
   const opened = await element('accessibility id', 'opened');
   assert.equal(await request('GET', opened + '/attribute/label'), '2');
+
+  // Start the next hold without waiting for the cancelled drag to settle.
+  const screen = await request('GET', session + '/window/rect');
+  const outside = move(screen.width * 0.97, screen.height * 0.44, 600);
+  await touch([start, down, hold, outside, { ...outside, duration: 400 }, up]);
+  await touch([start, down, hold, destinations.Artist, destinations.Share, destinations.Edit, up]);
+  assert.equal(await request('GET', result + '/attribute/label'), 'Edit');
+  assert.equal(await request('GET', result + '/attribute/value'), '2');
+  const closed = await element('accessibility id', 'closed');
+  assert.equal(
+    await request('GET', opened + '/attribute/label'),
+    await request('GET', closed + '/attribute/label'),
+  );
 } finally {
   await request('DELETE', session);
 }

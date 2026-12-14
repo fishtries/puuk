@@ -106,4 +106,17 @@ describe('patch-react-native-menu', () => {
     expect(trackMenu).not.toContain('_dragInteraction.enabled = NO');
     expect(trackMenu).not.toContain('UITableView');
   });
+
+  test('keeps the track card out of the initial highlight until the menu opens', () => {
+    const source = fs.readFileSync(
+      path.join(rootDir, 'scripts', 'PuukTrackContextMenu.m'),
+      'utf8',
+    );
+    const highlight = source.split('highlightPreviewForItemWithIdentifier:')[1].split('\n}')[0];
+    const display = source.split('willDisplayMenuForConfiguration:')[1].split('\n}')[0];
+    expect(highlight).toContain('initWithFrame:lift.view.bounds');
+    expect(highlight).toContain('parameters.shadowPath = [UIBezierPath bezierPath]');
+    expect(highlight).not.toMatch(/initWithImage:|\.image\s*=/);
+    expect(display).toContain('_menuSnapshot.image = ((UIImageView *)lift.view).image');
+  });
 });

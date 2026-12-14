@@ -35,10 +35,17 @@ static const CGFloat PuukRowCornerRadius = 12;
         _preview = [preview copy];
         _opened = [opened copy];
         _closed = [closed copy];
-        _menuInteraction = [[UIContextMenuInteraction alloc] initWithDelegate:self];
-        [source addInteraction:_menuInteraction];
+        [self installMenuInteraction];
     }
     return self;
+}
+
+- (void)installMenuInteraction
+{
+    UIView *source = _source;
+    if (_menuInteraction) [source removeInteraction:_menuInteraction];
+    _menuInteraction = [[UIContextMenuInteraction alloc] initWithDelegate:self];
+    [source addInteraction:_menuInteraction];
 }
 
 - (void)dealloc
@@ -177,7 +184,7 @@ static const CGFloat PuukRowCornerRadius = 12;
     // of tracking commands with the opening touch.
     UIContextMenuConfiguration *configuration = [UIContextMenuConfiguration configurationWithIdentifier:_dragURL
         previewProvider:nil actionProvider:^UIMenu *(NSArray<UIMenuElement *> *suggestedActions) { return menu; }];
-    UIDragItem *item = _dragItem;
+    UIDragItem *item = _dragging ? nil : _dragItem;
     UITargetedPreview *lift = [item.localObject isEqual:_dragURL] ? objc_getAssociatedObject(item, &PuukLiftKey) : nil;
     objc_setAssociatedObject(configuration, &PuukLiftKey, lift ?: [self liftAtPoint:location], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     _configuration = configuration;
@@ -192,16 +199,18 @@ static const CGFloat PuukRowCornerRadius = 12;
     UIWindow *window = _source.window;
     if (!window || lift.target.container != window || configuration != _configuration) return nil;
 
-    // On iOS 27 the detached drag image disappears while the menu is open.
-    // Give UIKit a live, independent highlight source behind the app content.
-    // Only the pixels are shared: the drag can move without hiding the menu view.
-    UIImageView *snapshot = [[UIImageView alloc] initWithImage:((UIImageView *)lift.view).image];
+    // UIKit lifts the highlight before it commits to showing the menu. Reserve
+    // the card's frame now, but keep both the image and its shadow off the row.
+    // iOS 27 needs a live source independent of the detached drag preview.
+    UIImageView *snapshot = [[UIImageView alloc] initWithFrame:lift.view.bounds];
     snapshot.center = lift.target.center;
+    UIPreviewParameters *parameters = [lift.parameters copy];
+    parameters.shadowPath = [UIBezierPath bezierPath];
     snapshot.accessibilityElementsHidden = YES;
     [_menuSnapshot removeFromSuperview];
     [window insertSubview:snapshot atIndex:0];
     _menuSnapshot = snapshot;
-    return [[UITargetedPreview alloc] initWithView:snapshot parameters:lift.parameters];
+    return [[UITargetedPreview alloc] initWithView:snapshot parameters:parameters];
 }
 
 - (UITargetedPreview *)contextMenuInteraction:(UIContextMenuInteraction *)interaction
@@ -216,9 +225,13 @@ static const CGFloat PuukRowCornerRadius = 12;
    willDisplayMenuForConfiguration:(UIContextMenuConfiguration *)configuration
               animator:(id<UIContextMenuInteractionAnimating>)animator
 {
-    if (interaction != _menuInteraction) return;
-    _visible = YES;
-    _opened();
+    if (interaction != _menuInteraction || configuration != _configuration) return;
+    UITargetedDragPreview *lift = objc_getAssociatedObject(configuration, &PuukLiftKey);
+    _menuSnapshot.image = ((UIImageView *)lift.view).image;
+    if (!_visible) {
+        _visible = YES;
+        _opened();
+    }
 }
 
 - (void)contextMenuInteraction:(UIContextMenuInteraction *)interaction
@@ -234,7 +247,13 @@ static const CGFloat PuukRowCornerRadius = 12;
     } else {
         [snapshot removeFromSuperview];
     }
-    if (!_dragging) [self menuDidClose];
+    if (_dragging) {
+        // UIKit keeps the old interaction busy through the drag's return.
+        // A second hold needs its own highlight while the row stays locked.
+        [self installMenuInteraction];
+    } else {
+        [self menuDidClose];
+    }
 }
 
 - (NSArray<UIDragItem *> *)dragInteraction:(UIDragInteraction *)interaction
