@@ -154,7 +154,7 @@ describe('SyncHeaderIndicator component', () => {
     expect(titleText).toBeTruthy();
 
     const bodyText = texts.find((t) =>
-      String(t.props.children).includes('Puuk is temporarily unavailable (5xx)'),
+      String(t.props.children).includes('puuk is temporarily unavailable (5xx)'),
     );
     expect(bodyText).toBeTruthy();
     // Не утверждает, что у телефона нет интернета!

@@ -37,7 +37,7 @@ const MiniPlayerBar = ({
 }) => {
   const translate = useTranslation();
   const styles = propStyles || defaultStyles;
-  const title = musicLabel(displayTitle || currentTrack?.title, translate) || 'Puuk';
+  const title = musicLabel(displayTitle || currentTrack?.title, translate) || 'puuk';
   const artist = musicLabel(currentTrack?.artist, translate) || translate('selectTrack');
   const trackIsLiked =
     isLiked !== undefined ? isLiked : !!currentTrack?.is_liked;

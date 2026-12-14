@@ -99,7 +99,7 @@ test('track draft survives delayed load and credits save', async () => {
   setTrackArtists.mockResolvedValue({ id: 't', artists: [{ id: 'a', name: 'A' }], artists_revision: 2, artist: 'A' });
   await act(async () => tree.root.findByProps({ accessibilityLabel: 'Edit artists' }).props.onPress());
   await act(async () => tree.root.findByType(Modal).props.onShow());
-  await press(tree.root, 'Save artist credits to Puuk');
+  await press(tree.root, 'Save artist credits to puuk');
   await act(async () => { request.resolve({ ok: true, json: async () => ({ title: 'Server', lyrics: 'Server lyrics' }) }); await request.promise; });
   expect(tree.root.findByProps({ placeholder: 'Track title' }).props.value).toBe('Draft title');
   await press(tree.root, 'Lyrics');
@@ -114,7 +114,7 @@ test('album draft cover and title survive delayed load and credits save', async 
   setAlbumArtists.mockResolvedValue({ album: { artists: [{ id: 'a', name: 'A' }], artists_revision: 2 }, tracks: [] });
   await act(async () => tree.root.findByProps({ accessibilityLabel: 'Edit artists' }).props.onPress());
   await act(async () => tree.root.findByType(Modal).props.onShow());
-  await press(tree.root, 'Save artist credits to Puuk');
+  await press(tree.root, 'Save artist credits to puuk');
   await act(async () => { request.resolve({ ok: true, json: async () => ({ album: { title: 'Server', coverArt: 'server-cover' } }) }); await request.promise; });
   expect(tree.root.findByProps({ placeholder: 'Album title' }).props.value).toBe('Draft album');
   await press(tree.root, 'Save album'); const body = authFetch.mock.calls.find(([, options]) => options?.method === 'PATCH')[1].body;
@@ -131,9 +131,9 @@ test.each([
   await change(tree.root, placeholder, 'Unsaved');
   await act(async () => tree.root.findByProps({ accessibilityLabel: 'Edit artists' }).props.onPress());
   await act(async () => tree.root.findByType(Modal).props.onShow());
-  await press(tree.root, 'Save artist credits to Puuk');
+  await press(tree.root, 'Save artist credits to puuk');
   await press(tree.root, 'Refresh credits and keep editing');
-  await press(tree.root, 'Save artist credits to Puuk');
+  await press(tree.root, 'Save artist credits to puuk');
   await press(tree.root, 'Cancel');
   expect(tree.root.findByProps({ placeholder }).props.value).toBe('Unsaved');
 });

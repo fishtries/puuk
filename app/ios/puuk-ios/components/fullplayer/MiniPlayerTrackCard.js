@@ -29,7 +29,7 @@ const MiniPlayerTrackCard = ({ track, title, artist, width, style, styles }) => 
       <CoverImage source={track?.coverArt} style={styles.miniPlayerImage} />
       <View style={styles.miniPlayerInfo}>
         <Text style={styles.miniPlayerTitle} numberOfLines={1}>
-          {musicLabel(title || track?.title, translate) || 'Puuk'}
+          {musicLabel(title || track?.title, translate) || 'puuk'}
         </Text>
         <Text style={styles.miniPlayerArtist} numberOfLines={1}>
           {musicLabel(artist || track?.artist, translate) || translate('selectTrack')}

@@ -114,7 +114,7 @@ test('places the popover below a button near the top of the screen', async () =>
   });
   expect(
     renderer.root.findAllByProps({
-      children: 'Reverb requires a newer build of Puuk.',
+      children: 'Reverb requires a newer build of puuk.',
     }).length,
   ).toBeGreaterThan(0);
   const panel = renderer.root.findByProps({ accessibilityViewIsModal: true });

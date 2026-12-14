@@ -1051,7 +1051,7 @@ const FullPlayerModal = ({
 
   const fallbackTrack = useMemo(
     () => ({
-      title: 'Puuk',
+      title: 'puuk',
       artist: translate('selectTrack'),
       coverArt: null,
     }),
@@ -1063,7 +1063,7 @@ const FullPlayerModal = ({
   const getTrackDetails = (track) => {
     if (!track) return { displayTitle: '', displayArtist: '' };
     return {
-      displayTitle: musicLabel(track.title, translate) || 'Puuk',
+      displayTitle: musicLabel(track.title, translate) || 'puuk',
       displayArtist:
         Array.isArray(track.artists) && track.artists.length
           ? track.artists.map((artist) => artist.name).join(', ')

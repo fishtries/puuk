@@ -1,6 +1,6 @@
 {
   "expo": {
-    "name": "Puuk",
+    "name": "puuk",
     "slug": "puuk",
     "scheme": "puuk",
     "version": "1.0.0",
@@ -10,12 +10,12 @@
     "locales": {
       "en": {
         "ios": {
-          "NSPhotoLibraryUsageDescription": "Puuk uses your photo library so you can choose artwork for tracks, albums and artists."
+          "NSPhotoLibraryUsageDescription": "puuk uses your photo library so you can choose artwork for tracks, albums and artists."
         }
       },
       "ru": {
         "ios": {
-          "NSPhotoLibraryUsageDescription": "Puuk использует медиатеку, чтобы вы могли выбирать обложки треков, альбомов и исполнителей."
+          "NSPhotoLibraryUsageDescription": "puuk использует медиатеку, чтобы вы могли выбирать обложки треков, альбомов и исполнителей."
         }
       }
     },
@@ -33,7 +33,7 @@
         "NSAppTransportSecurity": {
           "NSAllowsArbitraryLoads": false
         },
-        "NSPhotoLibraryUsageDescription": "Puuk uses your photo library so you can choose artwork for tracks, albums and artists."
+        "NSPhotoLibraryUsageDescription": "puuk uses your photo library so you can choose artwork for tracks, albums and artists."
       }
     },
     "android": {
@@ -66,7 +66,7 @@
       [
         "expo-image-picker",
         {
-          "photosPermission": "Puuk uses your photo library so you can choose artwork for tracks, albums and artists."
+          "photosPermission": "puuk uses your photo library so you can choose artwork for tracks, albums and artists."
         }
       ]
     ],

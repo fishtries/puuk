@@ -219,8 +219,8 @@ function AccountForm({
             <View style={styles.tabBody}>
               <Text style={styles.hintText}>
                 {lang === 'ru'
-                  ? 'Отправьте команду /code боту Puuk в Telegram, чтобы получить 6-значный код.'
-                  : 'Send /code to the Puuk Telegram bot to receive a 6-digit code.'}
+                  ? 'Отправьте команду /code боту puuk в Telegram, чтобы получить 6-значный код.'
+                  : 'Send /code to the puuk Telegram bot to receive a 6-digit code.'}
               </Text>
               <TextInput
                 style={styles.input}

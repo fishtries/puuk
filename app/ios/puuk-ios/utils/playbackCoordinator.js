@@ -39,7 +39,7 @@ function lockScreenLabels(track) {
   return {
     title: musicLabel(track?.title, translate) || translate('unknownTrack'),
     artist: musicLabel(track?.artist, translate) || translate('unknownArtist'),
-    albumTitle: musicLabel(track?.album, translate) || 'Puuk',
+    albumTitle: musicLabel(track?.album, translate) || 'puuk',
   };
 }
 

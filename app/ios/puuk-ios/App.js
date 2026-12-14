@@ -313,7 +313,7 @@ function AppContent() {
   useSavedCreditsSync(currentTrack, currentUser);
 
   const activeTrack = currentTrack;
-  const displayTitle = activeTrack?.title || 'Puuk';
+  const displayTitle = activeTrack?.title || 'puuk';
 
   const nextTrack = useMemo(() => {
     if (controllerNextTrack) return controllerNextTrack;

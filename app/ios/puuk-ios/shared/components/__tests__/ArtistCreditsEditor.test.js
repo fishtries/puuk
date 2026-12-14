@@ -90,11 +90,11 @@ test('conflict preserves draft and requires explicit revision reload before retr
     });
   await create({ onSaved: saved, onClose: close });
   await addNewName(tree.root);
-  await press(tree.root, 'Save artist credits to Puuk');
+  await press(tree.root, 'Save artist credits to puuk');
   expect(saved).not.toHaveBeenCalled();
   expect(close).not.toHaveBeenCalled();
   await press(tree.root, 'Refresh credits and keep editing');
-  await press(tree.root, 'Save artist credits to Puuk');
+  await press(tree.root, 'Save artist credits to puuk');
   expect(setTrackArtists).toHaveBeenLastCalledWith(
     't',
     [{ id: 'a' }, { name: 'New' }],
@@ -110,7 +110,7 @@ test('failure and cancel do not report success', async () => {
   const close = jest.fn();
   setTrackArtists.mockRejectedValueOnce(new Error('offline'));
   await create({ onSaved: saved, onClose: close });
-  await press(tree.root, 'Save artist credits to Puuk');
+  await press(tree.root, 'Save artist credits to puuk');
   expect(saved).not.toHaveBeenCalled();
   expect(close).not.toHaveBeenCalled();
   await press(tree.root, 'Cancel');
@@ -120,7 +120,7 @@ test('local draft returns selectors and ordered display names without a PUT', as
   const saveDraft = jest.fn();
   await create({ onSaveDraft: saveDraft });
   await addNewName(tree.root);
-  await press(tree.root, 'Save artist credits to Puuk');
+  await press(tree.root, 'Save artist credits to puuk');
   expect(saveDraft).toHaveBeenCalledWith(
     [{ id: 'a' }, { name: 'New' }],
     [{ id: 'a', name: 'A' }, { name: 'New' }],

@@ -1,3 +1,4 @@
+import { useMixCover } from '../../shared/media/mixCover';
 import { useCollectionCover } from '../../shared/media/collectionCover';
 import { formatMixTitle } from '../../shared/localization/formatMixTitle';
 import { musicLabel } from '../../shared/localization/musicLabel';
@@ -105,6 +106,7 @@ export default function PlaylistScreen({
   const isFavorites = playlistId === 'favorites';
   const isBotImports = playlistId === 'bot-imports';
   const isPinnedCollection = isFavorites || isBotImports;
+  const mixCover = useMixCover(genreMix?.coverKey);
   const favoritesCover = useCollectionCover('favorites');
   const importsCover = useCollectionCover('imports');
   const hasInitialTracks =
@@ -128,7 +130,7 @@ export default function PlaylistScreen({
     ? favoritesCover
     : isBotImports
     ? importsCover
-    : customCoverArt || ((isRegularPlaylist || hasInitialTracks) && coverTrack?.coverArt);
+    : mixCover || customCoverArt || ((isRegularPlaylist || hasInitialTracks) && coverTrack?.coverArt);
   const [coverColor] = useTrackCoverColors(
     isRegularPlaylist && coverSource && coverSource === coverTrack?.coverArt ? coverTrack : null,
     null,

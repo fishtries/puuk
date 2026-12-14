@@ -175,8 +175,8 @@ export default function EqualizerScreen({ navigation }) {
       {!nativeEQ && (
         <Text style={styles.rowValue}>
           {ru
-            ? 'Для эквалайзера нужна обновлённая сборка Puuk.'
-            : 'Update to a Puuk build with equalizer support.'}
+            ? 'Для эквалайзера нужна обновлённая сборка puuk.'
+            : 'Update to a puuk build with equalizer support.'}
         </Text>
       )}
       {enabled && unavailable && (
