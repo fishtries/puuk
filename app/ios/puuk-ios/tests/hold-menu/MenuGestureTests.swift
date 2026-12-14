@@ -57,16 +57,34 @@ final class MenuGestureTests: XCTestCase {
         try checkPreview()
     }
 
-    // Measure the command in a separate presentation, then replay from the row
-    // with one uninterrupted contact at the exact same x coordinate.
-    private func selectVertically(_ title: String, from fraction: CGFloat) {
+    func testHoldAndSlideFromCollectionCards() throws {
+        app.launchArguments = ["-collections"]
         app.launch()
-        let offset = CGVector(dx: fraction, dy: 0.5)
-        let source = track.coordinate(withNormalizedOffset: offset)
+        let cases = [
+            ("Album", "Studio recording", "Open"),
+            ("Artist", "12 tracks", "Open"),
+            ("Playlist", "7 tracks", "Edit"),
+        ]
+        for (name, subtitle, command) in cases {
+            let card = app.descendants(matching: .any)[name.lowercased()]
+            let source = card.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+            try slide(to: command, from: source) {
+                let text = try visibleText()
+                XCTAssertTrue(text.contains(subtitle), text)
+                XCTAssertEqual(action("Share").exists, name != "Playlist")
+            }
+            XCTAssertEqual(app.staticTexts["result"].label, "\(command) \(name)")
+        }
+    }
+
+    // Measure the command in a separate presentation, then replay from the source
+    // with one uninterrupted contact at the exact same x coordinate.
+    private func slide(to title: String, from source: XCUICoordinate, checkMenu: () throws -> Void) rethrows {
         let x = source.screenPoint.x
         source.press(forDuration: 0.9)
         let command = action(title)
         XCTAssertTrue(command.waitForExistence(timeout: 4))
+        try checkMenu()
         XCTAssertTrue(command.frame.minX <= x && x <= command.frame.maxX)
         let target = app.coordinate(withNormalizedOffset: .zero)
             .withOffset(CGVector(dx: x, dy: command.frame.midY))
@@ -74,6 +92,12 @@ final class MenuGestureTests: XCTestCase {
         let dismissed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: command)
         XCTAssertEqual(XCTWaiter.wait(for: [dismissed], timeout: 3), .completed)
         source.press(forDuration: 0.9, thenDragTo: target, withVelocity: .slow, thenHoldForDuration: 0.2)
+    }
+
+    private func selectVertically(_ title: String, from fraction: CGFloat) {
+        app.launch()
+        let offset = CGVector(dx: fraction, dy: 0.5)
+        slide(to: title, from: track.coordinate(withNormalizedOffset: offset)) {}
         let result = app.staticTexts["result"]
         XCTAssertEqual(result.label, title)
         XCTAssertEqual(result.value as? String, "1")

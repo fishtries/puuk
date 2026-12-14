@@ -10,7 +10,7 @@ targets:
     platform: iOS
     sources:
       - Fixture.m
-      - ../../scripts/PuukTrackContextMenu.m
+      - ../../scripts/PuukEntityContextMenu.m
     settings:
       PRODUCT_BUNDLE_IDENTIFIER: fun.puuk.menu-fixture
       HEADER_SEARCH_PATHS: "$(SRCROOT)/../../scripts"

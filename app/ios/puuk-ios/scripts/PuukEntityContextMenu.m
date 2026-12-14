@@ -1,4 +1,4 @@
-#import "PuukTrackContextMenu.h"
+#import "PuukEntityContextMenu.h"
 #import <objc/runtime.h>
 
 // Either interaction can request the artwork first. Render once per gesture.
@@ -7,10 +7,10 @@ static const CGFloat PuukPreviewMaxWidth = 360;
 static const CGFloat PuukPreviewHorizontalInset = 16;
 static const CGFloat PuukRowCornerRadius = 12;
 
-@interface PuukTrackContextMenu () <UIContextMenuInteractionDelegate, UIDragInteractionDelegate>
+@interface PuukEntityContextMenu () <UIContextMenuInteractionDelegate, UIDragInteractionDelegate>
 @end
 
-@implementation PuukTrackContextMenu {
+@implementation PuukEntityContextMenu {
     __weak UIView *_source;
     __weak UIButton *_button;
     UIContextMenuInteraction *_menuInteraction;

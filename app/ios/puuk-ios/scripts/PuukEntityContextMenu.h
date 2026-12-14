@@ -3,7 +3,7 @@
 NS_ASSUME_NONNULL_BEGIN
 
 // UIKit presents the UIButton's UIMenu and owns tracking of the original touch.
-@interface PuukTrackContextMenu : NSObject
+@interface PuukEntityContextMenu : NSObject
 - (instancetype)initWithSource:(UIView *)source
                         button:(UIButton *)button
                        preview:(UIViewController *_Nullable (^)(CGFloat width))preview
