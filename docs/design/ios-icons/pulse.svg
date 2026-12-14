@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 256 256">
+  <defs>
+    <linearGradient id="sky" x2=".18" y2="1">
+      <stop stop-color="#ffe2b5"/><stop offset=".57" stop-color="#ffac7e"/><stop offset=".86" stop-color="#f36868"/><stop offset="1" stop-color="#c53960"/>
+    </linearGradient>
+    <filter id="blur" x="-.5" y="-.5" width="2" height="2"><feGaussianBlur stdDeviation="10"/></filter>
+    <path id="uu" d="M58 107v31a35 35 0 0 0 70 0V79v59a35 35 0 0 0 70 0v-31"/>
+  </defs>
+  <rect width="256" height="256" fill="url(#sky)"/>
+  <g xmlns:xlink="http://www.w3.org/1999/xlink" fill="none" stroke-width="31" stroke-linecap="round" stroke-linejoin="round">
+    <use xlink:href="#uu" stroke="#bb1b46" y="10" filter="url(#blur)"/>
+    <use xlink:href="#uu" stroke="#411031"/>
+  </g>
+</svg>

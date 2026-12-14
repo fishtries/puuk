@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 512 512">
+  <title>puuk</title>
+  <defs>
+    <linearGradient id="peach" x2="0" y2="1">
+      <stop stop-color="#fecaa4"/>
+      <stop offset=".18" stop-color="#fecba4"/>
+      <stop offset=".34" stop-color="#fdc39e"/>
+      <stop offset=".47" stop-color="#fcaf90"/>
+      <stop offset=".59" stop-color="#f98f7d"/>
+      <stop offset=".66" stop-color="#f17c75"/>
+      <stop offset=".78" stop-color="#ca5469"/>
+      <stop offset=".91" stop-color="#842959"/>
+      <stop offset="1" stop-color="#53154b"/>
+    </linearGradient>
+    <linearGradient id="plum" x2="0" y1="140" y2="368" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#531046"/>
+      <stop offset=".41" stop-color="#430c3f"/>
+      <stop offset=".66" stop-color="#490d43"/>
+      <stop offset="1" stop-color="#712051"/>
+    </linearGradient>
+    <filter color-interpolation-filters="sRGB" id="haze" x="-35%" y="-90%" width="170%" height="300%">
+      <feGaussianBlur stdDeviation="26"/>
+    </filter>
+    <filter color-interpolation-filters="sRGB" id="bloom" x="-20%" y="-50%" width="140%" height="200%">
+      <feGaussianBlur stdDeviation="11"/>
+    </filter>
+    <filter color-interpolation-filters="sRGB" id="aura" x="-25%" y="-70%" width="150%" height="240%">
+      <feGaussianBlur stdDeviation="13"/>
+    </filter>
+    <filter color-interpolation-filters="sRGB" id="edge" x="-10%" y="-20%" width="120%" height="140%">
+      <feGaussianBlur stdDeviation="2"/>
+    </filter>
+    <filter color-interpolation-filters="sRGB" id="grain" x="0" y="0" width="100%" height="100%">
+      <feTurbulence type="fractalNoise" baseFrequency=".755" numOctaves="3" seed="23"/>
+      <feColorMatrix type="saturate" values="0"/>
+    </filter>
+    <g id="wordmark">
+      <path id="p" fill-rule="evenodd" transform="translate(46 0)"
+            d="M0 348 V252 C0 211 11 200 50 200 C89 200 100 211 100 252 V260 C100 301 89 312 56 312 Q39 312 32 301 V330 Q32 348 14 348 Z M31 260 C31 279 34 284 50 284 C66 284 69 279 69 260 V252 C69 233 66 228 50 228 C34 228 31 233 31 252 Z"/>
+      <path id="first-u" transform="translate(157 0)"
+            d="M0 202 H15 Q31 202 31 219 V263 C31 280 33 284 45.5 284 C58 284 60 280 60 263 V202 H74 Q91 202 91 219 V263 C91 300 80 312 45.5 312 C11 312 0 300 0 263 Z"/>
+      <path id="second-u" transform="translate(260 0)"
+            d="M0 202 H15 Q31 202 31 219 V263 C31 280 33 284 45.5 284 C58 284 60 280 60 263 V202 H74 Q91 202 91 219 V263 C91 300 80 312 45.5 312 C11 312 0 300 0 263 Z"/>
+      <path id="k" transform="translate(363 0)"
+            d="M0 310 V164 H14 Q32 164 32 182 V241 H37 Q46 241 51 231 L60 211 Q64 202 77 202 H103 L85 236 Q79 249 70 253 Q79 258 85 271 L103 310 H78 Q66 310 61 297 L51 274 Q49 268 39 268 H32 V310 Z"/>
+    </g>
+  </defs>
+  <rect width="512" height="512" fill="url(#peach)"/>
+  <g id="icon" transform="translate(15.36 11.36) scale(0.94)">
+    <use xlink:href="#wordmark" y="29" fill="#600f4a" opacity=".86" filter="url(#haze)"/>
+    <use xlink:href="#wordmark" y="-6" fill="#f34147" opacity=".57" filter="url(#aura)"/>
+    <use xlink:href="#wordmark" y="9" fill="#601440" opacity=".86" filter="url(#bloom)"/>
+    <use xlink:href="#wordmark" fill="url(#plum)" filter="url(#edge)"/>
+  </g>
+  <rect width="512" height="512" opacity=".05" filter="url(#grain)"/>
+</svg>

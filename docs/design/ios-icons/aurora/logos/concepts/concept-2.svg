@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <defs>
+    <radialGradient id="sky">
+      <stop stop-color="#39100a"/>
+      <stop offset=".56" stop-color="#501706"/>
+      <stop offset="1" stop-color="#12080b"/>
+    </radialGradient>
+    <radialGradient id="day" gradientUnits="userSpaceOnUse" cx="211" cy="199" r="198">
+      <stop stop-color="#fff9b7"/>
+      <stop offset=".36" stop-color="#ffbf57"/>
+      <stop offset=".74" stop-color="#ff8e27"/>
+      <stop offset="1" stop-color="#ff5717"/>
+    </radialGradient>
+    <radialGradient id="dusk" gradientUnits="userSpaceOnUse" cx="303" cy="320" r="193">
+      <stop stop-color="#ffce67"/>
+      <stop offset=".5" stop-color="#ff6f1d"/>
+      <stop offset="1" stop-color="#fa3a18"/>
+    </radialGradient>
+  </defs>
+  <rect width="512" height="512" fill="url(#sky)"/>
+  <g id="icon">
+    <path fill="url(#day)" d="M93.864 300 A168 168 0 0 1 397.22 165 C370 194 352 256 309 256 C267 256 251 186 205 186 C149 186 145 280 93.864 300Z"/>
+    <path fill="url(#dusk)" d="M418.136 212 A168 168 0 0 1 114.78 347 C142 318 160 256 203 256 C245 256 261 326 307 326 C363 326 367 232 418.136 212Z"/>
+  </g>
+</svg>

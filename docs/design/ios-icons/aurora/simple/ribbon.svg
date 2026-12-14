@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1024" height="1024" viewBox="0 0 256 256">
+  <defs>
+    <linearGradient id="ink" x1="0" x2="0.15" y1="0" y2="1">
+      <stop stop-color="#ffe2a5"/>
+      <stop offset=".42" stop-color="#ff9a42"/>
+      <stop offset="1" stop-color="#ff5027"/>
+    </linearGradient>
+    <filter id="halo" x="-60%" y="-100%" width="220%" height="300%"><feGaussianBlur stdDeviation="17"/></filter>
+    <g id="wave"><path d="M-8 165 C41 166 62 70 106 70 C149 70 154 143 182 143 C210 143 237 78 265 73 C237 94 225 180 179 180 C132 180 128 111 100 111 C71 111 42 178 -8 165Z" fill="url(#ink)"/></g>
+  </defs>
+  <rect width="256" height="256" fill="#160d10"/>
+  <use xlink:href="#wave" filter="url(#halo)" opacity=".42"/>
+  <use xlink:href="#wave"/>
+</svg>

@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 512 512">
+  <title>puuk</title>
+  <defs>
+    <linearGradient id="peach" x2="0" y2="1">
+      <stop stop-color="#fecaa4"/>
+      <stop offset=".18" stop-color="#fecba4"/>
+      <stop offset=".34" stop-color="#fdc39e"/>
+      <stop offset=".47" stop-color="#fcaf90"/>
+      <stop offset=".59" stop-color="#f98f7d"/>
+      <stop offset=".66" stop-color="#f17c75"/>
+      <stop offset=".78" stop-color="#ca5469"/>
+      <stop offset=".91" stop-color="#842959"/>
+      <stop offset="1" stop-color="#53154b"/>
+    </linearGradient>
+    <linearGradient id="plum" x2="0" y1="140" y2="368" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#531046"/>
+      <stop offset=".41" stop-color="#430c3f"/>
+      <stop offset=".66" stop-color="#490d43"/>
+      <stop offset="1" stop-color="#712051"/>
+    </linearGradient>
+    <filter color-interpolation-filters="sRGB" id="haze" x="-35%" y="-90%" width="170%" height="300%">
+      <feGaussianBlur stdDeviation="26"/>
+    </filter>
+    <filter color-interpolation-filters="sRGB" id="bloom" x="-20%" y="-50%" width="140%" height="200%">
+      <feGaussianBlur stdDeviation="11"/>
+    </filter>
+    <filter color-interpolation-filters="sRGB" id="aura" x="-25%" y="-70%" width="150%" height="240%">
+      <feGaussianBlur stdDeviation="13"/>
+    </filter>
+    <filter color-interpolation-filters="sRGB" id="edge" x="-10%" y="-20%" width="120%" height="140%">
+      <feGaussianBlur stdDeviation="1.6"/>
+    </filter>
+    <filter color-interpolation-filters="sRGB" id="grain" x="0" y="0" width="100%" height="100%">
+      <feTurbulence type="fractalNoise" baseFrequency=".755" numOctaves="3" seed="23"/>
+      <feColorMatrix type="saturate" values="0"/>
+    </filter>
+    <g id="wordmark">
+      <path id="p" fill-rule="evenodd" transform="translate(44 0)" d="M8 239 C8 231 0 231 0 223 C0 216 24 207 32 207 C39 207 40 213 40 221 C47 211 57 206 70 206 C92 206 107 225 107 254 C107 287 89 306 65 306 C55 306 47 302 42 296 V316 C42 326 54 323 54 332 C54 340 46 342 26 342 C8 342 0 340 0 333 C0 326 8 324 8 317 Z M41 247 C41 272 49 288 59 288 C67 288 71 278 71 264 C71 243 65 224 54 224 C46 224 41 233 41 247 Z"/>
+      <path id="first-u" transform="translate(150 0)" d="M8 239 C8 231 0 231 0 223 C0 216 23 207 33 207 C39 207 41 212 41 221 V267 C41 280 45 285 52 285 C62 285 64 274 64 261 V239 C64 231 55 231 55 223 C55 216 77 207 87 207 C94 207 96 212 96 221 V275 C96 284 103 283 103 290 C103 298 85 305 75 305 C66 305 65 300 65 292 C59 302 50 306 37 306 C17 306 8 293 8 271 Z"/>
+      <path id="second-u" transform="translate(255 0)" d="M8 239 C8 231 0 231 0 223 C0 216 23 207 33 207 C39 207 41 212 41 221 V267 C41 280 45 285 52 285 C62 285 64 274 64 261 V239 C64 231 55 231 55 223 C55 216 77 207 87 207 C94 207 96 212 96 221 V275 C96 284 103 283 103 290 C103 298 85 305 75 305 C66 305 65 300 65 292 C59 302 50 306 37 306 C17 306 8 293 8 271 Z"/>
+      <path id="k" transform="translate(365 0)" d="M8 198 C8 189 0 189 0 182 C0 174 23 166 32 166 C39 166 42 170 42 179 V247 C52 242 58 236 58 231 C58 226 53 224 53 218 C53 210 60 207 75 207 C91 207 98 210 98 217 C98 225 89 226 82 232 L65 247 C86 257 84 281 99 288 C109 293 101 305 83 305 C59 305 62 271 48 262 L42 266 V281 C42 289 50 289 50 296 C50 303 43 305 25 305 C7 305 0 303 0 296 C0 289 8 289 8 281 Z"/>
+    </g>
+  </defs>
+  <rect width="512" height="512" fill="url(#peach)"/>
+  <g id="icon" transform="translate(15.36 11.36) scale(0.94)">
+    <use xlink:href="#wordmark" y="29" fill="#600f4a" opacity=".86" filter="url(#haze)"/>
+    <use xlink:href="#wordmark" y="-6" fill="#f34147" opacity=".57" filter="url(#aura)"/>
+    <use xlink:href="#wordmark" y="9" fill="#601440" opacity=".86" filter="url(#bloom)"/>
+    <use xlink:href="#wordmark" fill="url(#plum)" filter="url(#edge)"/>
+  </g>
+  <rect width="512" height="512" opacity=".05" filter="url(#grain)"/>
+</svg>

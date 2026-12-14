@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1024" height="1024" viewBox="0 0 256 256">
+<defs>
+<radialGradient id="sky" cx=".35" cy=".02" r="1.16"><stop offset="0" stop-color="#260916"/><stop offset="0.3333333333333333" stop-color="#4b140d"/><stop offset="0.6666666666666666" stop-color="#250918"/><stop offset="1" stop-color="#0b050d"/></radialGradient>
+<linearGradient id="glow" x1="0" y1="0" x2=".35" y2="1"><stop offset="0" stop-color="#ff6d17"/><stop offset="0.25" stop-color="#ffac31"/><stop offset="0.5" stop-color="#fffff2"/><stop offset="0.75" stop-color="#ffac25"/><stop offset="1" stop-color="#ff4611"/></linearGradient>
+<filter id="f0" x="-100%" y="-150%" width="300%" height="400%"><feGaussianBlur stdDeviation="19"/></filter>
+<filter id="f1" x="-100%" y="-150%" width="300%" height="400%"><feGaussianBlur stdDeviation="8"/></filter>
+<filter id="f2" x="-100%" y="-150%" width="300%" height="400%"><feGaussianBlur stdDeviation="2.4"/></filter>
+<filter id="f3" x="-100%" y="-150%" width="300%" height="400%"><feGaussianBlur stdDeviation="0.65"/></filter>
+<g id="mark" fill="none" stroke="url(#glow)" stroke-linejoin="round" stroke-linecap="round" transform="rotate(-10 128 128)"><path stroke-width="2.0000000032598853" opacity="0.2512461679548805" d="M-20 155 C58 208.6 70 -6 120 102 S186 147 275 82.4"/>
+<path stroke-width="2.0000000431647984" opacity="0.2527049223520118" d="M-20 155.25 C58 207 70 -4 120 103 S186 144 275 82.5"/>
+<path stroke-width="2.0000004838098575" opacity="0.25558493730319326" d="M-20 155.5 C58 205.4 70 -2 120 104 S186 141 275 82.6"/>
+<path stroke-width="2.000004590260122" opacity="0.26096900103219567" d="M-20 155.75 C58 203.8 70 0 120 105 S186 138 275 82.7"/>
+<path stroke-width="2.00003686527412" opacity="0.2704927918354694" d="M-20 156 C58 202.2 70 2 120 106 S186 135 275 82.8"/>
+<path stroke-width="2.0002506197108154" opacity="0.28641836595250747" d="M-20 156.25 C58 200.6 70 4 120 107 S186 132 275 82.9"/>
+<path stroke-width="2.001442216858517" opacity="0.3115637489679241" d="M-20 156.5 C58 199 70 6 120 108 S186 129 275 83"/>
+<path stroke-width="2.0070252777247473" opacity="0.3489953823908727" d="M-20 156.75 C58 197.4 70 8 120 109 S186 126 275 83.1"/>
+<path stroke-width="2.0289676999629886" opacity="0.40142238849599154" d="M-20 157 C58 195.8 70 10 120 110 S186 123 275 83.2"/>
+<path stroke-width="2.1011072075596853" opacity="0.4703182752426496" d="M-20 157.25 C58 194.2 70 12 120 111 S186 120 275 83.3"/>
+<path stroke-width="2.2987224102071835" opacity="0.5549272448054493" d="M-20 157.5 C58 192.6 70 14 120 112 S186 117 275 83.4"/>
+<path stroke-width="2.7470868286647376" opacity="0.6514460713892427" d="M-20 157.75 C58 191 70 16 120 113 S186 114 275 83.5"/>
+<path stroke-width="3.5815828286943607" opacity="0.7527400345267294" d="M-20 158 C58 189.4 70 18 120 114 S186 111 275 83.6"/>
+<path stroke-width="4.834199316446088" opacity="0.8488871640695328" d="M-20 158.25 C58 187.8 70 20 120 115 S186 108 275 83.7"/>
+<path stroke-width="6.299187863442736" opacity="0.9286280635269697" d="M-20 158.5 C58 186.2 70 22 120 116 S186 105 275 83.8"/>
+<path stroke-width="7.52026648777594" opacity="0.9814824340212495" d="M-20 158.75 C58 184.6 70 24 120 117 S186 102 275 83.9"/>
+<path stroke-width="8" opacity="1" d="M-20 159 C58 183 70 26 120 118 S186 99 275 84"/>
+<path stroke-width="7.52026648777594" opacity="0.9814824340212495" d="M-20 159.25 C58 181.4 70 28 120 119 S186 96 275 84.1"/>
+<path stroke-width="6.299187863442736" opacity="0.9286280635269697" d="M-20 159.5 C58 179.8 70 30 120 120 S186 93 275 84.2"/>
+<path stroke-width="4.834199316446088" opacity="0.8488871640695328" d="M-20 159.75 C58 178.2 70 32 120 121 S186 90 275 84.3"/>
+<path stroke-width="3.5815828286943607" opacity="0.7527400345267294" d="M-20 160 C58 176.6 70 34 120 122 S186 87 275 84.4"/>
+<path stroke-width="2.7470868286647376" opacity="0.6514460713892427" d="M-20 160.25 C58 175 70 36 120 123 S186 84 275 84.5"/>
+<path stroke-width="2.2987224102071835" opacity="0.5549272448054493" d="M-20 160.5 C58 173.4 70 38 120 124 S186 81 275 84.6"/>
+<path stroke-width="2.1011072075596853" opacity="0.4703182752426496" d="M-20 160.75 C58 171.8 70 40 120 125 S186 78 275 84.7"/>
+<path stroke-width="2.0289676999629886" opacity="0.40142238849599154" d="M-20 161 C58 170.2 70 42 120 126 S186 75 275 84.8"/>
+<path stroke-width="2.0070252777247473" opacity="0.3489953823908727" d="M-20 161.25 C58 168.6 70 44 120 127 S186 72 275 84.9"/>
+<path stroke-width="2.001442216858517" opacity="0.3115637489679241" d="M-20 161.5 C58 167 70 46 120 128 S186 69 275 85"/>
+<path stroke-width="2.0002506197108154" opacity="0.28641836595250747" d="M-20 161.75 C58 165.4 70 48 120 129 S186 66 275 85.1"/>
+<path stroke-width="2.00003686527412" opacity="0.2704927918354694" d="M-20 162 C58 163.8 70 50 120 130 S186 63 275 85.2"/>
+<path stroke-width="2.000004590260122" opacity="0.26096900103219567" d="M-20 162.25 C58 162.2 70 52 120 131 S186 60 275 85.3"/>
+<path stroke-width="2.0000004838098575" opacity="0.25558493730319326" d="M-20 162.5 C58 160.6 70 54 120 132 S186 57 275 85.4"/>
+<path stroke-width="2.0000000431647984" opacity="0.2527049223520118" d="M-20 162.75 C58 159 70 56 120 133 S186 54 275 85.5"/>
+<path stroke-width="2.0000000032598853" opacity="0.2512461679548805" d="M-20 163 C58 157.4 70 58 120 134 S186 51 275 85.6"/>
+</g>
+</defs>
+<rect width="256" height="256" fill="url(#sky)"/>
+<use xlink:href="#mark" opacity="1" filter="url(#f0)"/>
+<use xlink:href="#mark" opacity="0.9" filter="url(#f1)"/>
+<use xlink:href="#mark" opacity="0.8" filter="url(#f2)"/>
+<use xlink:href="#mark" opacity="0.68" filter="url(#f3)"/>
+</svg>

@@ -1,0 +1,144 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>puuk · иконка для iOS</title>
+  <style>
+    * { box-sizing: border-box }
+    body {
+      --muted: #a7a7ac;
+      --line: #ffffff24;
+      margin: 0;
+      color: #fafafa;
+      background: #19191b;
+      font: 16px/1.35 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif;
+    }
+    body.light {
+      --muted: #636367;
+      --line: #0002;
+      background: #f5f5f7;
+      color: #161616;
+    }
+    header, main { width: min(1120px, 100% - 32px); margin: auto }
+    header, h1, nav, .sizes, .links { display: flex; align-items: center }
+    header {
+      justify-content: space-between;
+      padding: 28px 0;
+      border-bottom: 1px solid var(--line);
+    }
+    h1 { font-size: 30px; letter-spacing: -.04em; margin: 0; gap: 14px }
+    h1 span { color: var(--muted); font-size: 15px; letter-spacing: 0; font-weight: 400 }
+    nav { gap: 20px; font-size: 15px }
+    nav a { color: var(--muted); text-decoration: none }
+    nav a[aria-current] { color: inherit; text-decoration: underline; text-underline-offset: 6px }
+    button {
+      font: inherit;
+      font-size: 14px;
+      color: inherit;
+      background: transparent;
+      border: 1px solid var(--line);
+      padding: 11px 16px;
+      border-radius: 24px;
+      cursor: pointer;
+    }
+    button:hover { border-color: var(--muted) }
+    .grid { display: grid; grid-template-columns: repeat(5, 1fr); gap: 20px; padding: 36px 0 }
+    .grid.lettering { max-width: 930px; grid-template-columns: repeat(3, 1fr); row-gap: 36px }
+    .card { display: flex; flex-direction: column; text-align: center; min-width: 0 }
+    .card-img { display: block; width: min(84%, 220px); margin: 0 auto }
+    img {
+      display: block;
+      border-radius: 22.5%;
+      box-shadow: 0 0 0 1px var(--line);
+    }
+    @supports (corner-shape: superellipse(1.7)) {
+      img { corner-shape: superellipse(1.7); border-radius: 33% }
+    }
+    .card-img img { width: 100%; aspect-ratio: 1 }
+    .card-label { font-size: 19px; font-weight: 600; letter-spacing: -.025em; margin: 20px 0 28px }
+    .card-label small { font-size: .82em; color: var(--muted); font-weight: 400; margin-right: .55em }
+    .sizes { margin-top: auto; justify-content: center; align-items: end; gap: clamp(12px, 2vw, 25px) }
+    .sizes span { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums }
+    .sizes img { margin: 0 auto 10px }
+    .links { margin-top: 20px; justify-content: center; gap: 16px; font-size: 13px }
+    a { color: inherit; text-decoration-color: var(--muted); text-underline-offset: 4px }
+    .links a { padding: 12px 0 }
+    @media (max-width: 1000px) {
+      .grid:not(.lettering) { grid-template-columns: repeat(2, 1fr) }
+      .grid:not(.lettering) .card:last-child { grid-column: 1 / -1 }
+    }
+    @media (max-width: 760px) {
+      header { flex-wrap: wrap; padding: 16px 0; gap: 18px }
+      nav { order: 1; width: 100%; justify-content: center; padding-bottom: 6px }
+      .grid.lettering, .grid:not(.lettering) { grid-template-columns: repeat(2, 1fr); gap: 32px 12px; padding: 30px 0 }
+      .card-label { font-size: clamp(13px, 3.5vw, 16px); margin: 14px 0 20px }
+      .sizes, .links { gap: 10px }
+      .links { font-size: 12px; margin-top: 8px }
+      h1 { gap: 7px; font-size: 24px }
+      h1 span { font-size: 13px }
+    }
+    @media (max-width: 370px) {
+      h1 span { display: none }
+      .grid.lettering, .grid:not(.lettering) { grid-template-columns: 1fr }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>puuk <span>Иконка для iOS</span></h1>
+    <nav aria-label="Серия иконок">
+      <a href="#lettering">Начертания puuk</a>
+      <a href="#concepts">Первые варианты</a>
+    </nav>
+    <button type="button" class="toggle">Светлый фон</button>
+  </header>
+  <main class="grid"></main>
+  <script>
+    const concepts = ['Буква p', 'Диск', 'Лента', 'Сигнал', 'puuk']
+    const lettering = [
+      'Мягкий курсив', 'Геометрия', 'Подпись', 'Ретро', 'Gotham Cond Black', 'Futura Demi',
+      'SF Pro Display Heavy', 'SF Pro Display Heavy Italic', 'SF Pro Rounded Heavy',
+    ]
+    const grid = document.querySelector('.grid')
+    function render() {
+      const original = location.hash === '#concepts'
+      const names = original ? concepts : lettering
+      grid.classList.toggle('lettering', !original)
+      document.querySelectorAll('nav a').forEach(a => {
+        if (a.hash === (original ? '#concepts' : '#lettering')) a.setAttribute('aria-current', 'page')
+        else a.removeAttribute('aria-current')
+      })
+      const order = original ? [...concepts.keys()] : [6, 7, 8, 0, 1, 2, 3, 4, 5]
+      grid.innerHTML = order.map(i => {
+        const name = names[i]
+        const file = (original ? 'concepts/concept-' : 'iterations/iteration-') + (i + 1)
+        const id = original ? '0' + (i + 1) : '5' + String.fromCharCode(65 + i)
+        return `
+        <section class="card">
+          <a class="card-img" href="${file}.png">
+            <img src="${file}.png" alt="Открыть в полном размере — ${name}">
+          </a>
+          <h2 class="card-label"><small>${id}</small>${name}</h2>
+          <div class="sizes">
+            ${[64, 32, 16].map(size =>
+              `<span><img src="${file}.png" width="${size}" height="${size}" alt="">${size} px</span>`
+            ).join('')}
+          </div>
+          <div class="links">
+            <a href="${file}.svg" download="puuk-${id}.svg">SVG</a>
+            <a href="${file}.png" download="puuk-${id}.png">PNG 1024 × 1024</a>
+          </div>
+        </section>`
+      }).join('')
+    }
+    window.addEventListener('hashchange', render)
+    render()
+    const toggle = document.querySelector('.toggle')
+    toggle.onclick = () => {
+      const light = document.body.classList.toggle('light')
+      toggle.textContent = light ? 'Тёмный фон' : 'Светлый фон'
+    }
+  </script>
+</body>
+</html>

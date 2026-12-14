@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <title>puuk</title>
+  <defs>
+    <radialGradient id="sky" cx="48%" cy="47%" r="62%">
+      <stop stop-color="#661f10"/>
+      <stop offset=".65" stop-color="#220c0b"/>
+      <stop offset="1" stop-color="#0e090f"/>
+    </radialGradient>
+    <radialGradient id="dawn" cx="54%" cy="26%" r="79%" gradientTransform="translate(-.28 0) scale(1.45 1)">
+      <stop stop-color="#fff5c3"/>
+      <stop offset=".27" stop-color="#ffd77d"/>
+      <stop offset=".61" stop-color="#ff7927"/>
+      <stop offset="1" stop-color="#ff4822"/>
+    </radialGradient>
+  </defs>
+  <rect width="512" height="512" fill="url(#sky)"/>
+  <g id="wordmark" fill="url(#dawn)" transform="translate(43.55 0) skewX(-9)">
+    <path id="p" fill-rule="evenodd" transform="translate(45 0)"
+          d="M0 331 V255 C0 221 21 199 52 199 C84 199 105 223 105 256
+             C105 289 86 313 58 313 Q42 313 33 303 V331 A16.5 16.5 0 0 1 0 331Z
+             M33 256 C33 271 40 282 52 282 C64 282 72 271 72 256
+             C72 241 64 230 52 230 C40 230 33 241 33 256Z"/>
+    <path id="first-u" transform="translate(160 0)"
+          d="M0 218 A16 16 0 0 1 32 218 V264 Q32 283 47 283 Q62 283 62 264
+             V218 A16 16 0 0 1 94 218 V264 C94 296 76 313 47 313 C18 313 0 296 0 264Z"/>
+    <path id="second-u" transform="translate(266 0)"
+          d="M0 218 A16 16 0 0 1 32 218 V264 Q32 283 47 283 Q62 283 62 264
+             V218 A16 16 0 0 1 94 218 V264 C94 296 76 313 47 313 C18 313 0 296 0 264Z"/>
+    <path id="k" transform="translate(372 0)"
+          d="M0 180 A16.5 16.5 0 0 1 33 180 V237 L65 206 A15.6 15.6 0 0 1 87 228
+             L61 252 L91 286 A16 16 0 0 1 67 307 L40 274 L33 280 V295 A16.5 16.5 0 0 1 0 295Z"/>
+  </g>
+</svg>

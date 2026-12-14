@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 512 512">
+  <title>puuk · SF Pro Rounded Heavy</title>
+  <defs>
+    <linearGradient id="peach" x2="0" y2="1">
+      <stop stop-color="#fecaa4"/>
+      <stop offset=".18" stop-color="#fecba4"/>
+      <stop offset=".34" stop-color="#fdc39e"/>
+      <stop offset=".47" stop-color="#fcaf90"/>
+      <stop offset=".59" stop-color="#f98f7d"/>
+      <stop offset=".66" stop-color="#f17c75"/>
+      <stop offset=".78" stop-color="#ca5469"/>
+      <stop offset=".91" stop-color="#842959"/>
+      <stop offset="1" stop-color="#53154b"/>
+    </linearGradient>
+    <linearGradient id="plum" x2="0" y1="140" y2="368" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#531046"/>
+      <stop offset=".41" stop-color="#430c3f"/>
+      <stop offset=".66" stop-color="#490d43"/>
+      <stop offset="1" stop-color="#712051"/>
+    </linearGradient>
+    <filter color-interpolation-filters="sRGB" id="haze" x="-35%" y="-90%" width="170%" height="300%">
+      <feGaussianBlur stdDeviation="26"/>
+    </filter>
+    <filter color-interpolation-filters="sRGB" id="bloom" x="-20%" y="-50%" width="140%" height="200%">
+      <feGaussianBlur stdDeviation="11"/>
+    </filter>
+    <filter color-interpolation-filters="sRGB" id="aura" x="-25%" y="-70%" width="150%" height="240%">
+      <feGaussianBlur stdDeviation="13"/>
+    </filter>
+    <filter color-interpolation-filters="sRGB" id="edge" x="-10%" y="-20%" width="120%" height="140%">
+      <feGaussianBlur stdDeviation="1.9"/>
+    </filter>
+    <filter color-interpolation-filters="sRGB" id="grain" x="0" y="0" width="100%" height="100%">
+      <feTurbulence type="fractalNoise" baseFrequency=".755" numOctaves="3" seed="23"/>
+      <feColorMatrix type="saturate" values="0"/>
+    </filter>
+    <g id="wordmark">
+      <path id="p" d="M55.97 344.55C65.5 344.55 72.35 339 72.35 327.53V291.17H72.99C77.9 302.83 89 309.86 103.8 309.86C128.88 309.86 143.59 290.89 143.59 258.05C143.59 225.11 128.78 206.14 103.34 206.14C88.81 206.14 77.9 213.45 72.81 225.57H72.16V222.43C72.16 210.95 65.41 205.49 55.88 205.49C46.25 205.49 39.5 210.95 39.5 222.33V327.53C39.5 339 46.35 344.55 55.97 344.55ZM91.13 284.23C79.56 284.23 72.25 274.05 72.16 258.05C72.25 242.13 79.65 231.77 91.13 231.77C102.69 231.77 110.09 242.04 110.09 258.05C110.09 274.05 102.78 284.23 91.13 284.23Z"/>
+      <path id="first-u" d="M190.68 310.32C205.85 310.32 215.48 302.55 220.01 289.32H220.66V293.94C220.66 305.14 227.13 310.51 236.57 310.51C246.01 310.51 252.48 305.14 252.48 293.85V222.52C252.48 211.05 245.73 205.49 236.11 205.49C226.49 205.49 219.73 211.05 219.73 222.52V264.62C219.73 276 213.26 283.58 203.08 283.58C192.81 283.58 186.61 277.2 186.61 265.26V222.52C186.61 211.05 179.76 205.49 170.23 205.49C160.61 205.49 153.76 211.05 153.76 222.52V272.39C153.76 296.17 169.03 310.32 190.68 310.32Z"/>
+      <path id="second-u" d="M302.63 310.32C317.8 310.32 327.43 302.55 331.96 289.32H332.61V293.94C332.61 305.14 339.08 310.51 348.52 310.51C357.96 310.51 364.44 305.14 364.44 293.85V222.52C364.44 211.05 357.68 205.49 348.06 205.49C338.44 205.49 331.68 211.05 331.68 222.52V264.62C331.68 276 325.21 283.58 315.03 283.58C304.76 283.58 298.56 277.2 298.56 265.26V222.52C298.56 211.05 291.71 205.49 282.18 205.49C272.56 205.49 265.71 211.05 265.71 222.52V272.39C265.71 296.17 280.98 310.32 302.63 310.32Z"/>
+      <path id="k" d="M395.15 310.51C404.68 310.51 411.53 304.95 411.53 293.48V278.31L419.86 270.63L439.65 299.22C445.11 307.82 449.18 310.51 456.68 310.51C466.02 310.51 472.5 304.49 472.5 295.42C472.5 291.17 471.39 288.3 467.69 283.21L444.56 252.59L465.84 232.6C470.74 228.07 472.31 224.92 472.31 219.83C472.31 211.6 466.02 205.49 457.51 205.49C452.42 205.49 448.72 207.53 444.1 212.25L412.08 245.19H411.53V189.77C411.53 178.29 404.68 172.74 395.15 172.74C385.53 172.74 378.68 178.29 378.68 189.77V293.48C378.68 304.95 385.53 310.51 395.15 310.51Z"/>
+    </g>
+  </defs>
+  <rect width="512" height="512" fill="url(#peach)"/>
+  <g id="icon" transform="translate(15.36 11.36) scale(0.94)">
+    <use xlink:href="#wordmark" y="29" fill="#600f4a" opacity=".86" filter="url(#haze)"/>
+    <use xlink:href="#wordmark" y="-6" fill="#f34147" opacity=".57" filter="url(#aura)"/>
+    <use xlink:href="#wordmark" y="9" fill="#601440" opacity=".86" filter="url(#bloom)"/>
+    <use xlink:href="#wordmark" fill="url(#plum)" filter="url(#edge)"/>
+  </g>
+  <rect width="512" height="512" opacity=".05" filter="url(#grain)"/>
+</svg>

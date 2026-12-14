@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <defs>
+    <radialGradient id="warm" cx=".49" cy=".49" r=".55">
+      <stop stop-color="#802110"/>
+      <stop offset=".72" stop-color="#270d11"/>
+      <stop offset="1" stop-color="#100a0e"/>
+    </radialGradient>
+    <linearGradient id="near" x1="0" x2=".76" y1=".75" y2="0">
+      <stop stop-color="#ff491d"/>
+      <stop offset=".55" stop-color="#ff8f2d"/>
+      <stop offset="1" stop-color="#ffefba"/>
+    </linearGradient>
+    <linearGradient id="bridge" x1=".26" x2=".74" y1=".1" y2=".90">
+      <stop offset="0" stop-color="#912006"/>
+      <stop offset=".5" stop-color="#ff5922"/>
+      <stop offset=".66" stop-color="#ff9e39"/>
+      <stop offset="1" stop-color="#a72907"/>
+    </linearGradient>
+    <linearGradient id="far" x1=".26" x2="1" y1="1" y2=".24">
+      <stop stop-color="#ff421c"/>
+      <stop offset=".48" stop-color="#ff812f"/>
+      <stop offset="1" stop-color="#ffe3a2"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" fill="url(#warm)"/>
+  <g id="icon" transform="translate(10 10) scale(.96)">
+    <path d="M 150 151 C 175 109 236 114 254 163 L 314 326 L 362 361 C 337 403 276 398 258 349 L 198 186 Z" fill="url(#bridge)"/>
+    <path d="M 71 282 C 103 259 123 196 150 151 C 175 109 236 114 254 163 C 217 171 197 255 168 306 C 131 371 80 345 65 304 Q 60 290 71 282 Z" fill="url(#near)"/>
+    <path d="M 441 230 C 409 253 389 316 362 361 C 337 403 276 398 258 349 C 295 341 315 257 344 206 C 381 141 432 167 447 208 Q 452 222 441 230 Z" fill="url(#far)"/>
+  </g>
+</svg>

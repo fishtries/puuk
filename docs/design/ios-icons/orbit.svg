@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 256 256">
+  <defs>
+    <radialGradient id="night" cx=".7" cy=".8" r=".8">
+      <stop stop-color="#982951"/><stop offset=".66" stop-color="#331436"/><stop offset="1" stop-color="#180e23"/>
+    </radialGradient>
+    <linearGradient id="light" x2="0" y2="1">
+      <stop stop-color="#fff3cd"/><stop offset=".45" stop-color="#ffb170"/><stop offset="1" stop-color="#fc4863"/>
+    </linearGradient>
+    <filter id="blur" x="-.5" y="-1" width="2" height="3"><feGaussianBlur stdDeviation="6"/></filter>
+    <g id="disc" fill="none" stroke="url(#light)" stroke-width="12">
+      <ellipse rx="99" ry="54"/><ellipse rx="74" ry="37"/><ellipse rx="47" ry="20"/>
+    </g>
+  </defs>
+  <rect width="256" height="256" fill="url(#night)"/>
+  <g xmlns:xlink="http://www.w3.org/1999/xlink" transform="translate(128 128) rotate(-35)">
+    <use xlink:href="#disc" filter="url(#blur)"/>
+    <use xlink:href="#disc"/>
+  </g>
+</svg>

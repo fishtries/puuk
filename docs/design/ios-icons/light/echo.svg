@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1024" height="1024" viewBox="0 0 256 256">
+<defs>
+<radialGradient id="sky" cx=".35" cy=".02" r="1.16"><stop offset="0" stop-color="#ffdfae"/><stop offset="0.25" stop-color="#ffb075"/><stop offset="0.5" stop-color="#f26e65"/><stop offset="0.75" stop-color="#802341"/><stop offset="1" stop-color="#37102f"/></radialGradient>
+<linearGradient id="glow" x1="0" y1="0" x2=".35" y2="1"><stop offset="0" stop-color="#310b30"/><stop offset="0.5" stop-color="#520d3a"/><stop offset="1" stop-color="#300a32"/></linearGradient>
+<filter id="f0" x="-100%" y="-150%" width="300%" height="400%"><feGaussianBlur stdDeviation="19"/></filter>
+<filter id="f1" x="-100%" y="-150%" width="300%" height="400%"><feGaussianBlur stdDeviation="8"/></filter>
+<filter id="f2" x="-100%" y="-150%" width="300%" height="400%"><feGaussianBlur stdDeviation="2.4"/></filter>
+<filter id="f3" x="-100%" y="-150%" width="300%" height="400%"><feGaussianBlur stdDeviation="0.65"/></filter>
+<g id="mark" fill="none" stroke="url(#glow)" stroke-linejoin="round" stroke-linecap="round" transform="rotate(0 128 128)"><path stroke-width="30" d="M56 96 V134 C56 191 128 191 128 134 V80 V134 C128 191 200 191 200 134 V96"/></g>
+</defs>
+<rect width="256" height="256" fill="url(#sky)"/>
+<use xlink:href="#mark" opacity="1" filter="url(#f0)"/>
+<use xlink:href="#mark" opacity="0.9" filter="url(#f1)"/>
+<use xlink:href="#mark" opacity="0.8" filter="url(#f2)"/>
+<use xlink:href="#mark" opacity="0.68" filter="url(#f3)"/>
+</svg>
