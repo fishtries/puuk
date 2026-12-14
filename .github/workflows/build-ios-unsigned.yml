@@ -83,8 +83,8 @@ jobs:
 
           echo "Starting xcodebuild archive..."
           xcodebuild archive \
-            -workspace ios/Puuk.xcworkspace \
-            -scheme Puuk \
+            -workspace ios/puuk.xcworkspace \
+            -scheme puuk \
             -configuration Release \
             -sdk iphoneos \
             -destination "generic/platform=iOS" \
