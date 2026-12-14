@@ -74,12 +74,24 @@ const artwork = {
   },
 };
 
+// Additional families share existing artwork and animation slots, never IDs.
+export const sharedPalettes = new Map([
+  ['blues', 'jazz'],
+  ['classical', 'soundtracks'],
+  ['brass-military', 'funk-disco'],
+  ['children', 'pop'],
+]);
+
+export function genrePalette(id) {
+  return sharedPalettes.get(id) ?? id;
+}
+
 export function genreArtwork(item) {
   // These two styles have their own art direction in the reference.
   if (item?.kind === 'style') {
     if (item.id === 'dream-pop') return artwork.pop;
     if (item.id === 'indie-rock') return artwork['folk-country'];
-    return artwork[item.parent_id] ?? artwork.pop;
+    return artwork[genrePalette(item.parent_id)] ?? artwork.pop;
   }
-  return artwork[item?.id] ?? artwork.pop;
+  return artwork[genrePalette(item?.id)] ?? artwork.pop;
 }

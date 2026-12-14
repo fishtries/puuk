@@ -1,4 +1,5 @@
 import { getTrackId } from '../../shared/domain/trackAdapter';
+import { sharedPalettes } from '../search/genreArtwork';
 
 export const defaultMoods = [
   'electronic',
@@ -36,7 +37,8 @@ export function genreLabel(item, language) {
 
 // Build the lookup once per catalog. Queue entries often have only a track ID.
 export function createTrackMoodResolver(catalog, language = 'en') {
-  const families = new Map(Object.keys(motionIndex).map(family => [family, { family, style: null }]));
+  const ids = [...Object.keys(motionIndex), ...sharedPalettes.keys()];
+  const families = new Map(ids.map(family => [family, { family, style: null }]));
   const names = new Map(families);
   for (const item of [...(catalog?.families ?? []), ...(catalog?.styles ?? [])]) {
     const base = families.get(item.parent_id) ?? families.get(item.id);

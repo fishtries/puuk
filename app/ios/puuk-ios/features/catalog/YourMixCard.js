@@ -24,7 +24,7 @@ import { Ionicons } from '@expo/vector-icons';
 import * as Haptics from 'expo-haptics';
 
 import { PlaybackLoadingContext, TrackCardContext } from '../../shared/components/TrackCard';
-import { genreArtwork } from '../search/genreArtwork';
+import { genreArtwork, genrePalette } from '../search/genreArtwork';
 import { genreLabel, motionIndex, visibleMoods } from './homeMoods';
 import MixStyleMenu from './MixStyleMenu';
 
@@ -92,7 +92,7 @@ function moodArtwork(family) {
   return {
     id: family.id,
     name: family.name_en || family.name_ru || family.id,
-    index: motionIndex[family.id] ?? 0,
+    index: motionIndex[genrePalette(family.id)] ?? 0,
     color: art.playBackgroundColor,
     pill: art.portrait,
     still: art.still,

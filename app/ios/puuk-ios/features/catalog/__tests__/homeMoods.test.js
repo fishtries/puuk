@@ -1,4 +1,6 @@
 import { createTrackMoodResolver, motionIndex, rankHomeMoods, visibleMoods } from '../homeMoods';
+import { genreArtwork, genrePalette } from '../../search/genreArtwork';
+import { TRANSLATIONS } from '../../../shared/localization/translations';
 
 const families = ['rock', 'jazz', 'ambient', 'pop', 'hip-hop', 'latin', 'electronic']
   .map(id => ({ id, track_count: 10 }));
@@ -60,6 +62,23 @@ test('maps all twelve genre tags to shader slots before the catalog arrives', ()
   expect(Object.values(motionIndex)).toEqual(Array.from({ length: 12 }, (_, i) => i + 1));
   for (const id of Object.keys(motionIndex)) expect(resolve({ genre: id })?.family).toBe(id);
 });
+
+test.each(['blues', 'classical', 'brass-military', 'children'])(
+  'keeps %s distinct when sharing an existing visual palette', (id) => {
+    const resolve = createTrackMoodResolver({
+      families: [{ id }], styles: [{ id: 'style', parent_id: id, name_en: 'Style' }],
+      memberships: { 1: ['style'] },
+    });
+    expect(resolve({ id: 1 })).toEqual({ family: id, style: 'Style' });
+    expect(createTrackMoodResolver(null)({ aurora_family: id })).toEqual({ family: id, style: null });
+    expect(motionIndex[genrePalette(id)]).toBeGreaterThan(0);
+    expect(genreArtwork({ id })).toBe(genreArtwork({ kind: 'style', parent_id: id }));
+    for (const language of ['ru', 'en']) {
+      expect(TRANSLATIONS[language][`mood.${id}`]).toBeTruthy();
+      expect(TRANSLATIONS[language][`genreMixDescription.${id}`]).toBeTruthy();
+    }
+  },
+);
 
 test('uses a matching localized subgenre without mixing families or echoing the genre', () => {
   const data = {
