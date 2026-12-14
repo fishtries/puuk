@@ -1,49 +1,26 @@
 """Read-only color and subtitle hints, independent of genre membership and ranking."""
-import json
 import logging
 import math
-from functools import lru_cache
-from pathlib import Path
 
 import db
 from config import COLLECTION_NAME
-from services.genre_mixes import family_for_style
+from services.genre_taxonomy import DISCOGS_LABELS, FAMILIES, family_for_label, family_for_style, infer_family
 from services.media_locations import qdrant_point_id
 from services.personalized_recommendation_service import get_effective_genres
 from services.recommendation_service import client
 
 
-_ROOTS = {
-    "Electronic": "electronic", "Hip Hop": "hip-hop", "Rock": "rock",
-    "Jazz": "jazz", "Reggae": "reggae", "Pop": "pop", "Latin": "latin",
-    "Folk, World, & Country": "folk-country", "Funk / Soul": "rnb-soul",
-    "Stage & Screen": "soundtracks",
-}
-
-
-@lru_cache(maxsize=1)
-def _discogs_palettes():
-    path = Path(__file__).resolve().parents[1] / "genre_discogs400-discogs-effnet-1.json"
-    try:
-        labels = json.loads(path.read_text(encoding="utf-8"))["classes"]
-        if len(labels) == 400:
-            return tuple(_label_hint(label) for label in labels)
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        logging.getLogger(__name__).warning("Discogs palette labels unavailable")
-    return ()
-
-
 def _hint(family, style):
     hint = {"aurora_family": family}
-    if style and style.casefold().replace(" ", "-") != family:
+    if style and style.casefold() != FAMILIES[family][1].casefold():
         hint["aurora_style"] = style
     return hint
 
 
 def _label_hint(label):
-    root, _, style = label.partition("---")
+    _, _, style = label.partition("---")
     # Ambient, disco and other Puuk families can share a Discogs root.
-    family = family_for_style(style) or _ROOTS.get(root)
+    family = family_for_label(label)
     return _hint(family, style) if family else None
 
 
@@ -75,9 +52,10 @@ def point_hint(point):
         return None
     if not all(isinstance(v, (int, float)) and math.isfinite(v) for v in vector):
         return None
+    if inferred := infer_family(vector):
+        return tag_hint({"auto_genres": [inferred]})
     best = max(range(len(vector)), key=vector.__getitem__)
-    palettes = _discogs_palettes()
-    return palettes[best] if palettes and vector[best] > 0 else None
+    return _label_hint(DISCOGS_LABELS[best]) if DISCOGS_LABELS and vector[best] > 0 else None
 
 
 def track_hint(track_id):

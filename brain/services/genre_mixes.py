@@ -11,29 +11,12 @@ from types import SimpleNamespace
 import db
 from repositories.recording_reviews import blocked_track_ids
 from services.genre_normalization import normalize_genre
+from services.genre_taxonomy import FAMILIES, family_for_style
 from services.personalized_recommendation_service import get_effective_genres, generate_genre_playlist
 from services.recommendation_service import build_wave_track_payload
 
-_FAMILY_STYLES = {
-    "electronic": ("Электроника", "Electronic", "House|Drum & Bass|Jungle|Vaporwave|Breakbeat|Big Beat|Breakcore|Breaks|Techno|Downtempo|Electro House|Juke|Speedcore|Electronic|Industrial|Speed Garage|UK Garage|Trip Hop|Electro|Gabber|Synthwave|Chiptune|Dance & EDM|Euro House|Ghetto House|Happy Hardcore|Tropical House|Chillwave|Dance|Dubstep|Garage House|Hypertrance|Sextrance|Trance|Trancegaze|UK Hardcore|Nu-Disco|Bassline|Deep Techno|Dub Techno|EBM|EmoTrance|Eurodance|Halftime|Hands Up|Hard House|Hardstyle|Italo House|Italodance|Nightcore|Progressive Breaks|Rhythmic Noise|Tech Trance|Tr5nce|Trance5"),
-    "hip-hop": ("Хип-хоп", "Hip-Hop", "Trap|Cloud Rap|Boom Bap|Rusrap|Gangsta|Horrorcore|Jazzy Hip-Hop|Hip-Hop|Hardcore Hip-Hop|Britcore|Crunk|G-Funk|Phonk|Pop Rap|Turntablism"),
-    "pop": ("Поп", "Pop", "K-pop|Pop|Dance-pop|J-pop"),
-    "latin": ("Латина", "Latin", "Rumba|Salsa|Son|Afro-Cuban|Boogaloo|Cubano|Latin|Samba|Baile Funk|Batucada|Bossa Nova|Cha-Cha|Guaguancó|Merengue|MPB|Reggaeton"),
-    "ambient": ("Эмбиент", "Ambient", "Ambient|Illbient|New Age|Dark Ambient"),
-    "rock": ("Рок", "Rock", "Alternative Rock|Indie Rock|Punk|Dream Pop|Hard Rock|Nu Metal|Pop Rock|Rock|Rock & Roll|Shoegaze|Twist"),
-    "folk-country": ("Фолк и кантри", "Folk & Country", "Flamenco|Country"),
-    "funk-disco": ("Фанк и диско", "Funk & Disco", "Disco|Funk|Boogie"),
-    "rnb-soul": ("R&B и соул", "R&B & Soul", "New Jack Swing|RnB/Swing|Soul|Contemporary R&B"),
-    "jazz": ("Джаз", "Jazz", "Jazz-Funk|Acid Jazz|Future Jazz"),
-    "reggae": ("Регги", "Reggae", "Ragga"),
-    "soundtracks": ("Саундтреки", "Soundtracks", "Soundtrack|Score"),
-}
-_RU_STYLE_NAMES = {"jungle": "Джангл"}
-_ALIAS_CANONICAL = {
-    "drum n bass": "Drum & Bass", "drum'n'bass": "Drum & Bass", "drum 'n' bass": "Drum & Bass",
-    "boombap": "Boom Bap", "bossanova": "Bossa Nova", "джангл": "Jungle",
-    "rusrap": "Rusrap", "hip hop": "Hip-Hop",
-}
+_RU_STYLE_NAMES = {en.casefold(): ru for ru, en in FAMILIES.values()}
+_RU_STYLE_NAMES["jungle"] = "Джангл"
 _SNAPSHOT_TTL = 20 * 60
 _MAX_SNAPSHOTS = 128
 _SNAPSHOTS = OrderedDict()  # opaque token -> immutable server-owned run snapshot
@@ -45,28 +28,10 @@ def _key(value):
     return " ".join(str(value).replace("\ufeff", "").casefold().split()).replace("’", "'")
 
 
-def _canonical_name(value):
-    key = _key(value)
-    if key in _ALIAS_CANONICAL:
-        return _ALIAS_CANONICAL[key]
-    return normalize_genre(value) or ""
-
-
-_STYLE_FAMILIES = {
-    _key(_canonical_name(name)): family_id
-    for family_id, (_, _, styles) in _FAMILY_STYLES.items()
-    for name in styles.split("|")
-}
-
-
-def family_for_style(name):
-    return _STYLE_FAMILIES.get(_key(_canonical_name(name)))
-
-
 def _style_id(name):
-    key = _key(_canonical_name(name))
+    key = _key(normalize_genre(name) or "")
     slug = re.sub(r"[^a-z0-9]+", "-", key.replace("&", "and").replace("'", "")).strip("-")
-    return slug
+    return slug or hashlib.sha256(key.encode()).hexdigest()[:16]
 
 
 def _catalog_rows():
@@ -77,7 +42,7 @@ def _catalog_rows():
 
 def _project_catalog(rows):
     family_defs = {}
-    for family_id, (ru, en, _) in _FAMILY_STYLES.items():
+    for family_id, (ru, en) in FAMILIES.items():
         family_defs[family_id] = {"kind": "family", "id": family_id, "name_ru": ru,
                                   "name_en": en, "aliases": [en, ru], "track_count": 0,
                                   "parent_id": None}
@@ -87,7 +52,7 @@ def _project_catalog(rows):
         track_id = str(track["id"])
         style_ids = []
         for raw_name, _weight in get_effective_genres(track):
-            name = _canonical_name(raw_name)
+            name = normalize_genre(raw_name)
             if not name:
                 continue
             style_id = _style_id(name)
@@ -111,7 +76,7 @@ def _project_catalog(rows):
                        "name_ru": _RU_STYLE_NAMES.get(normalized, name), "name_en": name,
                        "aliases": list(dict.fromkeys(aliases)),
                        "track_count": len(style_track_ids[style_id]),
-                       "parent_id": _STYLE_FAMILIES.get(normalized)})
+                       "parent_id": family_for_style(name)})
 
     for family_id, family in family_defs.items():
         track_ids = set()
@@ -123,7 +88,7 @@ def _project_catalog(rows):
                       key=lambda item: (-item["track_count"], item["id"]))
     styles.sort(key=lambda item: (-item["track_count"], _key(item["name_en"]), item["id"]))
     version_source = [(str(row["id"]), row.get("genre"), row.get("auto_genres")) for row in rows]
-    version = hashlib.sha256(json.dumps([version_source, memberships], sort_keys=True, default=str).encode()).hexdigest()[:24]
+    version = hashlib.sha256(json.dumps([version_source, memberships, styles], sort_keys=True, default=str).encode()).hexdigest()[:24]
     return {"version": version, "families": families, "styles": styles, "memberships": memberships}
 
 

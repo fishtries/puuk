@@ -614,6 +614,38 @@ def update_track_auto_genres(
     conn.close()
 
 
+def tracks_missing_auto_genres(after_id: str, limit: int, *, empty_model=None):
+    """Page by ID so filling earlier gaps cannot skip the next batch."""
+    with closing(get_connection()) as conn:
+        return conn.execute("""
+            SELECT id, file_path, file_size, file_mtime_ns, auto_genres, auto_genre_updated_at
+            FROM tracks
+            WHERE id > ? AND auto_genre_sync_pending = 0
+              AND ((? IS NULL AND auto_genres IS NULL)
+                   OR (auto_genre_model = ? AND auto_genres = '[]' AND auto_genre_status = 'classified'))
+              AND audio_review_blocked = 0 AND file_size > 0 AND file_mtime_ns > 0
+            ORDER BY id LIMIT ?
+        """, (after_id, empty_model, empty_model, limit)).fetchall()
+
+
+def fill_missing_auto_genres(results) -> int:
+    """Only apply results while the same recording still needs classification."""
+    with closing(get_connection()) as conn, conn:
+        changed = conn.executemany("""
+            UPDATE tracks SET auto_genres = :auto_genres, auto_genre_model = :auto_genre_model,
+                auto_genre_updated_at = :auto_genre_updated_at, auto_genre_status = 'classified'
+            WHERE id = :id AND file_path = :file_path
+              AND file_size = :file_size AND file_mtime_ns = :file_mtime_ns
+              AND auto_genre_sync_pending = 0 AND audio_review_blocked = 0
+              AND auto_genres IS :previous_genres AND auto_genre_updated_at IS :previous_updated_at
+              AND (auto_genres IS NULL OR
+                   (auto_genres = '[]' AND auto_genre_status = 'classified' AND auto_genre_model = :auto_genre_model))
+        """, results).rowcount
+        if changed:
+            bump_catalog_version(conn)
+        return changed
+
+
 def get_pending_auto_genre_syncs() -> List[Dict[str, Any]]:
     """Возвращает auto-жанры, которые не удалось доставить в Qdrant."""
     conn = get_connection()

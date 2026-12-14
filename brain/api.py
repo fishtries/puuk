@@ -31,6 +31,10 @@ LOUDNESS_SYNC_ENABLED = config.LOUDNESS_SYNC_ENABLED
 LOUDNESS_SYNC_INTERVAL_SEC = config.LOUDNESS_SYNC_INTERVAL_SEC
 LOUDNESS_SYNC_LOCK_PATH = config.LOUDNESS_SYNC_LOCK_PATH
 
+GENRE_SYNC_ENABLED = os.getenv("GENRE_SYNC_ENABLED", "true").lower() in ("true", "1", "yes")
+GENRE_SYNC_INTERVAL_SEC = max(10, float(os.getenv("GENRE_SYNC_INTERVAL_SEC", "300")))
+GENRE_SYNC_LOCK_PATH = os.getenv("GENRE_SYNC_LOCK", "/tmp/puuk_genre_sync.lock")
+
 
 def _acquire_process_lock(path):
     """Ensures a single API process owns a periodic background task.
@@ -116,6 +120,20 @@ async def _loudness_sync_loop():
         await asyncio.sleep(LOUDNESS_SYNC_INTERVAL_SEC)
 
 
+async def _genre_sync_loop():
+    """Keep delivery independent of the loudness and embedding queues."""
+    from services.genre_sync_service import run_genre_sync
+
+    while True:
+        try:
+            counters = await asyncio.to_thread(run_genre_sync)
+            if counters["synced"] or counters["invalid"] or counters["stale"]:
+                print(f"[GenreSync] {counters}", flush=True)
+        except Exception:
+            logging.getLogger(__name__).exception("Genre sync failed, retrying on next pass")
+        await asyncio.sleep(GENRE_SYNC_INTERVAL_SEC)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # Uvicorn access records include complete URLs, including native media permissions.
@@ -164,6 +182,9 @@ async def lifespan(app: FastAPI):
         if loudness_owner is not None:
             loudness_task = asyncio.create_task(_loudness_sync_loop())
 
+    genre_owner = _acquire_process_lock(GENRE_SYNC_LOCK_PATH) if GENRE_SYNC_ENABLED else None
+    genre_task = asyncio.create_task(_genre_sync_loop()) if genre_owner is not None else None
+
     try:
         yield
     finally:
@@ -189,6 +210,14 @@ async def lifespan(app: FastAPI):
                 pass
         if loudness_owner is not None and loudness_owner is not True:
             loudness_owner.close()
+        if genre_task is not None:
+            genre_task.cancel()
+            try:
+                await genre_task
+            except asyncio.CancelledError:
+                pass
+        if genre_owner is not None and genre_owner is not True:
+            genre_owner.close()
 
 
 ENABLE_DOCS = os.getenv("ENABLE_DOCS", "false").lower() in ("true", "1", "yes")

@@ -5,11 +5,14 @@
 import re
 from typing import Optional
 
-# Разделители составных жанров в тегах: "Rock; Jazz", "Pop/Rock", "A, B".
-_GENRE_SPLIT_RE = re.compile(r"[;/,]")
+# A slash separates tags except inside these Discogs style names.
+_GENRE_TAG_RE = re.compile(r"(?:\bRnB/Swing\b|\bCut-up/DJ\b|[^;/,])+", re.I)
 
 # Значения жанра, не несущие информации.
-_EMPTY_GENRE_VALUES = {"", "unknown", "?"}
+_EMPTY_GENRE_VALUES = {
+    "", "unknown", "?", "music", "people & blogs", "entertainment",
+    "film & animation", "subgenre",
+}
 
 # Таблица алиасов: key (casefold) -> каноническое имя жанра.
 _GENRE_ALIASES = {
@@ -24,6 +27,12 @@ _GENRE_ALIASES = {
     "hip-hop": "Hip-Hop",
     "hiphop": "Hip-Hop",
     "rap": "Hip-Hop",
+    "хип-хоп": "Hip-Hop",
+    "хип хоп": "Hip-Hop",
+    "рэп": "Hip-Hop",
+    "джангл": "Jungle",
+    "dancepop": "Dance-pop",
+    "edm": "EDM",
     "electronic": "Electronic",
     "electronica": "Electronic",
     "electronica music": "Electronic",
@@ -49,8 +58,8 @@ def normalize_genre(raw_genre: Optional[str]) -> Optional[str]:
     """
     if raw_genre is None:
         return None
-    cleaned = " ".join(str(raw_genre).replace("\ufeff", "").split())
-    if not cleaned or cleaned.casefold() in _EMPTY_GENRE_VALUES:
+    cleaned = " ".join(str(raw_genre).replace("\ufeff", "").replace("’", "'").split())
+    if cleaned.casefold() in _EMPTY_GENRE_VALUES or not any(c.isalnum() for c in cleaned):
         return None
 
     alias = _GENRE_ALIASES.get(cleaned.casefold())
@@ -72,15 +81,11 @@ def extract_genres(raw_genre: Optional[str]) -> list[str]:
     if raw_genre is None:
         return []
 
-    # Slash is commonly a compound-tag separator, but also occurs inside a
-    # legitimate style label. Preserve known composite labels as one style.
     cleaned = " ".join(str(raw_genre).replace("\ufeff", "").split())
-    if cleaned.casefold() == "rnb/swing":
-        return ["RnB/Swing"]
 
     genres: list[str] = []
     seen: set[str] = set()
-    for part in _GENRE_SPLIT_RE.split(str(raw_genre)):
+    for part in _GENRE_TAG_RE.findall(cleaned):
         normalized = normalize_genre(part)
         if not normalized:
             continue

@@ -11,6 +11,7 @@ from typing import Any, Dict, List, Optional
 import numpy as np
 
 from services.genre_normalization import normalize_genre
+from services.genre_taxonomy import DISCOGS_LABELS, DISCOGS_MODEL, infer_family
 
 logger = logging.getLogger(__name__)
 
@@ -33,7 +34,7 @@ class AudioGenreClassifier:
         self.top_k = top_k
         self.labels: List[str] = []
         self.genre_model = None
-        self.model_name = "genre_discogs400-discogs-effnet-1"
+        self.model_name = DISCOGS_MODEL
 
         if labels_path and os.path.exists(labels_path):
             try:
@@ -161,4 +162,10 @@ class AudioGenreClassifier:
             if len(results) >= self.top_k:
                 break
 
+        # A family is not evidence for any one of its subgenres. Keep the
+        # existing style threshold and only supplement an empty prediction.
+        if not results and tuple(self.labels) == DISCOGS_LABELS:
+            family = infer_family(mean_scores.tolist())
+            if family:
+                results.append(family)
         return results
