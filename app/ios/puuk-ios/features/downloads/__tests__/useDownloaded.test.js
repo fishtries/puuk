@@ -4,6 +4,7 @@ import useDownloaded from '../useDownloaded';
 let mockSession = { activationId: 'a' },
   mockListener,
   mockStatus = 'available';
+jest.mock('../../../shared/api/api', () => ({ SERVER_URL: 'https://puuk.app' }));
 jest.mock('../../../offline', () => ({
   excludedDownloads: jest.fn(async () => new Set()),
   FAVORITES_COLLECTION: { kind: 'favorites', collectionId: 'favorites' },
@@ -40,6 +41,45 @@ function Probe({ enabled = true, includeStorageStatus = true, render }) {
     </>
   );
 }
+test('distinguishes an opening library from a failed scan and a missing session', async () => {
+  const { listSavedCollections } = require('../../../offline/collections');
+  let reject;
+  listSavedCollections.mockImplementationOnce(() => new Promise((_, fail) => { reject = fail; }));
+  const render = jest.fn(() => null);
+  let tree;
+  await act(async () => { tree = TestRenderer.create(<Probe render={render} />); });
+  expect(render.mock.calls.map(([value]) => value)).toEqual([undefined]);
+  await act(async () => reject(new Error('Unavailable')));
+  expect(render).toHaveBeenLastCalledWith(null);
+  act(() => tree.unmount());
+
+  mockSession = null;
+  await act(async () => { tree = TestRenderer.create(<Probe render={render} />); });
+  expect(render).toHaveBeenLastCalledWith(null);
+  act(() => tree.unmount());
+  mockSession = { activationId: 'a' };
+});
+
+test('normalizes snapshot artwork once and keeps download progress aligned', async () => {
+  const { readCollection } = require('../../../offline');
+  const { collectionProgress } = require('../../../offline/collections');
+  readCollection.mockResolvedValueOnce({ tracks: [
+    { track_id: 0 }, { title: 'No ID' }, { id: 'a/b' }, { id: 2, coverArt: 'file:///custom.jpg' },
+  ] });
+  collectionProgress.mockImplementationOnce(async (_, ids) => ({
+    tracks: ids.map(trackId => ({ trackId, state: 'ready' })),
+  }));
+  const render = jest.fn(() => null);
+  let tree;
+  await act(async () => { tree = TestRenderer.create(<Probe render={render} />); });
+  const [collection] = render.mock.lastCall[0].collections;
+  expect(collection.tracks.map(track => track.coverArt)).toEqual([
+    'https://puuk.app/api/cover/0', 'https://puuk.app/api/cover/a%2Fb', 'file:///custom.jpg',
+  ]);
+  expect(collection.progress.tracks.map(entry => entry.trackId)).toEqual(['0', 'a/b', '2']);
+  act(() => tree.unmount());
+});
+
 test('clears previous owner data when mockSession closes', async () => {
   let tree;
   await act(async () => {

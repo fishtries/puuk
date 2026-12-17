@@ -19,6 +19,7 @@ export const TrackSwipeEdgesContext = createContext(false);
 
 export default React.memo(function TrackCard({
   track,
+  coverSource,
   onPress,
   onPressEllipsis,
   number,
@@ -96,7 +97,7 @@ export default React.memo(function TrackCard({
       {number != null ? (
         <Text style={styles.number}>{number}</Text>
       ) : (
-        <CoverImage source={track.coverArt} style={styles.cover} />
+        <CoverImage source={coverSource ?? track.coverArt} style={styles.cover} />
       )}
       <View style={styles.copy}>
         <Text style={[styles.title, isPlaying && { color: accent }]} numberOfLines={1} ellipsizeMode="tail">
@@ -154,6 +155,10 @@ export default React.memo(function TrackCard({
       {menuControl ??
         (trackMenu.enabled && hasNativeTrackMenu() && trackMenu.menuActions?.length > 0 ? (
           <MenuView
+            accessible
+            accessibilityRole="button"
+            accessibilityLabel={menuLabel ?? translate('trackOptions')}
+            testID={menuTestID}
             actions={trackMenu.menuActions}
             themeVariant="dark"
             shouldOpenOnLongPress={false}
@@ -161,13 +166,8 @@ export default React.memo(function TrackCard({
             onCloseMenu={handleCloseEllipsisMenu}
             onPressAction={handleEllipsisAction}
           >
-            <View
-              style={styles.control}
-              accessibilityRole="button"
-              testID={menuTestID}
-              accessibilityLabel={menuLabel ?? translate('trackOptions')}
-            >
-              <Ionicons name="ellipsis-horizontal" size={20} color="#aaaaaf" />
+            <View accessible={false} style={styles.control}>
+              <Ionicons accessible={false} name="ellipsis-horizontal" size={20} color="#aaaaaf" />
             </View>
           </MenuView>
         ) : (

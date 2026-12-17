@@ -1,4 +1,6 @@
 import { useEffect, useState } from 'react';
+import { SERVER_URL } from '../../shared/api/api';
+import { normalizeTrack } from '../../shared/domain/trackAdapter';
 import { getBackgroundDownloadStatus } from '../../offline/downloads/runtime';
 import { overlayFavorites } from '../../offline/collections/runtime';
 import { getRatingOverlay } from '../../offline/outbox/runtime';
@@ -34,7 +36,11 @@ async function loadCollections(session) {
     const tracks = key.kind === 'favorites'
       ? overlayFavorites(snapshot.tracks, await getRatingOverlay(session))
       : snapshot.tracks;
-    return { ...snapshot, key, tracks };
+    return {
+      ...snapshot,
+      key,
+      tracks: tracks.map(track => normalizeTrack(track, { serverUrl: SERVER_URL })).filter(Boolean),
+    };
   }));
   const items = snapshots.filter(Boolean);
   const membership = new Map();
@@ -82,24 +88,26 @@ function pendingChanges() {
 }
 
 export default function useDownloaded(enabled = true, { includeStorageStatus = true } = {}) {
-  const [data, setData] = useState(null);
+  // undefined while opening, null once we know the library is unavailable.
+  const [data, setData] = useState(undefined);
   useEffect(() => {
     if (!enabled) return;
     let alive = true;
     let running = false;
     let pending = null;
-    let session = null;
+    let session;
     let index = null;
     let snapshot = null;
 
     const flush = async () => {
       if (running) return;
       running = true;
+      let owner;
       try {
         while (alive && pending) {
           const changes = pending;
           pending = null;
-          const owner = session;
+          owner = session;
           if (!owner) continue;
           const current = () => alive && owner === session && isOfflineSessionCurrent(owner);
           const full = changes.full || !snapshot;
@@ -144,7 +152,7 @@ export default function useDownloaded(enabled = true, { includeStorageStatus = t
           setData(snapshot);
         }
       } catch {
-        if (alive) {
+        if (alive && session === owner) {
           snapshot = null;
           setData(null);
         }
@@ -163,7 +171,10 @@ export default function useDownloaded(enabled = true, { includeStorageStatus = t
         index = null;
         snapshot = null;
         pending = null;
-        setData((prev) => (owner && prev && prev.session === owner ? prev : null));
+        setData(prev => {
+          if (!owner) return null;
+          return prev?.session === owner ? prev : undefined;
+        });
       }
       if (!owner) return;
       const changes = pending ?? pendingChanges();
@@ -188,5 +199,6 @@ export default function useDownloaded(enabled = true, { includeStorageStatus = t
     const unsubscribe = subscribeOfflineAvailability(refresh);
     return () => { alive = false; unsubscribe(); };
   }, [enabled, includeStorageStatus]);
-  return data && isOfflineSessionCurrent(data.session) ? data : null;
+  if (data && !isOfflineSessionCurrent(data.session)) return enabled ? undefined : null;
+  return data;
 }

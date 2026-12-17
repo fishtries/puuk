@@ -165,7 +165,13 @@ it('gives the same track card unified native menus on long press and ellipsis ta
 
   // Ellipsis native menu uses the exact same actions and also pauses swipe while open
   expect(longPressMenu.findAllByProps({ testID: 'options' })).toHaveLength(0);
-  expect(ellipsisMenu.findByProps({ testID: 'options' })).toBeTruthy();
+  expect(ellipsisMenu.props).toMatchObject({
+    accessible: true,
+    testID: 'options',
+    accessibilityRole: 'button',
+    accessibilityLabel: 'Track options',
+  });
+  expect(ellipsisMenu.props.children.props.accessible).toBe(false);
   act(() => ellipsisMenu.props.onOpenMenu());
   expect(swipeEnabled()).toBe(false);
   act(() => ellipsisMenu.props.onPressAction({ nativeEvent: { event: 'album' } }));

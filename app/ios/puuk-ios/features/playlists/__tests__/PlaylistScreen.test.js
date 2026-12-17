@@ -393,6 +393,9 @@ describe('PlaylistScreen - Stage 8 Slice 5 track normalization & removal', () =>
     const [longPressMenu, menu] = renderer.root.findAllByType(MenuView);
     expect(longPressMenu.props.shouldOpenOnLongPress).toBe(true);
     expect(menu.props.shouldOpenOnLongPress).toBe(false);
+    expect(menu.props).toMatchObject({
+      accessible: true, accessibilityRole: 'button', accessibilityLabel: 'Actions for Zero Favorite',
+    });
     expect(longPressMenu.props.actions).toEqual(menu.props.actions);
     expect(menu.props.actions.map((action) => action.id)).toEqual(
       ['add_to_playlist', 'edit_track', 'remove'],
