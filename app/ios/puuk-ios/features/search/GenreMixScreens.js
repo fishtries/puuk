@@ -140,7 +140,7 @@ export function GenreMixSearchSection({ navigation, catalog, loading, error, off
   const t = useTranslation();
   const animate = useGenreMotion(navigation, isActive);
   const { width, height } = useWindowDimensions();
-  const tileWidth = (width - 32 - 24) / 3;
+  const tileWidth = (width - 40 - 24) / 3;
   const [gridTop, setGridTop] = useState(0);
   const [rowBounds, setRowBounds] = useState({});
   const capsuleViews = useRef(new Map());

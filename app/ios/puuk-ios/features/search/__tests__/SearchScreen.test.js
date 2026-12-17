@@ -144,19 +144,20 @@ describe('SearchScreen - Stage 8 Slice 4 track normalization & identity', () => 
       expect(renderer.root.findAllByType(TextInput)).toHaveLength(1);
       expect(renderer.root.findAllByType(TabContentPlaceholder)).toHaveLength(0);
       act(() => renderer.root.findByType(TextInput).props.onFocus());
-      act(() => renderer.root.findByType(TextInput).props.onChangeText('j'));
       expect(renderer.root.findAllByType(TabContentPlaceholder)).toHaveLength(1);
       await act(async () => reject(new Error('Read failed')));
       expect(renderer.root.findAllByType(TabContentPlaceholder)).toHaveLength(0);
+      expect(renderer.root.findAllByProps({ testID: 'search-history-empty' }).length).toBeGreaterThan(0);
     } finally {
       act(() => renderer.unmount());
     }
   });
 
-  test('does not show search history or recent findings for an empty query', async () => {
+  test('shows search history immediately on empty focus, hides it while typing, and returns to genres on cancel', async () => {
     Storage.getItemAsync.mockResolvedValueOnce(JSON.stringify({ queries: ['Jungle'], findings: [
       { type: 'artist', item: { id: 8, name: 'Portishead' } },
     ] }));
+    const hideKeyboard = jest.spyOn(Keyboard, 'dismiss');
     let renderer;
     await act(async () => {
       renderer = TestRenderer.create(
@@ -165,9 +166,65 @@ describe('SearchScreen - Stage 8 Slice 4 track normalization & identity', () => 
         </SearchHistoryProvider>,
       );
     });
-    act(() => renderer.root.findByType(TextInput).props.onFocus());
-    expect(renderer.root.findAllByProps({ children: 'searchHistory' })).toHaveLength(0);
-    expect(renderer.root.findAllByProps({ children: 'searchRecentFindings' })).toHaveLength(0);
+    const input = renderer.root.findByType(TextInput);
+    try {
+      // Idle (unfocused, empty): shows genre grid, hides history and Cancel
+      expect(renderer.root.findAllByProps({ children: 'Genre Mixes' }).length).toBeGreaterThan(0);
+      expect(renderer.root.findAllByProps({ children: 'Search history' })).toHaveLength(0);
+      expect(renderer.root.findAllByProps({ children: 'Recent finds' })).toHaveLength(0);
+      expect(renderer.root.findAllByProps({ accessibilityLabel: 'Cancel' })).toHaveLength(0);
+
+      // Focus on empty field: opens history & recent findings immediately
+      act(() => input.props.onFocus());
+      expect(renderer.root.findAllByProps({ children: 'Genre Mixes' })).toHaveLength(0);
+      expect(renderer.root.findAllByProps({ children: 'Search history' }).length).toBeGreaterThan(0);
+      expect(renderer.root.findAllByProps({ children: 'Recent finds' }).length).toBeGreaterThan(0);
+      expect(renderer.root.findAllByProps({ accessibilityLabel: 'Cancel' }).length).toBeGreaterThan(0);
+
+      // Typing a query: hides history so live results own the viewport
+      act(() => input.props.onChangeText('j'));
+      expect(renderer.root.findAllByProps({ children: 'Search history' })).toHaveLength(0);
+      expect(renderer.root.findAllByProps({ children: 'Recent finds' })).toHaveLength(0);
+
+      // Clearing query while focused: returns directly to history
+      act(() => renderer.root.findByProps({ accessibilityLabel: 'Clear search' }).props.onPress());
+      expect(renderer.root.findAllByProps({ children: 'Search history' }).length).toBeGreaterThan(0);
+      expect(renderer.root.findAllByProps({ children: 'Recent finds' }).length).toBeGreaterThan(0);
+
+      // Pressing Cancel: dismisses keyboard and returns to genre grid
+      act(() => renderer.root.findByProps({ accessibilityLabel: 'Cancel' }).props.onPress());
+      expect(hideKeyboard).toHaveBeenCalled();
+      expect(renderer.root.findAllByProps({ children: 'Genre Mixes' }).length).toBeGreaterThan(0);
+      expect(renderer.root.findAllByProps({ children: 'Search history' })).toHaveLength(0);
+      expect(renderer.root.findAllByProps({ accessibilityLabel: 'Cancel' })).toHaveLength(0);
+    } finally {
+      hideKeyboard.mockRestore();
+      act(() => renderer.unmount());
+    }
+  });
+
+  test('does not show empty state when only genre styles match the query', async () => {
+    const style = { kind: 'style', id: 'jungle', name_ru: 'Джангл', name_en: 'Jungle', aliases: ['джангл'], parent_id: 'electronic', track_count: 2 };
+    authFetch.mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({ tracks: [], albums: [], artists: [] }),
+    });
+    let renderer;
+    await act(async () => {
+      renderer = TestRenderer.create(
+        <SearchHistoryProvider userId={1} serverUrl="https://puuk.app">
+          <SearchScreen navigation={mockNavigation}
+            genreCatalog={{ version: 'v1', families: [], styles: [style], memberships: {} }} />
+        </SearchHistoryProvider>,
+      );
+    });
+    const input = renderer.root.findByType(TextInput);
+    await act(async () => {
+      input.props.onChangeText('джангл');
+      jest.advanceTimersByTime(400);
+    });
+    expect(renderer.root.findAllByProps({ testID: 'genre-style-results' }).length).toBeGreaterThan(0);
+    expect(renderer.root.findAllByProps({ testID: 'empty-state' })).toHaveLength(0);
     act(() => renderer.unmount());
   });
 
@@ -220,7 +277,6 @@ describe('SearchScreen - Stage 8 Slice 4 track normalization & identity', () => 
     try {
       expect(button('Search again for Portishead')).toBeUndefined();
       act(() => input.props.onFocus());
-      act(() => input.props.onChangeText('p'));
       await act(async () => button('Search again for Portishead').props.onPress());
       expect(hideKeyboard).toHaveBeenCalled();
       expect(input.props.value).toBe('Portishead');
@@ -238,8 +294,6 @@ describe('SearchScreen - Stage 8 Slice 4 track normalization & identity', () => 
 
       await act(async () => renderer.root.findByProps({ testID: 'album-card-1' }).props.onPress());
       await act(async () => button('Clear search').props.onPress());
-      expect(renderer.root.findAllByProps({ children: 'Recent finds' })).toHaveLength(0);
-      act(() => input.props.onChangeText('z'));
       expect(renderer.root.findAllByProps({ children: 'Recent finds' }).length).toBeGreaterThan(0);
       const [storageKey, stored] = Storage.setItemAsync.mock.calls.at(-1);
       expect(storageKey).toContain('user_1');
@@ -593,10 +647,12 @@ describe('SearchScreen - Stage 8 Slice 4 track normalization & identity', () => 
     const previews = () => renderer.root.findAllByType(ArtistPreviewMenu).map(node => node.props.artist.id);
     act(() => {
       input.props.onFocus();
-      input.props.onChangeText('Echo');
     });
     expect(previews()).toEqual(['art_echo']);
-    act(() => input.props.onBlur());
+    act(() => {
+      input.props.onChangeText('Echo');
+      input.props.onBlur();
+    });
     await act(async () => { jest.advanceTimersByTime(400); });
     expect(previews()).toEqual(['art_echo', 'art_echoes']);
     expect(mockNavigation.navigate).not.toHaveBeenCalled();

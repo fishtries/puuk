@@ -10,6 +10,7 @@ import AlbumPreviewMenu from '../../shared/components/AlbumPreviewMenu';
 import ArtistPreviewMenu from '../../shared/components/ArtistPreviewMenu';
 import PlaylistPreviewMenu from '../../shared/components/PlaylistPreviewMenu';
 import EntityPreviewMenu, { hasNativePreviewMenu } from '../../shared/components/EntityPreviewMenu';
+import SearchBar from '../../shared/components/SearchBar';
 import TabContentPlaceholder from '../../shared/components/TabContentPlaceholder';
 import TrackCard from '../../shared/components/TrackCard';
 import useDownloaded from '../downloads/useDownloaded';
@@ -29,7 +30,6 @@ import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react'
 import {
   View,
   Text,
-  TextInput,
   StyleSheet,
   Platform,
   PlatformColor,
@@ -755,22 +755,12 @@ export default function LibraryScreen({
   return (
     <View style={styles.container} onLayout={onLibraryLayout}>
       {!!currentUser && (
-        <View style={[styles.groupedSurface, styles.searchField]}>
-          <LibrarySymbol name="magnifyingglass" fallback="search" size={18} />
-          <TextInput
-            accessibilityLabel={translate('librarySearch')}
-            placeholder={translate('librarySearch')}
-            placeholderTextColor={libraryColors.secondaryText}
-            style={styles.searchInput}
-            value={query}
-            onChangeText={setQuery}
-            clearButtonMode="always"
-            autoCorrect={false}
-            autoCapitalize="none"
-            returnKeyType="search"
-            keyboardAppearance="dark"
-          />
-        </View>
+        <SearchBar
+          accessibilityLabel={translate('librarySearch')}
+          placeholder={translate('librarySearch')}
+          value={query}
+          onChangeText={setQuery}
+        />
       )}
       {currentUser && searchTerm ? (
         <LibrarySearchResults
@@ -888,21 +878,6 @@ const styles = StyleSheet.create({
   container: {
     flex: 1,
     backgroundColor: libraryColors.background,
-  },
-  searchField: {
-    marginHorizontal: 20,
-    marginTop: 6,
-    marginBottom: 8,
-    paddingHorizontal: 12,
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-  },
-  searchInput: {
-    flex: 1,
-    minHeight: 44,
-    color: libraryColors.text,
-    fontSize: 17,
   },
   scrollContent: {
     paddingHorizontal: gridInset,

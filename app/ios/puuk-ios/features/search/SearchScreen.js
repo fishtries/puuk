@@ -8,11 +8,11 @@ import {
   TouchableOpacity,
   ScrollView,
   ActivityIndicator,
-  TextInput,
   Keyboard,
   Platform,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
+import SearchBar from '../../shared/components/SearchBar';
 import TabContentPlaceholder from '../../shared/components/TabContentPlaceholder';
 import SearchTrackCard from './SearchTrackCard';
 import { useSearchHistory, findingKey } from './useSearchHistory';
@@ -297,6 +297,13 @@ export default function SearchScreen({
     if (text.trim()) searchTimerRef.current = setTimeout(() => performSearch(text), 350);
   }, [cancelSearch, performSearch]);
 
+  const handleCancelSearch = useCallback(() => {
+    handleSearchChange('');
+    setInputFocused(false);
+    searchInputRef.current?.blur();
+    Keyboard.dismiss();
+  }, [handleSearchChange]);
+
   const submitQuery = (query) => {
     if (!query.trim()) return;
     save(query);
@@ -358,8 +365,9 @@ export default function SearchScreen({
   );
   const heading = (label) => <Text accessibilityRole="header" style={styles.sectionTitle}>{translate(label)}</Text>;
   const hasHistory = history.queries.length > 0 || history.findings.length > 0;
-  const showStart = !searchQuery.trim();
-  const showHistory = Boolean(searchQuery.trim()) && inputFocused;
+  const hasQuery = Boolean(searchQuery.trim());
+  const showStart = !hasQuery && !inputFocused;
+  const showHistory = !hasQuery && inputFocused;
   const historyHeader = (title, label, section) => (
     <View style={styles.historyHeader}>
       <Text accessibilityRole="header" style={[styles.sectionTitle, styles.historyTitle]}>
@@ -379,44 +387,23 @@ export default function SearchScreen({
   return (
     <View style={styles.container}>
       {/* ── Search Bar ── */}
-      <View style={styles.searchBarSection}>
-        <View style={styles.searchBarContainer}>
-          <Ionicons
-            name="search"
-            size={18}
-            color="#8e8e93"
-            style={styles.searchIcon}
-          />
-          <TextInput
-            ref={searchInputRef}
-            style={styles.searchInput}
-            placeholder={translate('searchPlaceholder')}
-            placeholderTextColor="#AEAEB2"
-            value={searchQuery}
-            onChangeText={handleSearchChange}
-            onFocus={() => setInputFocused(true)}
-            onBlur={() => setInputFocused(false)}
-            onSubmitEditing={() => submitQuery(searchQuery)}
-            returnKeyType="search"
-            autoCorrect={false}
-            autoCapitalize="none"
-            accessibilityLabel={translate('searchMusic')}
-          />
-          {searchQuery.length > 0 && (
-            <TouchableOpacity
-              onPress={() => {
-                handleSearchChange('');
-                searchInputRef.current?.focus();
-              }}
-              style={styles.searchClearBtn}
-              accessibilityRole="button"
-              accessibilityLabel={translate('clearSearch')}
-            >
-              <Ionicons name="close-circle" size={18} color="#8E8E93" />
-            </TouchableOpacity>
-          )}
-        </View>
-      </View>
+      <SearchBar
+        ref={searchInputRef}
+        value={searchQuery}
+        onChangeText={handleSearchChange}
+        onClear={() => {
+          handleSearchChange('');
+          searchInputRef.current?.focus();
+        }}
+        placeholder={translate('searchPlaceholder')}
+        accessibilityLabel={translate('searchMusic')}
+        onFocus={() => setInputFocused(true)}
+        onBlur={() => setInputFocused(false)}
+        onSubmitEditing={() => submitQuery(searchQuery)}
+        showCancel={inputFocused || hasQuery}
+        onCancel={handleCancelSearch}
+        accentColor={accentColor}
+      />
 
       {/* ── Content ── */}
       <ScrollView
@@ -424,7 +411,7 @@ export default function SearchScreen({
         style={styles.scrollView}
         contentContainerStyle={[
           styles.scrollContent,
-          { paddingBottom: showHistory ? 16 : currentTrack ? 100 : 70 },
+          { paddingBottom: inputFocused ? 16 : currentTrack ? 100 : 70 },
         ]}
         showsVerticalScrollIndicator={false}
         onScroll={(event) => setScrollOffset(event.nativeEvent.contentOffset.y)}
@@ -439,6 +426,16 @@ export default function SearchScreen({
           <Text accessibilityRole="alert" style={styles.historyError}>
             {translate('searchClearHistoryFailed')}
           </Text>
+        )}
+        {showHistory && !isRestoring && !hasHistory && !clearError && (
+          <Animated.View
+            entering={historyEntering}
+            exiting={historyExiting}
+            style={styles.historyEmpty}
+            testID="search-history-empty"
+          >
+            <Text style={styles.historyEmptyText}>{translate('searchInstructions')}</Text>
+          </Animated.View>
         )}
         {showHistory && !isRestoring && hasHistory && (
           <>
@@ -560,7 +557,7 @@ export default function SearchScreen({
         )}
 
         {/* Empty results */}
-        {!isSearching && !searchError && hasSearched && totalResults === 0 && (
+        {!isSearching && !searchError && hasSearched && totalResults === 0 && matchedGenreStyles.length === 0 && (
           <Animated.View
             entering={FadeIn.duration(400)}
             style={styles.emptyState}
@@ -596,7 +593,7 @@ export default function SearchScreen({
         )}
 
         {/* Bottom spacer */}
-        {!showHistory && <View style={{ height: 120 }} />}
+        {!inputFocused && <View style={{ height: 120 }} />}
       </ScrollView>
     </View>
   );
@@ -608,45 +605,13 @@ const styles = StyleSheet.create({
     flex: 1,
     backgroundColor: '#000',
   },
-  // ── Search Bar ──
-  searchBarSection: {
-    paddingHorizontal: 16,
-    paddingTop: 8,
-    paddingBottom: 10,
-  },
-  searchBarContainer: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: '#1C1C1E',
-    borderRadius: 12,
-    borderCurve: 'continuous',
-    paddingLeft: 12,
-    minHeight: 44,
-  },
-  searchIcon: {
-    marginRight: 8,
-  },
-  searchInput: {
-    flex: 1,
-    minHeight: 44,
-    fontSize: 16,
-    color: '#fff',
-    paddingVertical: 6,
-  },
-  searchClearBtn: {
-    width: 44,
-    minHeight: 44,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-
   // ── Scroll ──
   scrollView: {
     flex: 1,
   },
   scrollContent: {
     flexGrow: 1,
-    paddingHorizontal: 16,
+    paddingHorizontal: 20,
   },
   trackRow: {
     paddingLeft: 0,
@@ -682,6 +647,17 @@ const styles = StyleSheet.create({
     paddingHorizontal: 6,
   },
   historyError: { color: '#FF9491', marginVertical: 8 },
+  historyEmpty: {
+    paddingTop: 32,
+    paddingHorizontal: 16,
+    alignItems: 'center',
+  },
+  historyEmptyText: {
+    color: '#8E8E93',
+    fontSize: 14,
+    textAlign: 'center',
+    lineHeight: 20,
+  },
   allTracksButton: { flexDirection: 'row', gap: 4, minHeight: 44, alignItems: 'center', paddingLeft: 8 },
   queryRow: {
     flexDirection: 'row', alignItems: 'center', minHeight: 44, paddingVertical: 6, gap: 12,
@@ -798,7 +774,7 @@ const styles = StyleSheet.create({
   },
   emptyHint: {
     fontSize: 13,
-    color: '#666',
+    color: '#8E8E93',
     textAlign: 'center',
     lineHeight: 18,
   },
