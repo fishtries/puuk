@@ -1,5 +1,5 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { StyleSheet, View } from 'react-native';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { PixelRatio, StyleSheet, View } from 'react-native';
 import { GLView, getWorkletContext } from 'expo-gl';
 import { useFrameCallback, useSharedValue } from 'react-native-reanimated';
 import { scheduleOnRN } from 'react-native-worklets';
@@ -9,7 +9,7 @@ import { createRenderer } from './renderer';
 // that wrapper so they never cross threads or survive the surface.
 function drawFrame(gl, time, resume, controls) {
   'worklet';
-  const { index, isPlaying, loading, frameIntervalMs } = controls;
+  const { index, isPlaying, loading, frameIntervalMs, viewport } = controls;
   const first = !gl.puukAurora;
   if (first) {
     gl.puukAurora = { render: createRenderer(gl, index), elapsed: 0, lastTime: null };
@@ -26,7 +26,7 @@ function drawFrame(gl, time, resume, controls) {
     // genre blend. Allow a normal 30 Hz display tick with the 32 ms limiter.
     state.elapsed += Math.min(delta, Math.max(1000 / 30, frameIntervalMs));
   }
-  state.render(state.elapsed, index, isPlaying, loading || !!state.pendingLoad);
+  state.render(state.elapsed, index, isPlaying, loading || !!state.pendingLoad, viewport);
   state.pendingLoad = false;
   state.lastTime = time;
   return first;
@@ -35,7 +35,7 @@ function drawFrame(gl, time, resume, controls) {
 function UIFrames({ contextId, controls, onReady, onFallback }) {
   const inputs = useSharedValue(controls);
   const stopped = useSharedValue(false);
-  useEffect(() => {
+  useLayoutEffect(() => {
     inputs.value = controls;
   }, [inputs, controls]);
 
@@ -72,16 +72,26 @@ const ExpoAurora = React.memo(function ExpoAurora({
 }) {
   const [context, setContext] = useState(null);
   const [fallbackId, setFallbackId] = useState(null);
+  // Expo GL records drawingBufferWidth/Height when the context is created.
+  // The actual iOS drawable changes size when the mini-player appears.
+  const [viewport, setViewport] = useState();
+  const measureSurface = useCallback(({ nativeEvent: { layout } }) => {
+    const width = PixelRatio.getPixelSizeForLayoutSize(layout.width);
+    const height = PixelRatio.getPixelSizeForLayoutSize(layout.height);
+    if (width > 0 && height > 0) {
+      setViewport(prev => prev?.width === width && prev.height === height ? prev : { width, height });
+    }
+  }, []);
   const contextId = context?.contextId;
   const useUI = typeof getWorkletContext === 'function' && contextId != null && fallbackId !== contextId;
   const controls = useMemo(
-    () => ({ index, isPlaying, loading, frameIntervalMs }),
-    [index, isPlaying, loading, frameIntervalMs],
+    () => ({ index, isPlaying, loading, frameIntervalMs, viewport }),
+    [index, isPlaying, loading, frameIntervalMs, viewport],
   );
   const controlsRef = useRef(controls);
   const onReadyRef = useRef(onReady);
   const reportReady = useCallback(() => onReadyRef.current?.(), []);
-  useEffect(() => {
+  useLayoutEffect(() => {
     controlsRef.current = controls;
     onReadyRef.current = onReady;
   }, [controls, onReady]);
@@ -112,6 +122,7 @@ const ExpoAurora = React.memo(function ExpoAurora({
       <View style={styles.scaler}>
         <GLView
           style={styles.surface}
+          onLayout={measureSurface}
           msaaSamples={0}
           enableExperimentalWorkletSupport={typeof getWorkletContext === 'function'}
           onContextCreate={setContext}
@@ -136,8 +147,7 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
-  // Keep GLView at half resolution (~560x740 on @3x, still 2x sharper than the
-  // 288x304 scene FBO) and upscale on the GPU compositor with zero extra shader cost.
+  // Half-size backing surface. Measure inside the scaler, before compositing.
   scaler: {
     width: '50%',
     height: '50%',
