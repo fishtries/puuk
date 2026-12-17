@@ -10,6 +10,7 @@ import { libraryColors, useLibraryAccent } from './libraryTheme';
 const matches = (value, term) => Boolean(value?.toLowerCase().includes(term));
 
 export default function LibrarySearchResults({
+  bottomInset = 0,
   term, featured, collections, collectionStatus, onRetryCollections,
   favorites, downloads, renderCollectionPair, listRef,
   currentTrack, onPlayTrack, onPressEllipsis,
@@ -116,7 +117,7 @@ export default function LibrarySearchResults({
       keyboardShouldPersistTaps="handled"
       keyboardDismissMode="on-drag"
       automaticallyAdjustKeyboardInsets
-      contentContainerStyle={[styles.results, { paddingBottom: currentTrack ? 100 : 70 }]}
+      contentContainerStyle={[styles.results, { paddingBottom: bottomInset + 16 }]}
       ListEmptyComponent={!loading && !showError ? <Text style={styles.message}>{translate('noSearchResults')}</Text> : null}
       ListFooterComponent={footer}
     />

@@ -1,5 +1,10 @@
 import * as SecureStore from 'expo-secure-store';
 import {
+  DEFAULT_SETTINGS,
+  addSettingsListener,
+  getSettings,
+  loadSettings,
+  updateSetting,
   getSavedLastTrack,
   setSavedLastTrack,
   clearSavedLastTrack,
@@ -17,6 +22,30 @@ jest.mock('expo-secure-store', () => ({
   }),
   AFTER_FIRST_UNLOCK_THIS_DEVICE_ONLY: 1,
 }));
+
+test('tab style defaults to fade, publishes immediately, persists and rejects invalid values', async () => {
+  const key = 'puuk_app_settings';
+  expect(DEFAULT_SETTINGS.tabBarStyle).toBe('fade');
+  mockStore.set(key, '{}');
+  expect((await loadSettings()).tabBarStyle).toBe('fade');
+  const notify = jest.fn();
+  const unsubscribe = addSettingsListener(notify);
+  try {
+    const saved = updateSetting('tabBarStyle', 'pill');
+    expect(notify).toHaveBeenCalledWith(expect.objectContaining({ key: 'tabBarStyle', tabBarStyle: 'pill' }));
+    expect(getSettings().tabBarStyle).toBe('pill');
+    await saved;
+    expect(JSON.parse(mockStore.get(key)).tabBarStyle).toBe('pill');
+    expect((await loadSettings()).tabBarStyle).toBe('pill');
+    mockStore.set(key, JSON.stringify({ tabBarStyle: 'invalid' }));
+    expect((await loadSettings()).tabBarStyle).toBe('fade');
+    await updateSetting('tabBarStyle', 'pill');
+    await updateSetting('tabBarStyle', null);
+    expect(JSON.parse(mockStore.get(key)).tabBarStyle).toBe('fade');
+  } finally {
+    unsubscribe();
+  }
+});
 
 describe('shared/storage/settings - persisted last track (Stage 8 Slice 1)', () => {
   beforeEach(async () => {

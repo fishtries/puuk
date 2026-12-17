@@ -2,7 +2,6 @@ import { useCollectionCover } from '../../shared/media/collectionCover';
 import { markTabTrace } from '../../shared/diagnostics/tabTrace';
 import { useLanguage, useTranslation } from '../../shared/localization/useLanguage';
 import { musicLabel } from '../../shared/localization/musicLabel';
-import { chunkTracksIntoColumns } from '../catalog/RecentlyListenedSection';
 import { useLibraryListening } from './LibraryListeningContext';
 import LibrarySearchResults from './LibrarySearchResults';
 import { libraryColors, useLibraryAccent } from './libraryTheme';
@@ -12,7 +11,6 @@ import PlaylistPreviewMenu from '../../shared/components/PlaylistPreviewMenu';
 import EntityPreviewMenu, { hasNativePreviewMenu } from '../../shared/components/EntityPreviewMenu';
 import SearchBar from '../../shared/components/SearchBar';
 import TabContentPlaceholder from '../../shared/components/TabContentPlaceholder';
-import TrackCard from '../../shared/components/TrackCard';
 import useDownloaded from '../downloads/useDownloaded';
 import { confirmDeletePlaylist, playlistManagementActions } from '../playlists/playlistManagement';
 import { overlayFavorites } from '../../offline/collections/runtime';
@@ -36,7 +34,6 @@ import {
   UIManager,
   TouchableOpacity,
   FlatList,
-  ScrollView,
   useWindowDimensions,
   Alert,
   ActionSheetIOS,
@@ -58,7 +55,6 @@ import {
   DEFAULT_TTL_MS,
 } from '../../shared/api/apiCache';
 import {
-  getTrackId,
   areTrackIdsEqual,
   normalizeTrack,
 } from '../../shared/domain/trackAdapter';
@@ -75,6 +71,7 @@ const libraryFilters = [
 ];
 const gridInset = 20;
 const gridGap = 12;
+const featuredCoverSize = 48;
 const librarySortLabels = ['librarySortByDate', 'librarySortByName'];
 const controlLabel = Platform.OS === 'ios' ? PlatformColor('label') : libraryColors.text;
 const secondaryControlLabel = Platform.OS === 'ios' ? PlatformColor('secondaryLabel') : libraryColors.secondaryText;
@@ -108,6 +105,34 @@ function LibrarySymbol({ name, fallback, size, color = libraryColors.secondaryTe
       tintColor={color}
       fallback={<Ionicons name={fallback} size={size} color={color} />}
     />
+  );
+}
+
+function FeaturedCard({ item, accentColor }) {
+  const { title, detail, cover, symbol, fallback, onPress } = item;
+  return (
+    <EntityPreviewMenu
+      preview={{ title, subtitle: detail, symbol }}
+      accessibilityRole="button"
+      accessibilityLabel={detail ? `${title}, ${detail}` : title}
+      activeOpacity={0.7}
+      onPress={onPress}
+      style={[styles.groupedSurface, styles.featuredCard]}
+    >
+      <View style={styles.featuredCover}>
+        {cover ? (
+          <CoverImage source={cover} style={styles.playlistCardImage} previewWidth={featuredCoverSize} />
+        ) : (
+          <LibrarySymbol name={symbol} fallback={fallback} size={26} color={accentColor} />
+        )}
+      </View>
+      <View style={styles.featuredText}>
+        <Text style={styles.featuredTitle} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.8}>
+          {title}
+        </Text>
+        {!!detail && <Text style={styles.featuredDetail} numberOfLines={2}>{detail}</Text>}
+      </View>
+    </EntityPreviewMenu>
   );
 }
 
@@ -150,6 +175,7 @@ const normalizePlaylists = (data) => {
 };
 
 export default function LibraryScreen({
+  bottomInset = 0,
   navigation,
   currentTrack,
   onPlayTrack,
@@ -164,15 +190,13 @@ export default function LibraryScreen({
   const actionColor = useLibraryAccent();
   const favoritesCover = useCollectionCover('favorites');
   const downloadsCover = useCollectionCover('downloads');
-  const { favorites, setFavorites, history, setHistory } = useLibraryListening();
+  const { favorites, setFavorites, setHistory } = useLibraryListening();
   const { width, fontScale } = useWindowDimensions();
   const [layoutWidth, setLayoutWidth] = useState(width);
   const onLibraryLayout = useCallback(({ nativeEvent: { layout } }) => {
     if (layout.width > 0) setLayoutWidth(layout.width);
   }, []);
   const coverWidth = (layoutWidth - 2 * gridInset - gridGap) / 2;
-  const recentColumns = useMemo(() => chunkTracksIntoColumns(history.slice(0, 8)), [history]);
-  const columnWidth = recentColumns.length > 1 ? Math.round((width - 40) * 0.90) : width - 40;
   const [playlists, setPlaylists] = useState([]);
   const [savedAlbums, setSavedAlbums] = useState([]);
   const [savedArtists, setSavedArtists] = useState([]);
@@ -766,6 +790,7 @@ export default function LibraryScreen({
         <LibrarySearchResults
           key={JSON.stringify([currentUser.id, searchTerm])}
           term={searchTerm}
+          bottomInset={bottomInset}
           featured={featured}
           collections={collections}
           collectionStatus={collectionStatus}
@@ -780,7 +805,7 @@ export default function LibraryScreen({
         />
       ) : isLoading ? (
         <View style={styles.scrollContent}>
-          <TabContentPlaceholder covers />
+          <TabContentPlaceholder library="full" />
         </View>
       ) : (
         <FlatList
@@ -796,7 +821,7 @@ export default function LibraryScreen({
           )}
           contentContainerStyle={[
             styles.scrollContent,
-            { paddingBottom: currentTrack ? 100 : 70 },
+            { paddingBottom: bottomInset + 16 },
           ]}
           showsVerticalScrollIndicator={false}
           refreshControl={
@@ -808,53 +833,13 @@ export default function LibraryScreen({
           }
           ListHeaderComponent={
             <>
-              {renderCollectionPair(featured)}
-              {history.length > 0 && (
-                <View style={styles.historySection}>
-                  <View style={styles.sectionHeader}>
-                    <Text accessibilityRole="header" style={styles.sectionTitle}>
-                      {translate('recentlyListened')}
-                    </Text>
-                    <TouchableOpacity
-                      accessibilityRole="button"
-                      accessibilityLabel={translate('libraryAllHistory')}
-                      onPress={() => navigation.navigate('ListeningHistory')}
-                      style={styles.historyToggle}
-                    >
-                      <Text style={[styles.historyToggleText, { color: actionColor }]}>
-                        {translate('libraryAllHistory')}
-                      </Text>
-                    </TouchableOpacity>
+              <View style={[styles.gridRow, styles.featuredRow]}>
+                {featured.map(item => (
+                  <View key={item.key} style={styles.gridCell}>
+                    <FeaturedCard item={item} accentColor={actionColor} />
                   </View>
-                  <ScrollView
-                    horizontal
-                    scrollsToTop={false}
-                    directionalLockEnabled
-                    showsHorizontalScrollIndicator={false}
-                    scrollEnabled={recentColumns.length > 1}
-                    snapToInterval={columnWidth + 8}
-                    decelerationRate="fast"
-                    contentContainerStyle={styles.recentColumns}
-                  >
-                    {recentColumns.map((pair) => (
-                      <View key={String(getTrackId(pair[0]))} style={[styles.recentList, { width: columnWidth }]}>
-                        {pair.map((track) => (
-                          <TrackCard
-                            key={String(getTrackId(track))}
-                            testID={`library-recent-track-${getTrackId(track)}`}
-                            track={track}
-                            current={areTrackIdsEqual(track, currentTrack)}
-                            onPress={onPlayTrack}
-                            onPressEllipsis={onPressEllipsis}
-                            style={styles.groupedSurface}
-                            swipe={false}
-                          />
-                        ))}
-                      </View>
-                    ))}
-                  </ScrollView>
-                </View>
-              )}
+                ))}
+              </View>
               <Text accessibilityRole="header" style={[styles.sectionTitle, styles.savedTitle]}>
                 {translate('librarySaved')}
               </Text>
@@ -862,7 +847,7 @@ export default function LibraryScreen({
             </>
           }
           ListEmptyComponent={currentUser && collectionStatus === 'loading' ? (
-            <TabContentPlaceholder covers />
+            <TabContentPlaceholder library="grid" />
           ) : (
             <Text style={styles.emptyText}>
               {translate(libraryFilters.find(({ value }) => value === filter).emptyLabel)}
@@ -883,12 +868,6 @@ const styles = StyleSheet.create({
     paddingHorizontal: gridInset,
     paddingTop: 8,
   },
-  sectionHeader: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    gap: 8,
-  },
   sectionTitle: {
     flexShrink: 1,
     fontSize: 17,
@@ -900,24 +879,6 @@ const styles = StyleSheet.create({
     borderRadius: 12,
     borderCurve: 'continuous',
     overflow: 'hidden',
-  },
-  historySection: {
-    marginBottom: 16,
-  },
-  historyToggle: {
-    minHeight: 44,
-    justifyContent: 'center',
-    paddingLeft: 8,
-  },
-  historyToggleText: {
-    fontSize: 13,
-    fontWeight: '500',
-  },
-  recentColumns: {
-    gap: 8,
-  },
-  recentList: {
-    gap: 0,
   },
   savedTitle: {
     marginBottom: 8,
@@ -995,6 +956,35 @@ const styles = StyleSheet.create({
   },
   featuredRow: {
     flexDirection: 'row',
+  },
+  featuredCard: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    minHeight: 72,
+    padding: 8,
+    gap: 8,
+  },
+  featuredCover: {
+    width: featuredCoverSize,
+    height: featuredCoverSize,
+    borderRadius: 8,
+    borderCurve: 'continuous',
+    overflow: 'hidden',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  featuredText: {
+    flex: 1,
+    gap: 3,
+  },
+  featuredTitle: {
+    color: libraryColors.text,
+    fontSize: 14,
+    fontWeight: '600',
+  },
+  featuredDetail: {
+    color: libraryColors.secondaryText,
+    fontSize: 12,
   },
   gridCell: {
     width: '50%',

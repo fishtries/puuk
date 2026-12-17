@@ -153,6 +153,84 @@ describe('SearchScreen - Stage 8 Slice 4 track normalization & identity', () => 
     }
   });
 
+  test('Clear after a result menu keeps history through delayed keyboard dismissal until Cancel', async () => {
+    Storage.getItemAsync.mockResolvedValueOnce(JSON.stringify({ queries: ['Jungle'] }));
+    const events = {};
+    const listeners = jest.spyOn(Keyboard, 'addListener').mockImplementation((name, callback) => {
+      events[name] = callback;
+      return { remove: jest.fn() };
+    });
+    let tree;
+    try {
+      await act(async () => {
+        tree = TestRenderer.create(
+          <SearchHistoryProvider userId={1} serverUrl="https://puuk.app">
+            <SearchScreen navigation={mockNavigation} />
+          </SearchHistoryProvider>,
+        );
+      });
+      const input = tree.root.findByType(TextInput);
+      const has = children => tree.root.findAllByProps({ children }).length > 0;
+      const clear = () => tree.root.findByProps({ accessibilityLabel: 'Clear search' }).props.onPress();
+      act(() => {
+        input.props.onFocus();
+        input.props.onChangeText('love');
+        input.props.onBlur();
+      });
+      act(clear);
+      expect(input.instance.focus).toHaveBeenCalled();
+      expect(has('Search history')).toBe(true);
+      // The menu can dismiss after Clear without sending a fresh focus event.
+      act(() => {
+        jest.advanceTimersByTime(900);
+        events.keyboardDidHide();
+        input.props.onBlur();
+      });
+      expect(has('Search history')).toBe(true);
+      expect(has('Genre Mixes')).toBe(false);
+      expect(tree.root.findByProps({ accessibilityLabel: 'Cancel' })).toBeTruthy();
+      act(() => input.props.onFocus());
+      act(() => {
+        input.props.onBlur();
+        events.keyboardDidHide();
+      });
+      expect(has('Search history')).toBe(true);
+      act(() => tree.root.findByProps({ accessibilityLabel: 'Cancel' }).props.onPress());
+      expect(has('Genre Mixes')).toBe(true);
+      expect(has('Search history')).toBe(false);
+    } finally {
+      listeners.mockRestore();
+      act(() => tree.unmount());
+    }
+  });
+
+  test('typing activates search and leaving the tab resets empty history to genres', async () => {
+    const listeners = new Map();
+    const navigation = {
+      ...mockNavigation,
+      addListener: (event, callback) => {
+        listeners.set(event, callback);
+        return () => listeners.delete(event);
+      },
+    };
+    let tree;
+    await act(async () => { tree = TestRenderer.create(<SearchScreen navigation={navigation} />); });
+    try {
+      const input = tree.root.findByType(TextInput);
+      act(() => input.props.onChangeText('love'));
+      act(() => input.props.onChangeText(''));
+      expect(tree.root.findByProps({ testID: 'search-history-empty' })).toBeTruthy();
+      expect(tree.root.findByProps({ accessibilityLabel: 'Cancel' })).toBeTruthy();
+      act(() => listeners.get('blur')());
+      act(() => listeners.get('focus')());
+      expect(tree.root.findAllByProps({ testID: 'search-history-empty' })).toHaveLength(0);
+      expect(tree.root.findAllByProps({ accessibilityLabel: 'Cancel' })).toHaveLength(0);
+      expect(tree.root.findAllByProps({ children: 'Genre Mixes' }).length).toBeGreaterThan(0);
+    } finally {
+      act(() => tree.unmount());
+    }
+  });
+
   test('shows search history immediately on empty focus, hides it while typing, and returns to genres on cancel', async () => {
     Storage.getItemAsync.mockResolvedValueOnce(JSON.stringify({ queries: ['Jungle'], findings: [
       { type: 'artist', item: { id: 8, name: 'Portishead' } },
@@ -800,9 +878,11 @@ describe('SearchScreen - Stage 8 Slice 4 track normalization & identity', () => 
       });
     });
 
-    // Результаты очищены, стартовый экран отображается
+    // Поздний ответ не должен закрыть историю после очистки.
     expect(renderer.root.findAllByProps({ children: 'Slow Artist' })).toHaveLength(0);
-    expect(renderer.root.findAllByProps({ children: 'Genre Mixes' }).length).toBeGreaterThan(0);
+    expect(renderer.root.findAllByProps({ children: 'Genre Mixes' })).toHaveLength(0);
+    expect(renderer.root.findByProps({ testID: 'search-history-empty' })).toBeTruthy();
+    act(() => renderer.unmount());
   });
 
   test('чётко разделяет пустое состояние и состояние ошибки с возможностью повтора', async () => {

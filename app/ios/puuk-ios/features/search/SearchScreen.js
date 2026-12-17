@@ -157,6 +157,7 @@ function fallbackBestMatch(results, query) {
 
 // ─── Main SearchScreen ─────────────────────────────────────────────
 export default function SearchScreen({
+  bottomInset = 0,
   navigation,
   onPlayTrack,
   onPressEllipsis,
@@ -176,6 +177,8 @@ export default function SearchScreen({
     () => getSettings().accentColor || '#FFDAB9',
   );
   const [searchQuery, setSearchQuery] = useState('');
+  // The keyboard can close while the user is still browsing search history.
+  const [searchActive, setSearchActive] = useState(false);
   const [inputFocused, setInputFocused] = useState(false);
   const [searchVisible, setSearchVisible] = useState(isFocused);
   const [results, setResults] = useState(emptyResults);
@@ -212,6 +215,7 @@ export default function SearchScreen({
     setSearchVisible(navigation.isFocused?.() ?? isFocused);
     const unsubscribeFocus = navigation.addListener('focus', () => setSearchVisible(true));
     const unsubscribeBlur = navigation.addListener('blur', () => {
+      setSearchActive(false);
       setSearchVisible(false);
       searchInputRef.current?.blur();
       setInputFocused(false);
@@ -224,12 +228,10 @@ export default function SearchScreen({
   }, [navigation, isFocused]);
 
   useEffect(() => {
-    const subscription = Keyboard.addListener('keyboardDidHide', () => {
-      if (searchInputRef.current?.isFocused()) {
-        searchInputRef.current.blur();
-      }
+    const hidden = Keyboard.addListener('keyboardDidHide', () => {
+      if (searchInputRef.current?.isFocused()) searchInputRef.current.blur();
     });
-    return () => subscription.remove();
+    return () => hidden.remove();
   }, []);
 
   // Cleanup timer and abort in-flight fetch on unmount
@@ -292,13 +294,24 @@ export default function SearchScreen({
     setSearchQuery(text);
     setHasSearched(false);
     setSearchError(null);
-    setIsSearching(Boolean(text.trim()));
+    const hasText = Boolean(text.trim());
+    setIsSearching(hasText);
     scrollViewRef.current?.scrollTo({ y: 0, animated: false });
-    if (text.trim()) searchTimerRef.current = setTimeout(() => performSearch(text), 350);
+    if (hasText) {
+      setSearchActive(true);
+      searchTimerRef.current = setTimeout(() => performSearch(text), 350);
+    }
   }, [cancelSearch, performSearch]);
+
+  const handleClearSearch = useCallback(() => {
+    handleSearchChange('');
+    setSearchActive(true);
+    searchInputRef.current?.focus();
+  }, [handleSearchChange]);
 
   const handleCancelSearch = useCallback(() => {
     handleSearchChange('');
+    setSearchActive(false);
     setInputFocused(false);
     searchInputRef.current?.blur();
     Keyboard.dismiss();
@@ -366,8 +379,8 @@ export default function SearchScreen({
   const heading = (label) => <Text accessibilityRole="header" style={styles.sectionTitle}>{translate(label)}</Text>;
   const hasHistory = history.queries.length > 0 || history.findings.length > 0;
   const hasQuery = Boolean(searchQuery.trim());
-  const showStart = !hasQuery && !inputFocused;
-  const showHistory = !hasQuery && inputFocused;
+  const showStart = !hasQuery && !searchActive;
+  const showHistory = !hasQuery && searchActive;
   const historyHeader = (title, label, section) => (
     <View style={styles.historyHeader}>
       <Text accessibilityRole="header" style={[styles.sectionTitle, styles.historyTitle]}>
@@ -391,16 +404,16 @@ export default function SearchScreen({
         ref={searchInputRef}
         value={searchQuery}
         onChangeText={handleSearchChange}
-        onClear={() => {
-          handleSearchChange('');
-          searchInputRef.current?.focus();
-        }}
+        onClear={handleClearSearch}
         placeholder={translate('searchPlaceholder')}
         accessibilityLabel={translate('searchMusic')}
-        onFocus={() => setInputFocused(true)}
+        onFocus={() => {
+          setSearchActive(true);
+          setInputFocused(true);
+        }}
         onBlur={() => setInputFocused(false)}
         onSubmitEditing={() => submitQuery(searchQuery)}
-        showCancel={inputFocused || hasQuery}
+        showCancel={searchActive || hasQuery}
         onCancel={handleCancelSearch}
         accentColor={accentColor}
       />
@@ -411,7 +424,7 @@ export default function SearchScreen({
         style={styles.scrollView}
         contentContainerStyle={[
           styles.scrollContent,
-          { paddingBottom: inputFocused ? 16 : currentTrack ? 100 : 70 },
+          { paddingBottom: inputFocused ? 16 : bottomInset + 16 },
         ]}
         showsVerticalScrollIndicator={false}
         onScroll={(event) => setScrollOffset(event.nativeEvent.contentOffset.y)}
@@ -591,9 +604,6 @@ export default function SearchScreen({
             </TouchableOpacity>
           </Animated.View>
         )}
-
-        {/* Bottom spacer */}
-        {!inputFocused && <View style={{ height: 120 }} />}
       </ScrollView>
     </View>
   );

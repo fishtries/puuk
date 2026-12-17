@@ -1,9 +1,14 @@
 import React from 'react';
 import TestRenderer, { act } from 'react-test-renderer';
+import { ActivityIndicator, SectionList, StyleSheet } from 'react-native';
+import { SafeAreaInsetsContext } from 'react-native-safe-area-context';
+import { getOfflineCoverUri } from '../../../offline/artwork';
 import DownloadedScreen from '../DownloadedScreen';
 import useDownloaded from '../useDownloaded';
 import { removeOfflineCollection } from '../../../offline/collections';
 jest.mock('../useDownloaded');
+jest.mock('../../../offline/artwork', () => ({ getOfflineCoverUri: jest.fn() }));
+jest.mock('../../../shared/media/CoverImage', () => 'CoverImage');
 jest.mock('@react-navigation/native', () => ({ useIsFocused: () => true }));
 jest.mock('../../../offline/collections', () => ({
   removeOfflineCollection: jest.fn(() => Promise.resolve(true)),
@@ -45,6 +50,53 @@ const data = {
   },
   wave: { readyMinutes: 12.8, targetMinutes: 60, pauseReason: 'network' },
 };
+test('shows progress without sign-in messaging and keeps Back outside the clipped list', async () => {
+  const navigation = { goBack: jest.fn() };
+  const screen = () => (
+    <SafeAreaInsetsContext.Provider value={{ top: 59, bottom: 34 }}>
+      <DownloadedScreen navigation={navigation} />
+    </SafeAreaInsetsContext.Provider>
+  );
+  useDownloaded.mockReturnValue(undefined);
+  let tree;
+  await act(async () => { tree = TestRenderer.create(screen()); });
+  expect(tree.root.findByType(ActivityIndicator).props.accessibilityLabel).toBe('Loading');
+  expect(renderedText(tree.toJSON())).not.toContain('Sign in');
+  useDownloaded.mockReturnValue(data);
+  act(() => tree.update(screen()));
+  expect(tree.root.findAllByType(ActivityIndicator)).toHaveLength(0);
+  const bar = tree.root.findByProps({ testID: 'downloaded-back-bar' });
+  expect(StyleSheet.flatten(bar.props.style)).toMatchObject({ paddingTop: 67, backgroundColor: '#000000' });
+  const list = tree.root.findByType(SectionList);
+  expect(StyleSheet.flatten(list.props.style).overflow).toBe('hidden');
+  expect(StyleSheet.flatten(list.props.contentContainerStyle).paddingTop).toBeUndefined();
+  expect(list.findAllByProps({ accessibilityLabel: 'Back' })).toHaveLength(0);
+  const back = button(bar, 'Back');
+  expect(back.props.accessibilityRole).toBe('button');
+  expect(StyleSheet.flatten(back.props.style)).toMatchObject({ minWidth: 44, minHeight: 44 });
+  act(() => back.props.onPress());
+  expect(navigation.goBack).toHaveBeenCalledTimes(1);
+  act(() => tree.unmount());
+});
+
+test('prefers cached row artwork and keeps the original playback cover URL', async () => {
+  const tracks = item.tracks.map(track => ({ ...track, coverArt: 'https://puuk.app/api/cover/' + track.id }));
+  getOfflineCoverUri.mockImplementation(uri => uri === tracks[0].coverArt ? 'file:///one.jpg' : null);
+  useDownloaded.mockReturnValue({ ...data, collections: [{ ...item, tracks }] });
+  const play = jest.fn();
+  let tree;
+  await act(async () => {
+    tree = TestRenderer.create(<DownloadedScreen navigation={{}} onPlayTrackList={play} />);
+  });
+  const ready = button(tree.root, 'Play Ready, Artist');
+  expect(ready.findByType('CoverImage').props.source).toBe('file:///one.jpg');
+  expect(tree.root.findAllByType('CoverImage').map(node => node.props.source)).toContain(tracks[1].coverArt);
+  act(() => ready.props.onPress());
+  expect(play).toHaveBeenCalledWith([tracks[0]], 0);
+  act(() => tree.unmount());
+  getOfflineCoverUri.mockReset();
+});
+
 test('partial offline collection plays only ready tracks, opens and removes the chosen download', async () => {
   useDownloaded.mockReturnValue(data);
   const navigation = { navigate: jest.fn(), goBack: jest.fn() },

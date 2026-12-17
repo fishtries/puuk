@@ -101,9 +101,6 @@ describe('LibraryScreen', () => {
     });
   });
 
-  const recentRow = (root, id) => root.findAllByType(View)
-    .find(({ props }) => props.testID === `library-recent-track-${id}`);
-
   const mockNavigation = {
     navigate: jest.fn(),
   };
@@ -149,6 +146,11 @@ describe('LibraryScreen', () => {
     await act(async () => { renderer = renderLibrary(screen(false)); });
     expect(renderer.root.findAllByType(TextInput)).toHaveLength(1);
     expect(renderer.root.findAllByType(TabContentPlaceholder)).toHaveLength(1);
+    const featured = renderer.root.findByProps({ testID: 'library-featured-placeholder' });
+    expect(StyleSheet.flatten(featured.props.style)).toMatchObject({ flexDirection: 'row', gap: 12 });
+    expect(featured.props.children.map(card => card.props.style.height)).toEqual([72, 72]);
+    const grid = renderer.root.findByProps({ testID: 'library-grid-placeholder' });
+    expect(grid.props.children.map(card => card.props.style.aspectRatio)).toEqual([1, 1]);
     expect(fetchCatalogWithCache).not.toHaveBeenCalled();
     let finish;
     const pending = new Promise(resolve => { finish = resolve; });
@@ -159,7 +161,11 @@ describe('LibraryScreen', () => {
       : Promise.resolve({ status: 404 }));
     await act(async () => { renderer.update(screen(true)); });
     expect(fetchCatalogWithCache).toHaveBeenCalled();
-    expect(renderer.root.findAllByType(TabContentPlaceholder)).toHaveLength(1);
+    // Artists have resolved while albums are pending. The real header is
+    // already visible, so only the saved grid should have placeholders.
+    expect(renderer.root.findByType(TabContentPlaceholder).props.library).toBe('grid');
+    expect(renderer.root.findAllByProps({ testID: 'library-featured-placeholder' })).toHaveLength(0);
+    expect(renderer.root.findByProps({ testID: 'library-grid-placeholder' })).toBeTruthy();
     await act(async () => finishAlbums({ ok: true, json: async () => [{ id: 1, title: 'First album' }] }));
     expect(renderer.root.findByType(FlatList).props.data[0].title).toBe('First album');
     expect(renderer.root.findAllByType(TabContentPlaceholder)).toHaveLength(0);
@@ -182,8 +188,9 @@ describe('LibraryScreen', () => {
     for (const [width, side] of [[390, 169], [432, 190]]) {
       act(() => container.props.onLayout({ nativeEvent: { layout: { width } } }));
       const cards = renderer.root.findAllByType('CoverImage');
-      expect(cards.length).toBeGreaterThanOrEqual(2);
-      for (const card of cards) expect(card.props.previewWidth).toBe(side);
+      expect(cards.slice(0, 2).map(card => card.props.previewWidth)).toEqual([48, 48]);
+      expect(cards.length).toBeGreaterThan(2);
+      for (const card of cards.slice(2)) expect(card.props.previewWidth).toBe(side);
     }
   });
 
@@ -359,11 +366,10 @@ describe('LibraryScreen', () => {
     }
   });
 
-  it('opens downloads, plays a recent track, and keeps the full history accessible', async () => {
+  it('renders two compact featured buttons and no duplicate recent history strip', async () => {
     authFetch.mockResolvedValue({ ok: true, json: async () => [] });
-    const recent = [...sampleHistory, ...Array.from({ length: 8 }, (_, i) => ({ id: String(i + 2), title: 'Track ' + (i + 2) }))];
     fetchCatalogWithCache.mockImplementation(async (endpoint, { onData }) => {
-      onData(endpoint === '/api/history' ? recent : []);
+      onData(endpoint === '/api/history' ? sampleHistory : []);
     });
     const ready = { trackId: 'offline-one', state: 'ready' };
     const offlineCover = 'https://puuk.app/api/cover/offline-one';
@@ -376,41 +382,31 @@ describe('LibraryScreen', () => {
         { progress: { tracks: [ready] } },
       ],
     });
-    const onPlayTrack = jest.fn();
-    const onPressEllipsis = jest.fn();
     let renderer;
     await act(async () => {
-      renderer = renderLibrary(
-        <LibraryScreen
-          navigation={mockNavigation}
-          currentUser={{ id: 1 }}
-          onPlayTrack={onPlayTrack}
-          onPressEllipsis={onPressEllipsis}
-        />,
-      );
+      renderer = renderLibrary(<LibraryScreen navigation={mockNavigation} currentUser={{ id: 1 }} />);
     });
     const buttons = () => renderer.root.findAllByType(TouchableOpacity);
     const button = (label) => buttons().find(({ props }) => props.accessibilityLabel === label);
-    const rail = renderer.root.findAllByType(ScrollView).find(({ props }) => props.horizontal);
-    const pairs = rail.props.children.map((column) => column.props.children.map((row) => row.key));
-    expect(pairs).toEqual([['hist-1', '2'], ['3', '4'], ['5', '6'], ['7', '8']]);
-    expect(recentRow(renderer.root, '9')).toBeUndefined();
+    expect(renderer.root.findAllByType(ScrollView).some(({ props }) => props.horizontal)).toBe(false);
+    expect(button('All history')).toBeUndefined();
+    expect(renderer.root.findAllByProps({ children: 'Recent Song 1' })).toHaveLength(0);
+    const favoritesCard = button('Favorites, 0 tracks');
+    expect(favoritesCard.findByProps({ source: require('../../../assets/favorites-cover.jpg') })).toBeDefined();
     const downloadedCard = button('Downloaded, 1 track offline');
     expect(downloadedCard.findByProps({ source: require('../../../assets/downloads-cover.jpg') })).toBeDefined();
     act(() => downloadedCard.props.onPress());
     expect(mockNavigation.navigate).toHaveBeenCalledWith('Downloaded');
-    const firstRecent = recentRow(renderer.root, 'hist-1');
-    const trackRow = firstRecent.findByType(TrackRowMenu);
-    expect(trackRow.props.entering).toBeUndefined();
-    act(() => trackRow.props.onPress());
-    expect(onPlayTrack).toHaveBeenCalledWith(sampleHistory[0]);
-    const menuButton = firstRecent.findAllByType(TouchableOpacity)
-      .find(({ props }) => props.accessibilityLabel === 'Track options');
-    act(() => menuButton.props.onPress());
-    expect(onPressEllipsis).toHaveBeenCalledWith(sampleHistory[0]);
-    expect(onPlayTrack).toHaveBeenCalledTimes(1);
-    act(() => button('All history').props.onPress());
-    expect(mockNavigation.navigate).toHaveBeenCalledWith('ListeningHistory');
+    for (const card of [favoritesCard, downloadedCard]) {
+      expect(StyleSheet.flatten(card.props.style)).toMatchObject({
+        flexDirection: 'row', minHeight: 72, backgroundColor: '#1C1C1E', borderCurve: 'continuous',
+      });
+      expect(card.findByType('CoverImage').props.previewWidth).toBe(48);
+    }
+    act(() => favoritesCard.props.onPress());
+    expect(mockNavigation.navigate).toHaveBeenCalledWith('Playlist', {
+      playlistId: 'favorites', playlistName: 'Favorites',
+    });
   });
 
   it('показывает кэшированные данные мгновенно (SWR) без зависания на индикаторе загрузки', async () => {
@@ -470,7 +466,7 @@ describe('LibraryScreen', () => {
     const historyNodes = renderer.root.findAll(
       (node) => node.props.children === 'Recent Song 1',
     );
-    expect(historyNodes.length).toBeGreaterThan(0);
+    expect(historyNodes).toHaveLength(0);
   });
 
   it('обновляет состояние при поступлении свежих данных по сети', async () => {
@@ -488,7 +484,7 @@ describe('LibraryScreen', () => {
     let renderer;
     await act(async () => {
       renderer = renderLibrary(
-        <LibraryScreen navigation={mockNavigation} currentUser={{ id: 1 }} />,
+        <LibraryScreen showHistory navigation={mockNavigation} currentUser={{ id: 1 }} />,
       );
     });
 
@@ -779,7 +775,7 @@ describe('LibraryScreen', () => {
     let renderer;
     await act(async () => {
       renderer = renderLibrary(
-        <LibraryScreen navigation={mockNavigation} currentUser={{ id: 1 }} />,
+        <LibraryScreen showHistory navigation={mockNavigation} currentUser={{ id: 1 }} />,
       );
     });
 
@@ -813,7 +809,7 @@ describe('LibraryScreen', () => {
     let renderer;
     await act(async () => {
       renderer = renderLibrary(
-        <LibraryScreen navigation={mockNavigation} currentUser={{ id: 1 }} />,
+        <LibraryScreen showHistory navigation={mockNavigation} currentUser={{ id: 1 }} />,
       );
     });
 
@@ -867,7 +863,7 @@ describe('LibraryScreen', () => {
     let renderer;
     await act(async () => {
       renderer = renderLibrary(
-        <LibraryScreen navigation={mockNavigation} currentUser={{ id: 1 }} />,
+        <LibraryScreen showHistory navigation={mockNavigation} currentUser={{ id: 1 }} />,
       );
     });
 
@@ -922,7 +918,7 @@ describe('LibraryScreen', () => {
     let renderer;
     await act(async () => {
       renderer = renderLibrary(
-        <LibraryScreen navigation={mockNavigation} currentUser={{ id: 1 }} />,
+        <LibraryScreen showHistory navigation={mockNavigation} currentUser={{ id: 1 }} />,
       );
     });
 
@@ -933,54 +929,5 @@ describe('LibraryScreen', () => {
       source: 'https://puuk.app/api/cover/0',
     });
     expect(coverImage).toBeDefined();
-  });
-
-  it('выделяет подложку недавнего трека только при совпадении ID', async () => {
-    fetchCatalogWithCache.mockImplementation(async (endpoint, options) => {
-      if (endpoint === '/api/history') {
-        const rawTracks = [
-          { id: 'track-playing', title: 'Playing Song', artist: 'Artist' },
-          { id: 'track-other', title: 'Other Song', artist: 'Artist' },
-        ];
-        const transformed = options.transform
-          ? options.transform(rawTracks)
-          : rawTracks;
-        if (options.onData) options.onData(transformed);
-      }
-      return { data: [] };
-    });
-
-    // 1. С невалидным / отсутствующим currentTrack (id: null или {})
-    let rendererInvalid;
-    await act(async () => {
-      rendererInvalid = renderLibrary(
-        <LibraryScreen
-          navigation={mockNavigation}
-          currentUser={{ id: 1 }}
-          currentTrack={{ id: null }}
-        />,
-      );
-    });
-
-    const background = (renderer, id) =>
-      StyleSheet.flatten(recentRow(renderer.root, id).props.style).backgroundColor;
-    const baseBackground = background(rendererInvalid, 'track-playing');
-    expect(background(rendererInvalid, 'track-other')).toBe(baseBackground);
-
-    // 2. С валидным currentTrack в форме track_id, совпадающим с canonical id
-    let rendererPlaying;
-    await act(async () => {
-      rendererPlaying = renderLibrary(
-        <LibraryScreen
-          navigation={mockNavigation}
-          currentUser={{ id: 1 }}
-          currentTrack={{ track_id: 'track-playing' }}
-          isPlaying
-        />,
-      );
-    });
-
-    expect(background(rendererPlaying, 'track-playing')).not.toBe(baseBackground);
-    expect(background(rendererPlaying, 'track-other')).toBe(baseBackground);
   });
 });

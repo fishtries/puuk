@@ -4,12 +4,19 @@ import {
   TouchableOpacity, useWindowDimensions, View,
 } from 'react-native';
 import convert from 'color-convert';
+import { LinearGradient } from 'expo-linear-gradient';
+import { Ionicons } from '@expo/vector-icons';
 import { getWaveSpring } from '../../components/fullplayer/lyrics/lyricDepth';
 import { linerProgress } from '../../components/fullplayer/lyrics/linerMotion';
 import { mixCoverSource } from '../../shared/media/mixCover';
 import { DEFAULT_SETTINGS, t, updateSetting } from '../../shared/storage/settings';
 import { SettingsPage, usePageSettings } from './SettingsPage';
 import settingsStyles from './settingsStyles';
+
+const TAB_STYLES = [
+  { value: 'fade', title: 'tabBarFade', description: 'tabBarFadeDescription' },
+  { value: 'pill', title: 'tabBarPill', description: 'tabBarPillDescription' },
+];
 
 const OPTIONS = [
   { smooth: false, title: 'lyricsMotionWave', description: 'lyricsMotionWaveDescription' },
@@ -101,6 +108,24 @@ function MotionPreview({ variant, firstLine, progress, selected, accent }) {
   );
 }
 
+function TabPreview({ pill, tint }) {
+  return (
+    <View
+      accessibilityElementsHidden
+      importantForAccessibility="no-hide-descendants"
+      style={styles.tabPreview}
+    >
+      <LinearGradient colors={['#302742', '#995034', '#241815']} style={StyleSheet.absoluteFill} />
+      {!pill && <LinearGradient colors={['transparent', '#000']} style={StyleSheet.absoluteFill} />}
+      <View style={[styles.previewBar, pill && styles.previewPill]}>
+        {['home', 'search', 'albums-outline'].map((name, index) => (
+          <Ionicons key={name} name={name} size={14} color={index === 0 ? tint : '#E5E5EA'} />
+        ))}
+      </View>
+    </View>
+  );
+}
+
 function labelColor(accent) {
   const [r, g, b] = convert.hex.rgb(accent).map(channel => {
     const srgb = channel / 255;
@@ -109,11 +134,33 @@ function labelColor(accent) {
   return 0.2126 * r + 0.7152 * g + 0.0722 * b > 0.179 ? '#000' : '#FFF';
 }
 
+function AppearanceOption({ title, description, selected, accent, onPress, children }) {
+  return (
+    <TouchableOpacity
+      accessibilityRole="radio"
+      accessibilityState={{ checked: selected }}
+      accessibilityLabel={title}
+      accessibilityHint={description}
+      style={styles.option}
+      activeOpacity={0.75}
+      onPress={onPress}
+    >
+      {children}
+      <View style={[styles.label, selected && { backgroundColor: accent }]}>
+        <Text style={[styles.optionTitle, selected && { color: labelColor(accent) }]}>
+          {title}
+        </Text>
+      </View>
+    </TouchableOpacity>
+  );
+}
+
 export default function AppearanceScreen({ navigation }) {
-  const { language: lang, smoothLyricScroll, accentColor, accentMixCovers } = usePageSettings();
+  const { language: lang, smoothLyricScroll, accentColor, accentMixCovers, tabBarStyle } = usePageSettings();
   const accent = accentColor || DEFAULT_SETTINGS.accentColor;
   const [clocks] = useState(() => OPTIONS.map(() => new Animated.Value(0)));
   const { width, fontScale } = useWindowDimensions();
+  const optionsStyle = [settingsStyles.groupCard, styles.options, (fontScale >= 1.8 || width < 320) && styles.stacked];
   const [{ lines, preview }, setMotion] = useState({ lines: [0, 0], preview: null });
   const stopPreview = useCallback(() => {
     setMotion((state) => state.preview ? { ...state, preview: null } : state);
@@ -181,18 +228,16 @@ export default function AppearanceScreen({ navigation }) {
       <Text accessibilityRole="header" style={settingsStyles.sectionHeader}>
         {t('lyricsMotion', lang).toUpperCase()}
       </Text>
-      <View style={[settingsStyles.groupCard, styles.options, (fontScale >= 1.8 || width < 320) && styles.stacked]}>
+      <View style={optionsStyle}>
         {OPTIONS.map(({ smooth, title, description }, variant) => {
           const selected = (smoothLyricScroll === true) === smooth;
           return (
-            <TouchableOpacity
+            <AppearanceOption
               key={title}
-              accessibilityRole="radio"
-              accessibilityState={{ checked: selected }}
-              accessibilityLabel={t(title, lang)}
-              accessibilityHint={t(description, lang)}
-              style={styles.option}
-              activeOpacity={0.75}
+              title={t(title, lang)}
+              description={t(description, lang)}
+              selected={selected}
+              accent={accent}
               onPress={() => chooseMotion(smooth, variant)}
             >
               <MotionPreview
@@ -202,17 +247,35 @@ export default function AppearanceScreen({ navigation }) {
                 accent={accent}
                 selected={selected}
               />
-              <View style={[styles.label, selected && { backgroundColor: accent }]}>
-                <Text style={[styles.optionTitle, selected && { color: labelColor(accent) }]}>
-                  {t(title, lang)}
-                </Text>
-              </View>
-            </TouchableOpacity>
+            </AppearanceOption>
           );
         })}
       </View>
       <Text style={[settingsStyles.hintText, styles.summary]}>
         {t(OPTIONS[smoothLyricScroll === true ? 1 : 0].description, lang)}
+      </Text>
+      <Text accessibilityRole="header" style={[settingsStyles.sectionHeader, styles.tabHeading]}>
+        {t('tabBarStyle', lang).toUpperCase()}
+      </Text>
+      <View style={optionsStyle}>
+        {TAB_STYLES.map(({ value, title, description }) => {
+          const selected = tabBarStyle === value;
+          return (
+            <AppearanceOption
+              key={value}
+              title={t(title, lang)}
+              description={t(description, lang)}
+              selected={selected}
+              accent={accent}
+              onPress={() => !selected && updateSetting('tabBarStyle', value)}
+            >
+              <TabPreview pill={value === 'pill'} tint={accent} />
+            </AppearanceOption>
+          );
+        })}
+      </View>
+      <Text style={[settingsStyles.hintText, styles.summary]}>
+        {t(TAB_STYLES[tabBarStyle === 'pill' ? 1 : 0].description, lang)}
       </Text>
       <View style={[settingsStyles.groupCard, styles.mixGroup]}>
         <View style={settingsStyles.rowItem}>
@@ -246,6 +309,16 @@ export default function AppearanceScreen({ navigation }) {
 }
 
 const styles = StyleSheet.create({
+  tabHeading: { marginTop: 20 },
+  tabPreview: {
+    width: '100%', maxWidth: 136, height: 68, overflow: 'hidden', borderRadius: 13,
+    justifyContent: 'flex-end', paddingBottom: 8,
+  },
+  previewBar: { height: 30, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-evenly' },
+  previewPill: {
+    marginHorizontal: 8, borderRadius: 15, backgroundColor: 'rgba(20,20,24,0.64)',
+    borderWidth: 1, borderColor: 'rgba(255,255,255,0.24)',
+  },
   mixGroup: { marginTop: 16, marginBottom: 8 },
   mixPreview: { flexDirection: 'row', gap: 10, paddingBottom: 14 },
   mixCover: { flex: 1, aspectRatio: 1, borderRadius: 12, maxWidth: 120 },

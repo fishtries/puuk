@@ -1,20 +1,20 @@
 import { useTranslation } from '../shared/localization/useLanguage';
 import React, { useState, useEffect, useCallback, useMemo } from 'react';
-import { View, StyleSheet, DeviceEventEmitter, Platform } from 'react-native';
+import { View, StyleSheet, DeviceEventEmitter, Platform, useWindowDimensions } from 'react-native';
 import {
   SafeAreaView,
   useSafeAreaInsets,
 } from 'react-native-safe-area-context';
-import { useIsFocused } from '@react-navigation/native';
+import {
+  createNavigatorFactory, DarkTheme, TabRouter, ThemeProvider, useIsFocused, useNavigationBuilder,
+} from '@react-navigation/native';
+import { SafeAreaView as ScreenSafeArea } from 'react-native-screens/experimental';
 import { Ionicons } from '@expo/vector-icons';
-import { BlurView } from 'expo-blur';
+import { LinearGradient } from 'expo-linear-gradient';
 import { SymbolView } from 'expo-symbols';
 import * as Haptics from 'expo-haptics';
-import {
-  createBottomTabNavigator,
-  BottomTabBar,
-  useBottomTabBarHeight,
-} from '@react-navigation/bottom-tabs';
+import { BottomTabBar, BottomTabView } from '@react-navigation/bottom-tabs';
+import { NativeBottomTabView } from '@react-navigation/bottom-tabs/unstable';
 import {
   withSpring,
   withTiming,
@@ -28,11 +28,57 @@ import AppHeader, { APP_HEADER_HEIGHT } from '../shared/components/AppHeader';
 import { getMiniPlayerHeight } from '../components/fullplayer/playerStyles';
 import TabContentPlaceholder from '../shared/components/TabContentPlaceholder';
 import HomeScreen from '../features/catalog/HomeScreen';
+import { getWaveHeight } from '../features/catalog/homeLayout';
 import SearchScreen from '../features/search/SearchScreen';
 import LibraryScreen from '../features/library/LibraryScreen';
 import { getSettings, addSettingsListener } from '../shared/storage/settings';
 
-const Tab = createBottomTabNavigator();
+// One router keeps the selected route and navigation events across style changes.
+function TabNavigator({ native, nativePan, tabBar, safeAreaInsets, ...options }) {
+  const { NavigationContent, ...navigationProps } = useNavigationBuilder(TabRouter, options);
+  if (native) {
+    // UITabBar lives inside the controller, outside the individual tab scenes.
+    // Keep its recognizer on a stable parent so touches still reach UIKit.
+    const host = <NativeBottomTabView {...navigationProps} />;
+    return (
+      <NavigationContent>
+        <ThemeProvider value={DarkTheme}>
+          {nativePan ? (
+            <GestureDetector gesture={nativePan}>
+              <View style={styles.layoutRoot} collapsable={false}>{host}</View>
+            </GestureDetector>
+          ) : host}
+        </ThemeProvider>
+      </NavigationContent>
+    );
+  }
+  return (
+    <NavigationContent>
+      <BottomTabView {...navigationProps} tabBar={tabBar} safeAreaInsets={safeAreaInsets} />
+    </NavigationContent>
+  );
+}
+
+const Tab = createNavigatorFactory(TabNavigator)();
+const FADE_HEIGHT = 52;
+const FADE_COLORS = [
+  'rgba(0, 0, 0, 0)',
+  'rgba(0, 0, 0, 0.58)',
+  'rgba(0, 0, 0, 0.88)',
+  'rgba(0, 0, 0, 0.96)',
+];
+const FADE_LOCATIONS = [0, 0.36, 0.75, 1];
+
+function renderTabBarBackground() {
+  return (
+    <LinearGradient
+      pointerEvents="none"
+      colors={FADE_COLORS}
+      locations={FADE_LOCATIONS}
+      style={styles.tabFade}
+    />
+  );
+}
 
 function TabCommitTrace({ tab }) {
   React.useLayoutEffect(() => {
@@ -62,16 +108,16 @@ const HomeTab = React.memo(function HomeTab({ isCovered, ...props }) {
   const focused = useIsFocused();
   const ready = useFirstTabFrame(focused);
   const insets = useSafeAreaInsets();
-  const tabBarHeight = useBottomTabBarHeight();
+  const { height } = useWindowDimensions();
+  const miniPlayerHeight = props.currentTrack ? getMiniPlayerHeight(insets.bottom) : 0;
   React.useLayoutEffect(() => {
     if (ready) markTabTrace('home-content-commit');
   }, [ready]);
   if (!ready) {
-    return <TabContentPlaceholder heroHeight={insets.top + APP_HEADER_HEIGHT + 215} covers />;
+    return <TabContentPlaceholder heroHeight={getWaveHeight(height, miniPlayerHeight, props.bottomInset)} />;
   }
   // The tabs overlay the scene, while the mini-player sits below it.
-  const bottomInset = tabBarHeight + (props.currentTrack ? getMiniPlayerHeight(insets.bottom) : 0);
-  return <HomeScreen {...props} bottomInset={bottomInset} isVisible={focused} isCovered={isCovered} />;
+  return <HomeScreen {...props} miniPlayerHeight={miniPlayerHeight} isVisible={focused} isCovered={isCovered} />;
 });
 
 function LibraryTab(props) {
@@ -118,12 +164,14 @@ const MainTabsScreen = React.memo(function MainTabsScreen({
   const [accentColor, setAccentColor] = useState(
     () => getSettings().accentColor || '#FFDAB9',
   );
+  const [tabBarStyle, setTabBarStyle] = useState(() => getSettings().tabBarStyle);
   const [hapticsEnabled, setHapticsEnabled] = useState(
     () => getSettings().hapticsEnabled ?? true,
   );
 
   useEffect(() => {
     const unsub = addSettingsListener((s) => {
+      setTabBarStyle(s.tabBarStyle);
       if (s.accentColor) setAccentColor(s.accentColor);
       if (typeof s.hapticsEnabled === 'boolean')
         setHapticsEnabled(s.hapticsEnabled);
@@ -144,10 +192,29 @@ const MainTabsScreen = React.memo(function MainTabsScreen({
     [hapticsEnabled],
   );
 
+  const insets = useSafeAreaInsets();
+  const hasCurrentTrack = Boolean(currentTrack);
+  const native = Platform.OS === 'ios' && tabBarStyle === 'pill';
+  const tabInsets = useMemo(() => ({
+    bottom: hasCurrentTrack ? 6 : insets.bottom,
+  }), [hasCurrentTrack, insets.bottom]);
+  const barHeight = FADE_HEIGHT + tabInsets.bottom;
+  // UIKit chooses the bar geometry. Use an estimate only until its screen reports the inset.
+  const [nativeInsets, setNativeInsets] = useState({});
+  const placement = hasCurrentTrack ? 'player' : 'idle';
+  const nativeEstimate = 62 + (hasCurrentTrack ? 10 : Math.max(insets.bottom, 12));
+  const bottomInset = native ? nativeInsets[placement] ?? nativeEstimate : barHeight;
+  const measureNativeInset = useCallback(({ nativeEvent }) => {
+    const { height } = nativeEvent.layout;
+    if (height < 44) return;
+    setNativeInsets(prev => prev[placement] === height ? prev : { ...prev, [placement]: height });
+  }, [placement]);
+
   const renderHome = useCallback(
     (tabProps) => (
       <HomeTab
         {...tabProps}
+        bottomInset={bottomInset}
         isCovered={isModalOpen || isPlayerVisible}
         isPlaying={isPlaying}
         currentTrack={currentTrack}
@@ -164,6 +231,7 @@ const MainTabsScreen = React.memo(function MainTabsScreen({
       />
     ),
     [
+      bottomInset,
       isModalOpen,
       isPlayerVisible,
       isPlaying,
@@ -185,6 +253,7 @@ const MainTabsScreen = React.memo(function MainTabsScreen({
     (tabProps) => (
       <SearchScreen
         {...tabProps}
+        bottomInset={bottomInset}
         isPlaying={isPlaying}
         currentTrack={currentTrack}
         onPlayTrack={playTrack}
@@ -211,6 +280,7 @@ const MainTabsScreen = React.memo(function MainTabsScreen({
       />
     ),
     [
+      bottomInset,
       isPlaying,
       currentTrack,
       playTrack,
@@ -230,6 +300,7 @@ const MainTabsScreen = React.memo(function MainTabsScreen({
     (tabProps) => (
       <LibraryTab
         {...tabProps}
+        bottomInset={bottomInset}
         key={currentUser?.id ?? 'guest'}
         isPlaying={isPlaying}
         currentTrack={currentTrack}
@@ -239,6 +310,7 @@ const MainTabsScreen = React.memo(function MainTabsScreen({
       />
     ),
     [
+      bottomInset,
       isPlaying,
       currentTrack,
       playTrack,
@@ -247,16 +319,24 @@ const MainTabsScreen = React.memo(function MainTabsScreen({
     ],
   );
 
-  const insets = useSafeAreaInsets();
-
-  const hasCurrentTrack = Boolean(currentTrack);
   const tabBarSwipeGesture = useMemo(() => {
-    return Gesture.Pan()
-      .activeOffsetY([-8, 8])
+    const enabled = hasCurrentTrack && !isPlayerVisible;
+    const pan = Gesture.Pan().enabled(enabled);
+    if (native) {
+      // Recognize an early upward pull before the system starts tracking a tab drag.
+      pan.hitSlop({ bottom: 0, height: bottomInset })
+        .activeOffsetY(-6)
+        .failOffsetX([-10, 10])
+        .failOffsetY(6)
+        .cancelsTouchesInView(false);
+    } else {
+      pan.activeOffsetY([-8, 8]);
+    }
+    return pan
       .onUpdate((event) => {
         'worklet';
-        if (!hasCurrentTrack) return;
-        if (event.translationY <= 0) {
+        if (!enabled) return;
+        if (native || event.translationY <= 0) {
           if (dismissDragY) dismissDragY.value = 0;
           if (expandProgress) {
             const prog = Math.min(1, Math.max(0, -event.translationY / 300));
@@ -269,10 +349,12 @@ const MainTabsScreen = React.memo(function MainTabsScreen({
           }
         }
       })
-      .onEnd((event) => {
+      .onEnd((event, success) => {
         'worklet';
-        if (!hasCurrentTrack) return;
-        if (event.translationY < -35 || event.velocityY < -200) {
+        if (!enabled) return;
+        const upward = event.translationY < -35 || event.velocityY < -200;
+        const vertical = !native || -event.translationY > Math.abs(event.translationX);
+        if (success && upward && vertical) {
           if (dismissDragY) dismissDragY.value = 0;
           if (expandProgress) {
             expandProgress.value = withSpring(1, {
@@ -284,7 +366,7 @@ const MainTabsScreen = React.memo(function MainTabsScreen({
           if (onExpand) {
             runOnJS(onExpand)(Boolean(expandProgress));
           }
-        } else if (event.translationY > 40 || event.velocityY > 200) {
+        } else if (success && !native && (event.translationY > 40 || event.velocityY > 200)) {
           if (dismissDragY) dismissDragY.value = 0;
           if (dismissProgress) {
             dismissProgress.value = withTiming(1, {
@@ -309,19 +391,12 @@ const MainTabsScreen = React.memo(function MainTabsScreen({
             });
           }
         }
-      })
-      .onFinalize((_event, success) => {
-        'worklet';
-        if (success) return;
-        if (expandProgress) {
-          expandProgress.value = withTiming(0, { duration: 250 });
-        }
-        if (dismissDragY) {
-          dismissDragY.value = withSpring(0, { damping: 24, stiffness: 240 });
-        }
       });
   }, [
+    native,
+    bottomInset,
     hasCurrentTrack,
+    isPlayerVisible,
     expandProgress,
     onExpand,
     dismissProgress,
@@ -370,9 +445,25 @@ const MainTabsScreen = React.memo(function MainTabsScreen({
     [insets.top],
   );
 
+  const nativeScene = useCallback(({ route, children }) => (
+    <View style={[styles.layoutRoot, route.name !== 'Home' && insetScene]}>
+      {children}
+      {/* Screens applies UIKit insets as margins. Measure their enclosing view. */}
+      <View
+        testID="native-tab-inset"
+        pointerEvents="none"
+        style={styles.insetMeasure}
+        onLayout={measureNativeInset}
+      >
+        <ScreenSafeArea edges={{ bottom: true }} style={styles.insetContent} />
+      </View>
+    </View>
+  ), [insetScene, measureNativeInset]);
+
   const renderTabBar = useCallback(
     (props) => (
       <View
+        testID="tab-bar-wrapper"
         style={styles.tabBarWrapper}
         onTouchStartCapture={
           tracingTabs ? (event) => recordTabTouch('down', event) : undefined
@@ -398,43 +489,31 @@ const MainTabsScreen = React.memo(function MainTabsScreen({
     [isPlayerVisible, tabBarSwipeGesture],
   );
 
-  const renderTabBarBackground = useCallback(
-    () => (
-      <View style={StyleSheet.absoluteFill}>
-        {experiment !== 'no-tab-blur' && (
-          <BlurView
-            tint={Platform.OS === 'ios' ? 'systemChromeMaterialDark' : 'dark'}
-            intensity={95}
-            style={StyleSheet.absoluteFill}
-          />
-        )}
-        <View style={[StyleSheet.absoluteFill, styles.tabBarScrim]} />
-      </View>
-    ),
-    [],
-  );
-
-  const bottomInset = insets?.bottom || 16;
-  const screenOptions = useMemo(
-    () => ({
-      lazy: false,
-      headerShown: false,
-      safeAreaInsets: { bottom: hasCurrentTrack ? 6 : bottomInset },
-      tabBarStyle: styles.tabBarStyle,
+  const screenOptions = useMemo(() => ({
+    lazy: false,
+    headerShown: false,
+    tabBarActiveTintColor: accentColor,
+    ...(native ? {
+      tabBarControllerMode: 'tabBar',
+      tabBarMinimizeBehavior: 'none',
+      tabBarBlurEffect: 'systemDefault',
+      overrideScrollViewContentInsetAdjustmentBehavior: false,
+    } : {
+      tabBarStyle: [styles.tabBarStyle, { height: barHeight }],
       tabBarBackground: renderTabBarBackground,
-      tabBarActiveTintColor: accentColor,
-      tabBarInactiveTintColor: '#8E8E93',
+      tabBarInactiveTintColor: '#98989F',
       tabBarLabelStyle: styles.tabBarLabelStyle,
       tabBarIconStyle: styles.tabBarIconStyle,
     }),
-    [hasCurrentTrack, bottomInset, renderTabBarBackground, accentColor],
-  );
+  }), [native, barHeight, accentColor]);
 
   const homeOptions = useMemo(
     () => ({
       sceneStyle: HOME_SCENE_STYLE,
       tabBarLabel: translate('home'),
-      tabBarIcon: ({ focused, color }) => (
+      tabBarIcon: native ? ({ focused }) => ({
+        type: 'sfSymbol', name: focused ? 'house.fill' : 'house',
+      }) : ({ focused, color }) => (
         <SymbolView
           name={focused ? 'house.fill' : 'house'}
           size={24}
@@ -449,11 +528,15 @@ const MainTabsScreen = React.memo(function MainTabsScreen({
         />
       ),
     }),
-    [translate],
+    [translate, native],
   );
 
   return (
     <Tab.Navigator
+      native={native}
+      nativePan={experiment === 'no-tab-pan' ? null : tabBarSwipeGesture}
+      screenLayout={native ? nativeScene : undefined}
+      safeAreaInsets={tabInsets}
       layout={renderLayout}
       screenListeners={screenListeners}
       tabBar={renderTabBar}
@@ -471,7 +554,7 @@ const MainTabsScreen = React.memo(function MainTabsScreen({
           lazy: experiment === 'lazy-search',
           sceneStyle: insetScene,
           tabBarLabel: translate('search'),
-          tabBarIcon: ({ focused, color }) => (
+          tabBarIcon: native ? { type: 'sfSymbol', name: 'magnifyingglass' } : ({ focused, color }) => (
             <SymbolView
               name="magnifyingglass"
               size={24}
@@ -496,7 +579,9 @@ const MainTabsScreen = React.memo(function MainTabsScreen({
           lazy: true,
           sceneStyle: insetScene,
           tabBarLabel: translate('library'),
-          tabBarIcon: ({ focused, color }) => (
+          tabBarIcon: native ? ({ focused }) => ({
+            type: 'sfSymbol', name: focused ? 'square.stack.fill' : 'square.stack',
+          }) : ({ focused, color }) => (
             <SymbolView
               name={focused ? 'square.stack.fill' : 'square.stack'}
               size={24}
@@ -524,10 +609,12 @@ const styles = StyleSheet.create({
   headerOverlayHome: { backgroundColor: 'transparent' },
   headerOverlaySolid: { backgroundColor: '#000' },
   tabBarWrapper: { position: 'absolute', bottom: 0, left: 0, right: 0 },
-  tabBarScrim: { backgroundColor: 'rgba(0, 0, 0, 0.35)' },
+  tabFade: { ...StyleSheet.absoluteFill, top: -32 },
+  insetMeasure: { position: 'absolute', bottom: 0, width: 1 },
+  insetContent: { flex: 0 },
   tabBarStyle: {
-    borderTopColor: 'rgba(255, 255, 255, 0.15)',
-    borderTopWidth: StyleSheet.hairlineWidth,
+    borderTopColor: 'transparent',
+    borderTopWidth: 0,
     backgroundColor: 'transparent',
     elevation: 0,
   },

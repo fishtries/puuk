@@ -15,6 +15,13 @@ import {
   usePageSettings,
 } from './SettingsPage';
 import styles from './settingsStyles';
+
+const GENRE_MIX_END_LABELS = {
+  suggest: 'genreMixEndSuggest',
+  parent: 'genreMixEndParent',
+  stop: 'genreMixEndStop',
+};
+
 const ACCENT_COLORS = [
   { id: 'peach', hex: '#FFDAB9', name: 'Peach', ru: 'Персиковый' },
   { id: 'red', hex: '#FA243C', name: 'Red', ru: 'Красный' },
@@ -228,14 +235,23 @@ export default function SettingsScreen({ navigation, currentUser }) {
         <View style={styles.rowDivider} />
         <View style={{ paddingHorizontal: 16, paddingVertical: 12 }}>
           <Text style={{ color: '#fff', fontSize: 15, fontWeight: '600', marginBottom: 8 }}>{t('genreMixEndTitle', lang)}</Text>
-          {['suggest', 'parent', 'stop'].map((mode) => (
-            <TouchableOpacity key={mode} style={{ minHeight: 44, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}
-              accessibilityRole="radio" accessibilityLabel={t(`genreMixEnd${mode}`, lang)} accessibilityState={{ selected: (settings.genreMixEndMode || 'suggest') === mode }}
-              onPress={() => updateSetting('genreMixEndMode', mode)}>
-              <Text style={{ color: '#D1D1D6', flex: 1 }}>{t(`genreMixEnd${mode}`, lang)}</Text>
-              {(settings.genreMixEndMode || 'suggest') === mode && <Ionicons name="checkmark" size={19} color={accent} />}
-            </TouchableOpacity>
-          ))}
+          {Object.entries(GENRE_MIX_END_LABELS).map(([mode, key]) => {
+            const label = t(key, lang);
+            const selected = (settings.genreMixEndMode || 'suggest') === mode;
+            return (
+              <TouchableOpacity
+                key={mode}
+                style={{ minHeight: 44, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}
+                accessibilityRole="radio"
+                accessibilityLabel={label}
+                accessibilityState={{ selected }}
+                onPress={() => updateSetting('genreMixEndMode', mode)}
+              >
+                <Text style={{ color: '#D1D1D6', flex: 1 }}>{label}</Text>
+                {selected && <Ionicons name="checkmark" size={19} color={accent} />}
+              </TouchableOpacity>
+            );
+          })}
         </View>
         <View style={styles.rowDivider} />
         <TouchableOpacity

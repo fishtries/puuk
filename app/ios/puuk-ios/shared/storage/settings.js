@@ -16,6 +16,7 @@ export const DEFAULT_SETTINGS = {
   soundCheck: true,
   smoothLyricScroll: false,
   accentMixCovers: false,
+  tabBarStyle: 'fade',
   crossfade: false,
   genreMixEndMode: 'suggest',
   allowCellularDownloads: true,
@@ -24,6 +25,7 @@ export const DEFAULT_SETTINGS = {
   serverUrl: DEFAULT_SERVER_URL,
 };
 
+const normalizeTabBarStyle = value => value === 'pill' ? 'pill' : DEFAULT_SETTINGS.tabBarStyle;
 const normalizeLanguage = (language) => language === 'ru' ? 'ru' : DEFAULT_SETTINGS.language;
 
 let cachedSettings = { ...DEFAULT_SETTINGS };
@@ -54,6 +56,7 @@ export const loadSettings = async () => {
       cachedSettings = { ...DEFAULT_SETTINGS, ...parsed };
       cachedSettings.serverUrl = parseServerOrigin(cachedSettings.serverUrl);
       cachedSettings.language = normalizeLanguage(cachedSettings.language);
+      cachedSettings.tabBarStyle = normalizeTabBarStyle(cachedSettings.tabBarStyle);
       if (!['suggest', 'parent', 'stop'].includes(cachedSettings.genreMixEndMode)) cachedSettings.genreMixEndMode = 'suggest';
       for (const key of ['offlineBudgetBytes', 'waveReserveMinutes'])
         cachedSettings[key] = normalizeOfflineSetting(key, cachedSettings[key]);
@@ -91,6 +94,7 @@ export const updateSetting = async (key, value, { onSignOut } = {}) => {
     return getSettings();
   }
   value = key === 'language' ? normalizeLanguage(value) : normalizeOfflineSetting(key, value);
+  if (key === 'tabBarStyle') value = normalizeTabBarStyle(value);
   if (key === 'genreMixEndMode' && !['suggest', 'parent', 'stop'].includes(value)) value = 'suggest';
   cachedSettings[key] = value;
   pendingSave = pendingSave

@@ -1,6 +1,7 @@
 import { useCollectionCover } from '../../shared/media/collectionCover';
 import React, { useContext, useMemo, useState } from 'react';
 import {
+  ActivityIndicator,
   Alert,
   Platform,
   SectionList,
@@ -155,15 +156,6 @@ export default function DownloadedScreen({
 
   const header = (
     <>
-      <TouchableOpacity
-        accessibilityRole="button"
-        accessibilityLabel={text('Back', 'Назад')}
-        onPress={() => navigation.goBack()}
-        style={s.back}
-      >
-        <Ionicons name="chevron-back" size={24} color={accentColor} />
-      </TouchableOpacity>
-
       <View style={s.overview}>
         <CoverImage source={downloadsCover} style={s.cover} accessible={false} />
         <View style={s.overviewCopy}>
@@ -178,7 +170,13 @@ export default function DownloadedScreen({
         </View>
       </View>
 
-      {!data ? (
+      {data === undefined ? (
+        <ActivityIndicator
+          accessibilityRole="progressbar"
+          accessibilityLabel={translate('loading')}
+          color={accentColor}
+        />
+      ) : !data ? (
         <View style={s.emptyCard}>
           <Ionicons
             name="cloud-offline-outline"
@@ -339,13 +337,25 @@ export default function DownloadedScreen({
 
   return (
     <View style={s.container}>
+      <View style={[s.backBar, { paddingTop: topPadding }]} testID="downloaded-back-bar">
+        <TouchableOpacity
+          accessibilityRole="button"
+          accessibilityLabel={text('Back', 'Назад')}
+          onPress={() => navigation.goBack()}
+          style={s.back}
+        >
+          <Ionicons name="chevron-back" size={24} color={accentColor} />
+        </TouchableOpacity>
+      </View>
       <SectionList
+        style={s.list}
+        contentInsetAdjustmentBehavior="never"
         sections={sections}
         keyExtractor={(track, index) => `${track.id}:${index}`}
         stickySectionHeadersEnabled={false}
         contentContainerStyle={[
           s.content,
-          { paddingTop: topPadding, paddingBottom: bottomPadding },
+          { paddingBottom: bottomPadding },
         ]}
         ListHeaderComponent={header}
         renderSectionHeader={({ section: { collection } }) => {
@@ -353,9 +363,10 @@ export default function DownloadedScreen({
           const title = collectionTitle(collection);
           const isAlbum = key.kind === 'album';
           const isFavorites = key.kind === 'favorites';
+          const firstCover = collection.tracks[0]?.coverArt;
           const artwork = isFavorites
             ? favoritesCover
-            : getOfflineCoverUri(collection.tracks[0]?.coverArt);
+            : getOfflineCoverUri(firstCover) ?? firstCover;
           const isIncomplete = progress.total > progress.ready;
           const collectionRatio = clampRatio(progress.ready, progress.total);
           const hasFooterAction = !isFavorites;
@@ -477,6 +488,7 @@ export default function DownloadedScreen({
             text('Status unavailable', 'Статус недоступен');
           const hasFooterAction = section.collection.key.kind !== 'favorites';
           const isLastTrack = index === section.data.length - 1;
+          const localCover = getOfflineCoverUri(track.coverArt);
           const badge = !isReady ? stateBadgeProps(state, accentColor) : null;
 
           return (
@@ -488,6 +500,7 @@ export default function DownloadedScreen({
             >
               <TrackCard
                 track={track}
+                coverSource={localCover}
                 meta={isReady ? undefined : status}
                 disabled={!isReady}
                 style={!isReady ? s.pendingTrack : s.readyTrack}
@@ -515,7 +528,7 @@ export default function DownloadedScreen({
                     }
                   },
                 }}
-                menuProps={{ previewArtwork: getOfflineCoverUri(track.coverArt) }}
+                menuProps={{ previewArtwork: localCover }}
                 accessibilityLabel={
                   isReady
                     ? `${text('Play', 'Воспроизвести')} ${musicLabel(track.title, translate)}, ${musicLabel(track.artist, translate) || ''}`
@@ -561,6 +574,8 @@ export default function DownloadedScreen({
 
 const s = StyleSheet.create({
   container: { flex: 1, backgroundColor: libraryColors.background },
+  backBar: { backgroundColor: libraryColors.background, paddingHorizontal: 20 },
+  list: { flex: 1, overflow: 'hidden' },
   content: { paddingHorizontal: 20 },
   back: {
     minHeight: 44,

@@ -43,6 +43,31 @@ describe('SettingsScreen', () => {
 
   afterEach(() => jest.restoreAllMocks());
 
+  test.each(['en', 'ru'])('genre mix end options use translated text and VoiceOver labels in %s', async language => {
+    const previous = getSettings();
+    let tree;
+    try {
+      await updateSetting('language', language);
+      await act(async () => { tree = TestRenderer.create(<SettingsScreen navigation={{}} />); });
+      const texts = tree.root.findAllByType(Text).map(node => node.props.children);
+      expect(texts).not.toContainEqual(expect.stringMatching(/^genreMixEnd/));
+      for (const mode of ['Suggest', 'Parent', 'Stop']) {
+        const label = t('genreMixEnd' + mode, language);
+        expect(texts).toContain(label);
+        const button = tree.root.findAllByType(TouchableOpacity)
+          .find(node => node.props.accessibilityLabel === label);
+        expect(button.props.accessibilityRole).toBe('radio');
+        await act(async () => button.props.onPress());
+        expect(getSettings().genreMixEndMode).toBe(mode.toLowerCase());
+        expect(button.props.accessibilityState.selected).toBe(true);
+      }
+    } finally {
+      await act(async () => tree?.unmount());
+      await updateSetting('genreMixEndMode', previous.genreMixEndMode);
+      await updateSetting('language', previous.language);
+    }
+  });
+
   test('profile and storage rows open their own routes and Back returns to the previous screen', async () => {
     const navigation = { navigate: jest.fn(), goBack: jest.fn() };
     let tree;
@@ -120,6 +145,34 @@ describe('SettingsScreen', () => {
     });
     await act(async () => tree.unmount());
     await updateSetting('accentColor', original);
+  });
+
+  test.each(['en', 'ru'])('Appearance switches tab styles live in %s', async language => {
+    const previous = getSettings();
+    let screen;
+    try {
+      await updateSetting('language', language);
+      await updateSetting('tabBarStyle', 'fade');
+      await act(async () => { screen = TestRenderer.create(<AppearanceScreen />); });
+      const radio = key => screen.root.findAllByType(TouchableOpacity)
+        .find(node => node.props.accessibilityLabel === t(key, language)).props;
+      expect(radio('tabBarFade')).toMatchObject({
+        accessibilityRole: 'radio', accessibilityState: { checked: true },
+        accessibilityHint: t('tabBarFadeDescription', language),
+      });
+      expect(radio('tabBarPill').accessibilityState.checked).toBe(false);
+      await act(async () => radio('tabBarPill').onPress());
+      expect(getSettings().tabBarStyle).toBe('pill');
+      expect(radio('tabBarPill').accessibilityState.checked).toBe(true);
+      expect(radio('tabBarFade').accessibilityState.checked).toBe(false);
+      expect(screen.root.findByProps({ children: t('tabBarPillDescription', language) })).toBeTruthy();
+      await act(async () => radio('tabBarFade').onPress());
+      expect(getSettings().tabBarStyle).toBe('fade');
+    } finally {
+      await act(async () => screen?.unmount());
+      await updateSetting('tabBarStyle', previous.tabBarStyle);
+      await updateSetting('language', previous.language);
+    }
   });
 
   test('Appearance toggles accent colors for mix covers independently of lyrics', async () => {
