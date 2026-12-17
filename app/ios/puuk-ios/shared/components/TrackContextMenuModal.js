@@ -1,5 +1,6 @@
 import { useTranslation } from '../localization/useLanguage';
 import { musicLabel } from '../localization/musicLabel';
+import { submitRecordingReview } from '../api/recordingReview';
 import { SHARE_LINKS_ENABLED, presentShareEntity } from '../../utils/shareLinks';
 import React from 'react';
 import {
@@ -11,6 +12,7 @@ import {
   TouchableWithoutFeedback,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
+import { SafeAreaInsetsContext } from 'react-native-safe-area-context';
 
 export default function TrackContextMenuModal({
   visible,
@@ -21,6 +23,7 @@ export default function TrackContextMenuModal({
   onPlayNext,
 }) {
   const translate = useTranslation();
+  const insets = React.useContext(SafeAreaInsetsContext);
   if (!track) return null;
 
   return (
@@ -33,7 +36,10 @@ export default function TrackContextMenuModal({
       <TouchableWithoutFeedback onPress={onClose}>
         <View style={styles.overlay}>
           <TouchableWithoutFeedback>
-            <View style={styles.menuContainer}>
+            <View
+              accessibilityViewIsModal
+              style={[styles.menuContainer, { paddingBottom: Math.max(insets?.bottom || 0, 20) + 12 }]}
+            >
               <View style={styles.header}>
                 <Text style={styles.headerTitle} numberOfLines={1}>
                   {musicLabel(track.title, translate)}
@@ -44,7 +50,7 @@ export default function TrackContextMenuModal({
               </View>
 
               {[
-                ...(SHARE_LINKS_ENABLED ? [{ title: translate('share'), icon: 'share-outline', action: track => presentShareEntity(track, 'track') }] : []),
+                ...(SHARE_LINKS_ENABLED ? [{ title: translate('share'), icon: 'share-outline', action: item => presentShareEntity(item, 'track') }] : []),
                 {
                   title: translate('playNext'),
                   icon: 'play-skip-forward-outline',
@@ -74,6 +80,7 @@ export default function TrackContextMenuModal({
 
               <TouchableOpacity
                 style={styles.menuItem}
+                accessibilityRole="button"
                 onPress={() => {
                   onClose();
                   onAddToPlaylist(track);
@@ -88,8 +95,28 @@ export default function TrackContextMenuModal({
                 <Text style={styles.menuText}>{translate('addToPlaylist')}</Text>
               </TouchableOpacity>
 
+              {Boolean(track.audio_revision) && (
+                <TouchableOpacity
+                  style={styles.menuItem}
+                  accessibilityRole="button"
+                  onPress={() => {
+                    onClose();
+                    submitRecordingReview(track, translate);
+                  }}
+                >
+                  <Ionicons
+                    name="flag-outline"
+                    size={24}
+                    color="#fff"
+                    style={styles.menuIcon}
+                  />
+                  <Text style={styles.menuText}>{translate('wrongVersion')}</Text>
+                </TouchableOpacity>
+              )}
+
               <TouchableOpacity
                 style={styles.menuItem}
+                accessibilityRole="button"
                 onPress={() => {
                   onClose();
                   onEditTrack(track);

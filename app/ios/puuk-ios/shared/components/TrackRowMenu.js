@@ -3,6 +3,7 @@ import { musicLabel } from '../localization/musicLabel';
 import React, { createContext, useCallback, useContext, useMemo } from 'react';
 import { Platform, TouchableOpacity } from 'react-native';
 import EntityPreviewMenu, { hasNativePreviewMenu } from './EntityPreviewMenu';
+import { submitRecordingReview } from '../api/recordingReview';
 import {
   SHARE_LINKS_ENABLED,
   presentShareEntity,
@@ -16,21 +17,14 @@ export const TrackMenuContext = createContext(null);
 
 export { hasNativePreviewMenu as hasNativeTrackMenu };
 
-export default function TrackRowMenu({
+export function useTrackMenu(
   track,
-  as: Row = TouchableOpacity,
-  menuStyle,
-  previewArtwork,
-  previewAlbumTitle,
-  actions,
-  onSelect,
-  onOpenFallback,
-  onMenuVisibilityChange,
-  ...rowProps
-}) {
+  { actions, onSelect, onOpenFallback, previewAlbumTitle, enabled: enabledProp = true } = {},
+) {
   const translate = useTranslation();
   const handlers = useContext(TrackMenuContext);
   const enabled =
+    enabledProp &&
     Platform.OS === 'ios' &&
     Boolean(handlers || actions) &&
     actions?.length !== 0;
@@ -47,7 +41,7 @@ export default function TrackRowMenu({
 
   const menuActions = useMemo(() => {
     if (!enabled) return null;
-    const trackActions =
+    const baseActions =
       actions ??
       [
         SHARE_LINKS_ENABLED && {
@@ -67,6 +61,15 @@ export default function TrackRowMenu({
         },
         { id: 'edit_track', title: translate('editTrack'), image: 'pencil' },
       ].filter(Boolean);
+
+    const hasWrongVersion = baseActions.some((item) => item?.id === 'wrong_recording');
+    const wrongVersionAction =
+      track.audio_revision && !hasWrongVersion
+        ? { id: 'wrong_recording', title: translate('wrongVersion'), image: 'flag' }
+        : null;
+
+    const regularActions = baseActions.filter((item) => !item?.attributes?.destructive);
+    const destructiveActions = baseActions.filter((item) => item?.attributes?.destructive);
 
     const artistActions = hasArtistPress
       ? artists.map((artist) => ({
@@ -88,8 +91,9 @@ export default function TrackRowMenu({
       ...(artistActions.length > 1 ? { subactions: artistActions } : {}),
     };
     return [
-      ...trackActions,
-      ...[albumAction, artistAction].filter(Boolean),
+      ...regularActions,
+      ...[wrongVersionAction, albumAction, artistAction].filter(Boolean),
+      ...destructiveActions,
     ];
   }, [
     enabled,
@@ -101,6 +105,7 @@ export default function TrackRowMenu({
     artists,
     track.album_id,
     track.album,
+    track.audio_revision,
   ]);
 
   const preview = useMemo(() => {
@@ -127,14 +132,42 @@ export default function TrackRowMenu({
       if (event === 'album') return handlers?.onAlbumPress?.(track.album_id);
       const artist = artists.find(({ id }) => event === `artist:${id}`);
       if (artist) return handlers?.onArtistPress?.(artist.id);
+      if (event === 'wrong_recording') return submitRecordingReview(track, translate);
       if (onSelect) return onSelect(event);
       if (event === 'share') return presentShareEntity(track, 'track');
       if (event === 'play_next') return handlers?.onPlayNext?.(track);
       if (event === 'add_to_playlist') return handlers?.onAddToPlaylist?.(track);
       if (event === 'edit_track') return handlers?.onEditTrack?.(track);
     },
-    [handlers, track, artists, onSelect],
+    [handlers, track, artists, onSelect, translate],
   );
+
+  return { enabled, menuActions, preview, openFallback, selectAction };
+}
+
+export default function TrackRowMenu({
+  track,
+  as: Row = TouchableOpacity,
+  menuStyle,
+  previewArtwork,
+  previewAlbumTitle,
+  actions,
+  onSelect,
+  onOpenFallback,
+  onMenuVisibilityChange,
+  resolvedMenu,
+  ...rowProps
+}) {
+  const translate = useTranslation();
+  const computedMenu = useTrackMenu(track, {
+    actions,
+    onSelect,
+    onOpenFallback,
+    previewAlbumTitle,
+    enabled: !resolvedMenu,
+  });
+  const { enabled, menuActions, preview, openFallback, selectAction } =
+    resolvedMenu ?? computedMenu;
 
   if (!enabled) {
     return <Row {...rowProps} />;

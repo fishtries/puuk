@@ -1,7 +1,12 @@
-import React, { createContext, useContext, useRef, useState } from 'react';
+import React, { createContext, useCallback, useContext, useRef, useState } from 'react';
 import { StyleSheet, Text, TouchableOpacity, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
-import TrackRowMenu, { TrackMenuContext } from './TrackRowMenu';
+import { MenuView } from '@react-native-menu/menu';
+import TrackRowMenu, {
+  hasNativeTrackMenu,
+  TrackMenuContext,
+  useTrackMenu,
+} from './TrackRowMenu';
 import CoverImage from '../media/CoverImage';
 import { areTrackIdsEqual } from '../domain/trackAdapter';
 import { useTranslation } from '../localization/useLanguage';
@@ -58,6 +63,16 @@ export default React.memo(function TrackCard({
   const isLiked = player?.getLiked?.(track, liked) ?? liked ?? !!track.is_liked;
   const favorite = player?.toggleLike ?? onFavorite;
   const menu = onPressEllipsis ?? menus?.onOpenFallback;
+  const trackMenu = useTrackMenu(track, {
+    ...menuProps,
+    enabled: !upcoming && !disabled,
+  });
+  const handleOpenEllipsisMenu = useCallback(() => setMenuVisible(true), []);
+  const handleCloseEllipsisMenu = useCallback(() => setMenuVisible(false), []);
+  const handleEllipsisAction = useCallback(
+    ({ nativeEvent: { event } }) => trackMenu.selectAction(event),
+    [trackMenu.selectAction],
+  );
   const accent = accentColor ?? player?.accentColor ?? '#FFDAB9';
   const play = () => {
     if (swipeRef.current?.close()) return;
@@ -111,6 +126,7 @@ export default React.memo(function TrackCard({
         <TrackRowMenu
           {...menuProps}
           track={track}
+          resolvedMenu={trackMenu}
           menuStyle={styles.hitArea}
           onMenuVisibilityChange={setMenuVisible}
           {...buttonProps}
@@ -136,16 +152,36 @@ export default React.memo(function TrackCard({
         </TouchableOpacity>
       )}
       {menuControl ??
-        (menu && (
-          <TouchableOpacity
-            style={styles.control}
-            accessibilityRole="button"
-            testID={menuTestID}
-            accessibilityLabel={menuLabel ?? translate('trackOptions')}
-            onPress={() => menu(track)}
+        (trackMenu.enabled && hasNativeTrackMenu() && trackMenu.menuActions?.length > 0 ? (
+          <MenuView
+            actions={trackMenu.menuActions}
+            themeVariant="dark"
+            shouldOpenOnLongPress={false}
+            onOpenMenu={handleOpenEllipsisMenu}
+            onCloseMenu={handleCloseEllipsisMenu}
+            onPressAction={handleEllipsisAction}
           >
-            <Ionicons name="ellipsis-horizontal" size={20} color="#aaaaaf" />
-          </TouchableOpacity>
+            <View
+              style={styles.control}
+              accessibilityRole="button"
+              testID={menuTestID}
+              accessibilityLabel={menuLabel ?? translate('trackOptions')}
+            >
+              <Ionicons name="ellipsis-horizontal" size={20} color="#aaaaaf" />
+            </View>
+          </MenuView>
+        ) : (
+          menu && (
+            <TouchableOpacity
+              style={styles.control}
+              accessibilityRole="button"
+              testID={menuTestID}
+              accessibilityLabel={menuLabel ?? translate('trackOptions')}
+              onPress={() => menu(track)}
+            >
+              <Ionicons name="ellipsis-horizontal" size={20} color="#aaaaaf" />
+            </TouchableOpacity>
+          )
         ))}
     </View>
   );

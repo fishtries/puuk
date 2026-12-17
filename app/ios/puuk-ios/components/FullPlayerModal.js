@@ -26,7 +26,7 @@ import * as Haptics from 'expo-haptics';
 import CoverImage, { playerCoverStyle, prefetchCover } from '../shared/media/CoverImage';
 import { areTrackIdsEqual, getTrackId } from '../shared/domain/trackAdapter';
 import { describeWaveTrace } from '../shared/domain/waveTrace';
-import { authFetch } from '../shared/api/api';
+import { submitRecordingReview } from '../shared/api/recordingReview';
 import ArtistSelector from '../shared/components/ArtistSelector';
 
 import Animated, {
@@ -1094,22 +1094,7 @@ const FullPlayerModal = ({
       } else if (nativeEvent.event === 'edit_track') {
         if (onEditTrack) onEditTrack(activeTrack);
       } else if (nativeEvent.event === 'wrong_recording' && activeTrack.audio_revision) {
-        const trackId = getTrackId(activeTrack);
-        authFetch(`/api/tracks/${encodeURIComponent(trackId)}/recording-review`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ revision: activeTrack.audio_revision }),
-        }).then(async (response) => {
-          if (!response.ok) throw new Error('Recording review unavailable');
-          const { status } = await response.json();
-          Alert.alert({
-            queued: translate('reviewQueued'),
-            running: translate('reviewRunning'),
-            confirmed: translate('reviewConfirmed'),
-            mismatch: translate('reviewMismatch'),
-            changed: translate('reviewChanged'),
-          }[status] || translate('reviewReferenceMissing'));
-        }).catch(() => Alert.alert(translate('reviewSubmitFailed')));
+        submitRecordingReview(activeTrack, translate);
       }
     },
     [activeTrack, onAddToPlaylist, onEditTrack, onToggleDislike, dislikePending, translate],
