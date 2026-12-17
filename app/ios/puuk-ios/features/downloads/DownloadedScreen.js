@@ -2,6 +2,7 @@ import { useCollectionCover } from '../../shared/media/collectionCover';
 import React, { useContext, useMemo, useState } from 'react';
 import {
   Alert,
+  Platform,
   SectionList,
   StyleSheet,
   Text,
@@ -9,6 +10,7 @@ import {
   View,
 } from 'react-native';
 import { useIsFocused } from '@react-navigation/native';
+import { SafeAreaInsetsContext } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import TrackCard, { TrackCardContext } from '../../shared/components/TrackCard';
 import EntityPreviewMenu from '../../shared/components/EntityPreviewMenu';
@@ -18,7 +20,11 @@ import { removeOfflineCollection } from '../../offline/collections';
 import { isOfflineSessionCurrent, removeDownloadedTrack } from '../../offline';
 import { musicLabel } from '../../shared/localization/musicLabel';
 import { useLanguage, useTranslation } from '../../shared/localization/useLanguage';
+import { libraryColors, useLibraryAccent } from '../library/libraryTheme';
 import useDownloaded from './useDownloaded';
+
+const DESTRUCTIVE_RED = '#FF453A';
+const DIVIDER_COLOR = '#2C2C2E';
 
 export const formatBytes = (bytes, ru = false) => {
   const amount = ((bytes || 0) / 1024 ** 3).toFixed(2);
@@ -26,6 +32,7 @@ export const formatBytes = (bytes, ru = false) => {
   const grouped = amount.replace(/\B(?=(\d{3})+\.)/g, '\u00a0');
   return `${grouped.replace('.', ',')} ГиБ`;
 };
+
 export function reasonText(reason, ru) {
   const messages = {
     queued: ['Queued', 'В очереди'],
@@ -49,12 +56,30 @@ export function reasonText(reason, ru) {
   };
   return messages[reason]?.[ru ? 1 : 0] || '';
 }
+
+function stateBadgeProps(state, accentColor) {
+  if (state === 'failed') {
+    return { name: 'alert-circle-outline', color: DESTRUCTIVE_RED };
+  }
+  if (state === 'transferring' || state === 'verifying') {
+    return { name: 'cloud-download-outline', color: accentColor };
+  }
+  return { name: 'time-outline', color: libraryColors.secondaryText };
+}
+
+function clampRatio(value, total) {
+  if (!total || total <= 0) return 0;
+  return Math.max(0, Math.min(1, (value || 0) / total));
+}
+
 export default function DownloadedScreen({
   navigation,
   onPlayTrackList,
   isCovered = false,
 }) {
   const player = useContext(TrackCardContext);
+  const insets = useContext(SafeAreaInsetsContext);
+  const accentColor = useLibraryAccent();
   const favoritesCover = useCollectionCover('favorites');
   const downloadsCover = useCollectionCover('downloads');
   const focused = useIsFocused();
@@ -63,6 +88,7 @@ export default function DownloadedScreen({
   const ru = useLanguage() === 'ru';
   const translate = useTranslation();
   const text = (en, russian) => (ru ? russian : en);
+
   const remove = async (item) => {
     setBusy(item.key.collectionId);
     try {
@@ -76,6 +102,7 @@ export default function DownloadedScreen({
       setBusy(null);
     }
   };
+
   const sections = useMemo(
     () =>
       (data?.collections || []).map((collection) => {
@@ -96,10 +123,36 @@ export default function DownloadedScreen({
     [data?.collections],
   );
 
+  const uniqueReadyCount = useMemo(() => {
+    const ids = new Set();
+    for (const section of sections) {
+      for (const track of section.ready) {
+        const id = track.id ?? track.track_id;
+        if (id != null) ids.add(String(id));
+      }
+    }
+    return ids.size;
+  }, [sections]);
+
   const collectionTitle = (item) =>
     item.key.kind === 'favorites'
       ? text('Favorites', 'Избранное')
       : item.title || text('Untitled', 'Без названия');
+
+  const topPadding = (insets?.top || (Platform.OS === 'ios' ? 44 : 16)) + 8;
+  const bottomPadding =
+    Math.max(insets?.bottom || 0, 20) + (player?.currentTrack ? 120 : 88);
+
+  const usedBytes = data?.usedBytes ?? data?.budget?.usedBytes ?? 0;
+  const limitBytes = data?.budget?.limitBytes ?? 0;
+  const overLimit = (data?.budget?.overLimitBytes ?? 0) > 0;
+  const storageRatio = clampRatio(usedBytes, limitBytes);
+  const waveReadyMinutes = Math.floor(data?.wave?.readyMinutes ?? 0);
+  const waveTargetMinutes = data?.wave?.targetMinutes ?? 0;
+  const waveRatio = clampRatio(waveReadyMinutes, waveTargetMinutes);
+  const wavePauseLabel = reasonText(data?.wave?.pauseReason, ru);
+  const budgetPauseLabel = reasonText(data?.budget?.pauseReason, ru);
+
   const header = (
     <>
       <TouchableOpacity
@@ -108,90 +161,205 @@ export default function DownloadedScreen({
         onPress={() => navigation.goBack()}
         style={s.back}
       >
-        <Ionicons name="chevron-back" size={24} color="#FFDAB9" />
+        <Ionicons name="chevron-back" size={24} color={accentColor} />
       </TouchableOpacity>
+
       <View style={s.overview}>
         <CoverImage source={downloadsCover} style={s.cover} accessible={false} />
-        <Text accessibilityRole="header" style={s.heading}>
-          {text('Downloaded', 'Скачанное')}
-        </Text>
-      </View>
-      {!data ? (
-        <Text style={s.note}>
-          {text(
-            'Offline library is unavailable. Sign in to access downloads.',
-            'Офлайн-библиотека недоступна. Войдите, чтобы открыть загрузки.',
+        <View style={s.overviewCopy}>
+          <Text accessibilityRole="header" style={s.heading}>
+            {text('Downloaded', 'Скачанное')}
+          </Text>
+          {data && uniqueReadyCount > 0 && (
+            <Text style={s.overviewMeta}>
+              {translate('trackCount', { count: uniqueReadyCount })}
+            </Text>
           )}
-        </Text>
+        </View>
+      </View>
+
+      {!data ? (
+        <View style={s.emptyCard}>
+          <Ionicons
+            name="cloud-offline-outline"
+            size={32}
+            color={libraryColors.secondaryText}
+          />
+          <Text style={s.emptyText}>
+            {text(
+              'Offline library is unavailable. Sign in to access downloads.',
+              'Офлайн-библиотека недоступна. Войдите, чтобы открыть загрузки.',
+            )}
+          </Text>
+        </View>
       ) : (
         <>
           {data.downloadStatus === 'unsupported' && (
-            <Text style={s.warning}>{reasonText('unsupported', ru)}</Text>
+            <View style={s.banner}>
+              <Ionicons
+                name="information-circle-outline"
+                size={18}
+                color={accentColor}
+                style={s.bannerIcon}
+              />
+              <Text style={[s.bannerText, { color: accentColor }]}>
+                {reasonText('unsupported', ru)}
+              </Text>
+            </View>
           )}
-          {data.budget && (
-            <Text style={s.note}>
-              {text('On this device', 'На устройстве')}:{' '}
-              {formatBytes(data.usedBytes ?? data.budget.usedBytes, ru)} /{' '}
-              {formatBytes(data.budget.limitBytes, ru)}
-            </Text>
+
+          {overLimit && (
+            <View style={[s.banner, s.bannerDanger]}>
+              <Ionicons
+                name="alert-circle-outline"
+                size={18}
+                color={DESTRUCTIVE_RED}
+                style={s.bannerIcon}
+              />
+              <Text style={[s.bannerText, { color: DESTRUCTIVE_RED }]}>
+                {text(
+                  'Over the limit. Remove selected downloads below or change the limit in settings.',
+                  'Лимит превышен. Удалите выбранные загрузки ниже или измените лимит в настройках.',
+                )}
+              </Text>
+            </View>
           )}
-          {data.budget?.overLimitBytes > 0 && (
-            <Text style={s.warning}>
-              {text(
-                'Over the limit. Remove selected downloads below or change the limit in settings.',
-                'Лимит превышен. Удалите выбранные загрузки ниже или измените лимит в настройках.',
-              )}
-            </Text>
+
+          {!!budgetPauseLabel && (
+            <View style={s.banner}>
+              <Ionicons
+                name="pause-circle-outline"
+                size={18}
+                color={accentColor}
+                style={s.bannerIcon}
+              />
+              <Text style={[s.bannerText, { color: accentColor }]}>
+                {budgetPauseLabel}
+              </Text>
+            </View>
           )}
-          {data.wave && (
-            <Text style={s.note}>
-              {text('My Wave ready', 'Запас «Моей Волны»')}:{' '}
-              {Math.floor(data.wave.readyMinutes)} / {data.wave.targetMinutes}{' '}
-              {text('min', 'мин')}
-              {reasonText(data.wave.pauseReason, ru)
-                ? ` · ${reasonText(data.wave.pauseReason, ru)}`
-                : ''}
-            </Text>
-          )}
-          {!!reasonText(data.budget?.pauseReason, ru) && (
-            <Text style={s.warning}>
-              {reasonText(data.budget.pauseReason, ru)}
-            </Text>
-          )}
-          <TouchableOpacity
-            accessibilityRole="button"
-            onPress={() => navigation.navigate('OfflineSettings')}
-            style={s.control}
-          >
-            <Text style={s.action}>
-              {text('Storage settings', 'Настройки памяти')}
-            </Text>
-          </TouchableOpacity>
+
+          <View style={s.summaryCard}>
+            {data.budget && (
+              <View style={s.meterBlock}>
+                <View style={s.meterRow}>
+                  <Text style={s.meterLabel}>
+                    {text('On this device', 'На устройстве')}
+                  </Text>
+                  <Text style={[s.meterValue, overLimit && { color: DESTRUCTIVE_RED }]}>
+                    {formatBytes(usedBytes, ru)} / {formatBytes(limitBytes, ru)}
+                  </Text>
+                </View>
+                <View style={s.meterTrack}>
+                  <View
+                    style={[
+                      s.meterFill,
+                      {
+                        width: `${Math.round(storageRatio * 100)}%`,
+                        backgroundColor: overLimit ? DESTRUCTIVE_RED : accentColor,
+                      },
+                    ]}
+                  />
+                </View>
+              </View>
+            )}
+
+            {data.wave && (
+              <View style={[s.meterBlock, data.budget && s.meterDivider]}>
+                <View style={s.meterRow}>
+                  <Text style={s.meterLabel}>
+                    {text('My Wave ready', 'Запас «Моей Волны»')}
+                  </Text>
+                  <Text style={s.meterValue}>
+                    {waveReadyMinutes} / {waveTargetMinutes} {text('min', 'мин')}
+                  </Text>
+                </View>
+                <View style={s.meterTrack}>
+                  <View
+                    style={[
+                      s.meterFill,
+                      {
+                        width: `${Math.round(waveRatio * 100)}%`,
+                        backgroundColor: accentColor,
+                      },
+                    ]}
+                  />
+                </View>
+                {!!wavePauseLabel && (
+                  <Text style={s.meterSubnote}>{wavePauseLabel}</Text>
+                )}
+              </View>
+            )}
+
+            <TouchableOpacity
+              accessibilityRole="button"
+              onPress={() => navigation.navigate('OfflineSettings')}
+              style={[
+                s.settingsRow,
+                (data.budget || data.wave) && s.meterDivider,
+              ]}
+            >
+              <View style={s.settingsRowLeft}>
+                <Ionicons
+                  name="options-outline"
+                  size={18}
+                  color={accentColor}
+                />
+                <Text style={[s.action, { color: accentColor }]}>
+                  {text('Storage settings', 'Настройки памяти')}
+                </Text>
+              </View>
+              <Ionicons
+                name="chevron-forward"
+                size={18}
+                color={libraryColors.secondaryText}
+              />
+            </TouchableOpacity>
+          </View>
+
           {data.collections.length === 0 && (
-            <Text style={s.note}>
-              {text(
-                'No downloads yet. Save an album or playlist to listen offline.',
-                'Пока нет загрузок. Сохраните альбом или плейлист для прослушивания без сети.',
-              )}
-            </Text>
+            <View style={s.emptyCard}>
+              <Ionicons
+                name="arrow-down-circle-outline"
+                size={34}
+                color={libraryColors.secondaryText}
+              />
+              <Text style={s.emptyText}>
+                {text(
+                  'No downloads yet. Save an album or playlist to listen offline.',
+                  'Пока нет загрузок. Сохраните альбом или плейлист для прослушивания без сети.',
+                )}
+              </Text>
+            </View>
           )}
         </>
       )}
     </>
   );
+
   return (
     <View style={s.container}>
       <SectionList
         sections={sections}
         keyExtractor={(track, index) => `${track.id}:${index}`}
         stickySectionHeadersEnabled={false}
-        contentContainerStyle={s.content}
+        contentContainerStyle={[
+          s.content,
+          { paddingTop: topPadding, paddingBottom: bottomPadding },
+        ]}
         ListHeaderComponent={header}
         renderSectionHeader={({ section: { collection } }) => {
           const { key, progress } = collection;
           const title = collectionTitle(collection);
           const isAlbum = key.kind === 'album';
           const isFavorites = key.kind === 'favorites';
+          const artwork = isFavorites
+            ? favoritesCover
+            : getOfflineCoverUri(collection.tracks[0]?.coverArt);
+          const isIncomplete = progress.total > progress.ready;
+          const collectionRatio = clampRatio(progress.ready, progress.total);
+          const hasFooterAction = !isFavorites;
+          const closesCard = collection.tracks.length === 0 && !hasFooterAction;
           const open = () =>
             isAlbum
               ? navigation.navigate('Album', {
@@ -199,17 +367,23 @@ export default function DownloadedScreen({
                   albumTitle: title,
                 })
               : navigation.navigate('Playlist', {
-                  playlistId:
-                    isFavorites ? 'favorites' : key.collectionId,
+                  playlistId: isFavorites ? 'favorites' : key.collectionId,
                   playlistName: title,
                 });
+
           return (
-            <View style={[s.card, s.cardHeader]}>
+            <View
+              style={[
+                s.card,
+                s.cardHeader,
+                closesCard && s.cardBottom,
+              ]}
+            >
               <EntityPreviewMenu
                 shareType={isAlbum ? 'album' : undefined}
                 shareEntity={isAlbum ? { id: key.collectionId } : undefined}
                 accessibilityRole="button"
-                style={s.control}
+                style={s.sectionHeaderButton}
                 accessibilityLabel={`${title}, ${progress.ready} / ${progress.total}`}
                 onPress={open}
                 preview={{
@@ -221,30 +395,75 @@ export default function DownloadedScreen({
                       ? 'heart.fill'
                       : 'music.note.list',
                 }}
-                previewArtwork={isFavorites
-                  ? favoritesCover
-                  : getOfflineCoverUri(collection.tracks[0]?.coverArt)}
+                previewArtwork={artwork}
               >
-                <Text style={s.title}>{title}</Text>
-                <Text style={s.note}>
-                  {progress.ready} / {progress.total} {text('ready', 'готово')}
-                </Text>
+                <View style={s.sectionHeaderRow}>
+                  {artwork ? (
+                    <CoverImage
+                      source={artwork}
+                      style={s.sectionCover}
+                      accessible={false}
+                    />
+                  ) : (
+                    <View style={[s.sectionCover, s.sectionCoverFallback]}>
+                      <Ionicons
+                        name={
+                          isAlbum
+                            ? 'disc-outline'
+                            : isFavorites
+                              ? 'heart'
+                              : 'musical-notes-outline'
+                        }
+                        size={18}
+                        color={libraryColors.secondaryText}
+                      />
+                    </View>
+                  )}
+                  <View style={s.sectionHeaderCopy}>
+                    <Text style={s.title} numberOfLines={1}>
+                      {title}
+                    </Text>
+                    <Text style={s.sectionMeta}>
+                      {progress.ready} / {progress.total} {text('ready', 'готово')}
+                    </Text>
+                  </View>
+                  <Ionicons
+                    name="chevron-forward"
+                    size={18}
+                    color={libraryColors.secondaryText}
+                  />
+                </View>
               </EntityPreviewMenu>
+
               {progress.total === 0 && (
-                <Text style={s.note}>
+                <Text style={s.sectionNotice}>
                   {text(
                     'No tracks in this collection.',
                     'В этой коллекции пока нет треков.',
                   )}
                 </Text>
               )}
-              {progress.total > progress.ready && (
-                <Text style={s.note}>
-                  {text(
-                    'Some tracks are not ready yet.',
-                    'Некоторые треки ещё не готовы.',
-                  )}
-                </Text>
+
+              {isIncomplete && (
+                <View style={s.sectionProgressBlock}>
+                  <View style={s.sectionProgressTrack}>
+                    <View
+                      style={[
+                        s.sectionProgressFill,
+                        {
+                          width: `${Math.round(collectionRatio * 100)}%`,
+                          backgroundColor: accentColor,
+                        },
+                      ]}
+                    />
+                  </View>
+                  <Text style={s.sectionNotice}>
+                    {text(
+                      'Some tracks are not ready yet.',
+                      'Некоторые треки ещё не готовы.',
+                    )}
+                  </Text>
+                </View>
               )}
             </View>
           );
@@ -252,80 +471,332 @@ export default function DownloadedScreen({
         renderItem={({ item: track, index, section }) => {
           const state =
             section.collection.progress.tracks[index]?.state || 'queued';
+          const isReady = state === 'ready';
           const status =
             reasonText(state, ru) ||
             text('Status unavailable', 'Статус недоступен');
+          const hasFooterAction = section.collection.key.kind !== 'favorites';
+          const isLastTrack = index === section.data.length - 1;
+          const badge = !isReady ? stateBadgeProps(state, accentColor) : null;
+
           return (
-            <TrackCard track={track} meta={status} disabled={state !== 'ready'}
-              swipeRemove={{
-                icon: 'trash', color: '#b10620', label: translate('removeDownload'), caption: translate('remove'),
-                onPress: async () => {
-                  try {
-                    const undo = await removeDownloadedTrack(data.session, track.id ?? track.track_id);
-                    if (undo) player?.showUndo('downloadRemoved', undo);
-                  } catch { Alert.alert(translate('removeFailed')); }
-                },
-              }}
-              menuProps={{ previewArtwork: getOfflineCoverUri(track.coverArt) }}
-              accessibilityLabel={state === 'ready'
-                ? `${text('Play', 'Воспроизвести')} ${musicLabel(track.title, translate)}, ${musicLabel(track.artist, translate) || ''}`
-                : `${musicLabel(track.title, translate)}, ${musicLabel(track.artist, translate) || ''}, ${status}`}
-              onPress={() => onPlayTrackList(section.ready, section.readyIndexes[index])} />
+            <View
+              style={[
+                s.cardBody,
+                isLastTrack && !hasFooterAction && s.cardBottom,
+              ]}
+            >
+              <TrackCard
+                track={track}
+                meta={isReady ? undefined : status}
+                disabled={!isReady}
+                style={!isReady ? s.pendingTrack : s.readyTrack}
+                accessory={
+                  badge ? (
+                    <View style={s.stateBadge} accessible={false}>
+                      <Ionicons name={badge.name} size={18} color={badge.color} />
+                    </View>
+                  ) : null
+                }
+                swipeRemove={{
+                  icon: 'trash',
+                  color: '#b10620',
+                  label: translate('removeDownload'),
+                  caption: translate('remove'),
+                  onPress: async () => {
+                    try {
+                      const undo = await removeDownloadedTrack(
+                        data.session,
+                        track.id ?? track.track_id,
+                      );
+                      if (undo) player?.showUndo('downloadRemoved', undo);
+                    } catch {
+                      Alert.alert(translate('removeFailed'));
+                    }
+                  },
+                }}
+                menuProps={{ previewArtwork: getOfflineCoverUri(track.coverArt) }}
+                accessibilityLabel={
+                  isReady
+                    ? `${text('Play', 'Воспроизвести')} ${musicLabel(track.title, translate)}, ${musicLabel(track.artist, translate) || ''}`
+                    : `${musicLabel(track.title, translate)}, ${musicLabel(track.artist, translate) || ''}, ${status}`
+                }
+                onPress={() =>
+                  onPlayTrackList(section.ready, section.readyIndexes[index])
+                }
+              />
+            </View>
           );
         }}
-        renderSectionFooter={({ section: { collection } }) => (
-          <View style={[s.card, s.cardFooter]}>
-            {collection.key.kind !== 'favorites' && (
+        renderSectionFooter={({ section: { collection } }) => {
+          if (collection.key.kind === 'favorites') return null;
+          const isRemoving = busy === collection.key.collectionId;
+          return (
+            <View style={[s.card, s.cardFooter, s.cardBottom]}>
               <TouchableOpacity
                 accessibilityRole="button"
-                style={s.control}
+                style={s.removeRow}
                 accessibilityLabel={`${text('Remove download', 'Удалить загрузку')}: ${collectionTitle(collection)}`}
                 disabled={busy !== null}
                 onPress={() => remove(collection)}
               >
-                <Text style={s.action}>
-                  {busy === collection.key.collectionId
+                <Ionicons
+                  name="trash-outline"
+                  size={17}
+                  color={DESTRUCTIVE_RED}
+                />
+                <Text style={s.removeText}>
+                  {isRemoving
                     ? text('Removing…', 'Удаление…')
                     : text('Remove from device', 'Удалить с устройства')}
                 </Text>
               </TouchableOpacity>
-            )}
-          </View>
-        )}
+            </View>
+          );
+        }}
       />
     </View>
   );
 }
+
 const s = StyleSheet.create({
-  container: { flex: 1, backgroundColor: '#000' },
-  content: { paddingHorizontal: 20, paddingTop: 55, paddingBottom: 140 },
+  container: { flex: 1, backgroundColor: libraryColors.background },
+  content: { paddingHorizontal: 20 },
   back: {
     minHeight: 44,
     justifyContent: 'center',
     alignSelf: 'flex-start',
     minWidth: 44,
+    marginLeft: -8,
   },
-  overview: { flexDirection: 'row', alignItems: 'center', gap: 13, marginBottom: 16 },
-  cover: { width: 82, height: 82, borderRadius: 10 },
-  heading: { flex: 1, fontSize: 28, fontWeight: '700', color: '#fff' },
+  overview: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 14,
+    marginTop: 4,
+    marginBottom: 16,
+  },
+  overviewCopy: { flex: 1, minWidth: 0, gap: 4 },
+  cover: {
+    width: 82,
+    height: 82,
+    borderRadius: 12,
+    borderCurve: 'continuous',
+  },
+  heading: {
+    fontSize: 28,
+    fontWeight: '700',
+    letterSpacing: -0.4,
+    color: libraryColors.text,
+  },
+  overviewMeta: {
+    fontSize: 14,
+    color: libraryColors.secondaryText,
+    fontVariant: ['tabular-nums'],
+  },
+  banner: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 10,
+    backgroundColor: 'rgba(255, 218, 185, 0.10)',
+    borderRadius: 12,
+    borderCurve: 'continuous',
+    paddingHorizontal: 14,
+    paddingVertical: 11,
+    marginBottom: 10,
+  },
+  bannerDanger: {
+    backgroundColor: 'rgba(255, 69, 58, 0.14)',
+  },
+  bannerIcon: { marginTop: 1 },
+  bannerText: {
+    flex: 1,
+    fontSize: 13,
+    lineHeight: 18,
+    fontWeight: '500',
+  },
+  summaryCard: {
+    backgroundColor: libraryColors.surface,
+    borderRadius: 14,
+    borderCurve: 'continuous',
+    paddingHorizontal: 14,
+    marginBottom: 8,
+  },
+  meterBlock: {
+    paddingVertical: 12,
+    gap: 8,
+  },
+  meterDivider: {
+    borderTopWidth: StyleSheet.hairlineWidth,
+    borderTopColor: DIVIDER_COLOR,
+  },
+  meterRow: {
+    flexDirection: 'row',
+    alignItems: 'baseline',
+    justifyContent: 'space-between',
+    gap: 12,
+  },
+  meterLabel: {
+    color: libraryColors.text,
+    fontSize: 14,
+    fontWeight: '500',
+    flexShrink: 1,
+  },
+  meterValue: {
+    color: libraryColors.secondaryText,
+    fontSize: 13,
+    fontWeight: '500',
+    fontVariant: ['tabular-nums'],
+  },
+  meterTrack: {
+    height: 5,
+    borderRadius: 3,
+    backgroundColor: DIVIDER_COLOR,
+    overflow: 'hidden',
+  },
+  meterFill: {
+    height: '100%',
+    borderRadius: 3,
+  },
+  meterSubnote: {
+    color: libraryColors.secondaryText,
+    fontSize: 12,
+  },
+  settingsRow: {
+    minHeight: 46,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 10,
+  },
+  settingsRowLeft: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    flexShrink: 1,
+  },
+  action: { fontSize: 15, fontWeight: '600' },
+  emptyCard: {
+    backgroundColor: libraryColors.surface,
+    borderRadius: 14,
+    borderCurve: 'continuous',
+    paddingHorizontal: 20,
+    paddingVertical: 28,
+    alignItems: 'center',
+    gap: 10,
+    marginTop: 10,
+  },
+  emptyText: {
+    color: libraryColors.secondaryText,
+    fontSize: 14,
+    lineHeight: 20,
+    textAlign: 'center',
+  },
   card: {
-    backgroundColor: '#111115',
+    backgroundColor: libraryColors.surface,
     paddingHorizontal: 14,
   },
   cardHeader: {
-    borderTopLeftRadius: 12,
-    borderTopRightRadius: 12,
-    paddingTop: 14,
-    marginTop: 12,
+    borderTopLeftRadius: 14,
+    borderTopRightRadius: 14,
+    borderCurve: 'continuous',
+    paddingTop: 12,
+    paddingBottom: 8,
+    marginTop: 14,
+  },
+  cardBody: {
+    backgroundColor: libraryColors.surface,
+    paddingHorizontal: 4,
   },
   cardFooter: {
-    borderBottomLeftRadius: 12,
-    borderBottomRightRadius: 12,
-    paddingBottom: 14,
+    paddingTop: 2,
+    paddingBottom: 4,
   },
-  control: { minHeight: 44, justifyContent: 'center' },
-  title: { color: '#fff', fontSize: 16, fontWeight: '600', flexShrink: 1 },
-  note: { color: '#aaa', fontSize: 14, marginVertical: 4 },
-  warning: { color: '#FFDAB9', fontSize: 14, marginVertical: 6 },
-  action: { color: '#FFDAB9', fontSize: 15, fontWeight: '600' },
+  cardBottom: {
+    borderBottomLeftRadius: 14,
+    borderBottomRightRadius: 14,
+    borderCurve: 'continuous',
+    paddingBottom: 6,
+  },
+  sectionHeaderButton: {
+    minHeight: 44,
+    justifyContent: 'center',
+  },
+  sectionHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+  },
+  sectionCover: {
+    width: 40,
+    height: 40,
+    borderRadius: 8,
+    borderCurve: 'continuous',
+    backgroundColor: '#2C2C2E',
+  },
+  sectionCoverFallback: {
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  sectionHeaderCopy: {
+    flex: 1,
+    minWidth: 0,
+    gap: 2,
+  },
+  title: {
+    color: libraryColors.text,
+    fontSize: 16,
+    fontWeight: '600',
+    flexShrink: 1,
+  },
+  sectionMeta: {
+    color: libraryColors.secondaryText,
+    fontSize: 13,
+    fontVariant: ['tabular-nums'],
+  },
+  sectionProgressBlock: {
+    marginTop: 10,
+    gap: 6,
+  },
+  sectionProgressTrack: {
+    height: 3,
+    borderRadius: 2,
+    backgroundColor: DIVIDER_COLOR,
+    overflow: 'hidden',
+  },
+  sectionProgressFill: {
+    height: '100%',
+    borderRadius: 2,
+  },
+  sectionNotice: {
+    color: libraryColors.secondaryText,
+    fontSize: 13,
+    marginTop: 4,
+  },
+  readyTrack: {
+    marginBottom: 0,
+  },
+  pendingTrack: {
+    marginBottom: 0,
+    opacity: 0.72,
+  },
+  stateBadge: {
+    width: 28,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  removeRow: {
+    minHeight: 44,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    borderTopColor: DIVIDER_COLOR,
+    marginTop: 4,
+  },
+  removeText: {
+    color: DESTRUCTIVE_RED,
+    fontSize: 15,
+    fontWeight: '600',
+  },
 });

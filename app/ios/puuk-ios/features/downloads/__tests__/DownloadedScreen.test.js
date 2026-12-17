@@ -170,3 +170,36 @@ test('opens a large downloaded playlist without mounting every track', async () 
   expect(play).toHaveBeenCalledWith(tracks, 1);
   await act(async () => tree.unmount());
 });
+
+test('omits noisy Ready meta on ready tracks, shows status icons on pending/failed, and omits remove footer for favorites', async () => {
+  const favoritesCollection = {
+    key: { kind: 'favorites', collectionId: 'favorites' },
+    title: 'Favorites',
+    tracks: [
+      { id: 10, title: 'Offline Hit', artist: 'Singer' },
+      { id: 11, title: 'Broken Track', artist: 'Singer' },
+    ],
+    progress: {
+      ready: 1,
+      total: 2,
+      tracks: [{ state: 'ready' }, { state: 'failed' }],
+    },
+  };
+  useDownloaded.mockReturnValue({
+    ...data,
+    collections: [favoritesCollection],
+  });
+  let tree;
+  await act(async () => {
+    tree = TestRenderer.create(
+      <DownloadedScreen navigation={{ goBack: jest.fn(), navigate: jest.fn() }} onPlayTrackList={jest.fn()} />,
+    );
+  });
+  const output = renderedText(tree.toJSON());
+  expect(output).toContain('1 track');
+  expect(output).toContain('Download failed');
+  expect(output).not.toContain('· Ready');
+  expect(output).not.toContain('Remove from device');
+  expect(tree.root.findAllByProps({ name: 'alert-circle-outline' }).length).toBeGreaterThan(0);
+  await act(async () => tree.unmount());
+});
