@@ -3,10 +3,11 @@
 Аффинность к жанрам строится из позитивной истории и избранного пользователя.
 Подборки — треки SQLite-каталога с опциональным Qdrant-ранжированием по вектору
 вкуса; при недоступности Qdrant — детерминированный SQLite-порядок.
-Исключения и diversity повторяют механики «Моей Волны», но без random.
+Для запусков жанрового микса порядок можно варьировать при создании снимка.
 """
 from collections import Counter
 import json
+import random
 from typing import Optional, TypedDict
 
 from qdrant_client.models import Filter, FieldCondition, MatchValue
@@ -36,6 +37,9 @@ RECENT_REPEAT_PENALTY = 0.10
 RECENT_HISTORY_WINDOW = 10
 # Размер пула кандидатов из Qdrant.
 QDRANT_QUERY_LIMIT = 100
+# Близкие оценки могут поменяться местами, большой отрыв сохраняется.
+MIX_SCORE_JITTER = 0.25
+MIX_OPENING_SIZE = 10
 
 # --- Diversity ---
 MAX_TRACKS_PER_ARTIST = 2
@@ -389,6 +393,34 @@ def _local_score(track_id: str, favorite_ids: set[str], positive_ids: set[str]) 
     return 0.0
 
 
+def _mix_order(
+    candidates: list[dict], scores: dict[str, float], fresh_ids: set[str], resolver: _ArtistResolver, limit: int,
+) -> list[dict]:
+    """Перемешиваем близкие оценки без изменения score в ответе."""
+    selected = []
+    # Раздельный добор: даже при одном артисте не поднимаем недавние треки
+    # выше ещё не звучавших ради лимитов diversity.
+    for recent in (False, True):
+        group = [t for t in candidates if (str(t["id"]) in fresh_ids) == recent]
+        group.sort(key=lambda t: scores[str(t["id"])] + random.uniform(0, MIX_SCORE_JITTER),
+                   reverse=True)
+        ordered = _apply_diversity(group, len(group), resolver)
+        # В начале ищем лучшего кандидата без общих исполнителей с двумя
+        # предыдущими треками, затем ослабляем интервал до одного.
+        while ordered and len(selected) < min(limit, MIX_OPENING_SIZE):
+            for gap in (2, 1):
+                avoid = set().union(*(resolver.keys(t, str(t["id"])) for t in selected[-gap:]))
+                index = next((i for i, t in enumerate(ordered)
+                              if resolver.keys(t, str(t["id"])).isdisjoint(avoid)), None)
+                if index is not None:
+                    break
+            selected.append(ordered.pop(index or 0))
+        selected.extend(ordered[:limit - len(selected)])
+        if len(selected) >= limit:
+            break
+    return selected
+
+
 def generate_genre_playlist(
     user_id: int,
     genre: str,
@@ -398,14 +430,15 @@ def generate_genre_playlist(
     catalog: Optional[list[dict]] = None,
     target_genres: Optional[set[str]] = None,
     preserve_full_coverage: bool = False,
+    randomize: bool = False,
 ) -> list[dict]:
     """Персональная пачка треков одного жанра.
 
-    При наличии вектора вкуса кандидаты ранжируются через Qdrant с бонусами
-    и штрафами; иначе (или при сбое) — детерминированный SQLite-порядок.
-    Дозаполнение до limit всегда идёт из SQLite-порядка.
-    Недавно прослушанные убираются, только если после исключения хватает
-    альтернатив (>= MIN_SECTION_TRACKS), иначе возвращаются в пачку.
+    По умолчанию сначала идут совпадения Qdrant с бонусами и штрафами,
+    затем остальные треки в детерминированном SQLite-порядке.
+    Недавно прослушанные убираются при наличии MIN_SECTION_TRACKS альтернатив.
+    randomize варьирует начало микса и сдвигает оставшиеся недавние треки
+    в конец. preserve_full_coverage сохраняет их для последующих страниц.
     catalog позволяет переиспользовать одну выгрузку каталога на запрос.
     """
     target = normalize_genre(genre) if genre else None
@@ -450,36 +483,50 @@ def generate_genre_playlist(
     except Exception as e:
         print(f"[GenreRec] Warning computing user embedding: {e}")
 
-    ranked: list[tuple[dict, float]] = []
-    points_by_id: dict[str, object] = {}
+    def artist_penalty(track):
+        track_id = str(track["id"])
+        artist_keys = resolver.keys(track, track_id)
+        repeats = max((recent_artist_counts.get(key, 0) for key in artist_keys), default=0)
+        return ARTIST_REPEAT_PENALTY * repeats
+
+    ranked_scores = {}
+    points_by_id = {}
     if user_vec is not None:
         for point in _query_genre_points(user_vec):
-            track = candidate_by_id.get(str(point.id))
+            track_id = str(point.id)
+            track = candidate_by_id.get(track_id)
             if track is None:
                 continue
-            track_id = str(point.id)
             score = float(point.score)
             if track_id in favorite_ids:
                 score += FAVORITE_BONUS
             if track_id in positive_ids:
                 score += RECENT_POSITIVE_BONUS
-            artist_keys = resolver.keys(track, track_id)
-            score -= ARTIST_REPEAT_PENALTY * max((recent_artist_counts.get(key, 0) for key in artist_keys), default=0)
+            score -= artist_penalty(track)
             if track_id in fresh_ids:
                 score -= RECENT_REPEAT_PENALTY
-            ranked.append((track, score))
+            ranked_scores[track_id] = score
             points_by_id[track_id] = point
-        # При равном score — детерминированный tie-break, никакого random.
-        ranked.sort(key=lambda item: (-item[1], *_track_order_key(item[0])))
 
-    ranked_scores = {str(t["id"]): score for t, score in ranked}
-    ranked_ids = set(ranked_scores)
-    fallback_order = [
-        t for t in _ordered_sqlite_candidates(candidates, favorite_ids, positive_ids)
-        if str(t["id"]) not in ranked_ids
-    ]
-    combined = [t for t, _ in ranked] + fallback_order
-    selected = _apply_diversity(combined, limit, resolver=resolver)
+    if randomize:
+        # У треков вне top-K нет cosine score. Даём им базу чуть ниже
+        # нижней границы выдачи, чтобы даже единственный хит Qdrant
+        # не открывал каждый запуск. Без вектора работают локальные бонусы.
+        base = min((float(p.score) for p in points_by_id.values()), default=0) - FAVORITE_BONUS
+        scores = ranked_scores.copy()
+        for track_id, track in candidate_by_id.items():
+            if track_id not in scores:
+                bonus = _local_score(track_id, favorite_ids, positive_ids)
+                scores[track_id] = base + bonus - artist_penalty(track)
+        selected = _mix_order(candidates, scores, fresh_ids, resolver, limit)
+    else:
+        ranked = [candidate_by_id[track_id] for track_id in ranked_scores]
+        ranked.sort(key=lambda t: (-ranked_scores[str(t["id"])], *_track_order_key(t)))
+        fallback_order = [
+            t for t in _ordered_sqlite_candidates(candidates, favorite_ids, positive_ids)
+            if str(t["id"]) not in ranked_scores
+        ]
+        selected = _apply_diversity(ranked + fallback_order, limit, resolver=resolver)
 
     # Batch-гидратация кредов для выбранных строк, у которых нет "artists"
     # (fallback-строки и незагидратированные refill-строки смешанного пути).

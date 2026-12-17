@@ -218,6 +218,7 @@ def genre_page(user_id, request, base_url=""):
                 user_id, genre="", target_genres=target_genres,
                 limit=len(candidates), exclude_ids=excluded_ids,
                 base_url=base_url, catalog=candidates, preserve_full_coverage=True,
+                randomize=True,
             )
             ordered_ids = [str(track["id"]) for track in ordered]
             token, state, status = _insert_or_get_snapshot(

@@ -1,10 +1,12 @@
 """Authenticated contract tests for the genre mix catalog and paging API."""
 import os
+import random
 import sys
 import unittest
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
+from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(__file__))
@@ -18,10 +20,10 @@ from services import genre_mixes
 from services.genre_normalization import extract_genres, normalize_genre
 
 
-def _track(genre, title=None):
+def _track(genre, title=None, artist=None):
     track_id = "genre_mix_" + uuid.uuid4().hex[:12]
     db.add_or_update_track(track_id, f"{track_id}.mp3", title or track_id, None,
-                           "Artist " + track_id, genre=genre)
+                           artist or "Artist " + track_id, genre=genre)
     return track_id
 
 
@@ -108,6 +110,70 @@ class GenreMixHttpTests(unittest.TestCase):
         self.assertEqual(set(seen), all_electronic)
         self.assertEqual(len(seen), len(set(seen)))
 
+    def test_new_runs_vary_but_retries_and_pages_keep_complete_order(self):
+        eligible = [_track("Jungle") for _ in range(7)]
+        self.track_ids.extend(eligible)
+        db.add_dislike(self.user_id, self.a)
+        db.add_history(self.user_id, eligible[-1])
+        with patch.object(recommendation, "get_or_compute_user_embedding_fresh", return_value=None), \
+             patch.object(recommendation, "random", random.Random(42)), \
+             patch.object(genre_mixes, "generate_genre_playlist", wraps=recommendation.generate_genre_playlist) as rank:
+            openings = set()
+            for run in range(5):
+                request = dict(run_id=f"cold-{run}", limit=3, exclude_ids=[self.b])
+                seen = []
+                while True:
+                    response = self.page("style", "jungle", **request)
+                    self.assertEqual(response.status_code, 200, response.text)
+                    data = response.json()
+                    self.assertEqual(self.page("style", "jungle", **request).json(), data)
+                    seen.extend(track["id"] for track in data["tracks"])
+                    if data["exhausted"]:
+                        break
+                    request["cursor"] = data["next_cursor"]
+                self.assertCountEqual(seen, eligible)
+                self.assertEqual(seen[-1], eligible[-1])
+                openings.add(tuple(seen[:3]))
+            self.assertEqual(rank.call_count, 5)
+            self.assertGreater(len({opening[0] for opening in openings}), 1)
+
+    def test_ranked_family_varies_among_strong_matches_and_spaces_artists(self):
+        leaders = [_track("Jungle", artist="Jungle Duo") for _ in range(4)]
+        self.track_ids.extend(leaders)
+        scores = {track_id: 0.9 for track_id in leaders}
+        scores.update({self.a: 0.3, self.b: 0.2, self.c: 1.0})
+        db.add_history(self.user_id, self.c)
+
+        def points(_vec):
+            return [SimpleNamespace(id=tid, score=score, payload={}) for tid, score in scores.items()]
+
+        # Other suites can leave unrelated electronic styles in the shared test DB.
+        rows = list(db.get_tracks_by_ids(list(scores)).values())
+        openings = set()
+        with patch.object(genre_mixes, "_catalog_rows", return_value=rows), \
+             patch.object(recommendation, "get_or_compute_user_embedding_fresh", return_value=[0.0]), \
+             patch.object(recommendation, "_query_genre_points", side_effect=points), \
+             patch.object(recommendation, "random", random.Random(7)):
+            for run in range(6):
+                response = self.page("family", "electronic", run_id=f"ranked-{run}", limit=20)
+                self.assertEqual(response.status_code, 200, response.text)
+                ids = [row["id"] for row in response.json()["tracks"]]
+                self.assertCountEqual(ids, scores.keys())
+                self.assertIn(ids[0], leaders)
+                self.assertEqual(set(ids[1:3]), {self.a, self.b})
+                self.assertEqual(ids[-1], self.c)
+                openings.add(ids[0])
+        self.assertGreater(len(openings), 1)
+
+    def test_static_playlist_default_and_explicit_opt_out_are_deterministic(self):
+        catalog = [db.get_track(tid) for tid in (self.a, self.b)]
+        with patch.object(recommendation, "get_or_compute_user_embedding_fresh", return_value=None):
+            first = recommendation.generate_genre_playlist(self.user_id, "Jungle", catalog=catalog)
+            again = recommendation.generate_genre_playlist(
+                self.user_id, "Jungle", catalog=catalog[::-1], randomize=False)
+        self.assertCountEqual([row["id"] for row in first], [self.a, self.b])
+        self.assertEqual(first, again)
+
     def test_retry_cold_profile_and_ranked_track_payload(self):
         run_id = uuid.uuid4().hex
         body = {"kind":"style", "id":"jungle", "limit":1, "run_id":run_id}
@@ -181,8 +247,8 @@ class GenreMixHttpTests(unittest.TestCase):
         barrier = Barrier(2)
 
         def rank(_user_id, **kwargs):
-            barrier.wait(timeout=5)
-            return sorted(kwargs["catalog"], key=lambda track: str(track["id"]))
+            reverse = bool(barrier.wait(timeout=5))
+            return sorted(kwargs["catalog"], key=lambda track: str(track["id"]), reverse=reverse)
 
         run = uuid.uuid4().hex
         body = {"kind":"style", "id":"jungle", "limit":1, "run_id":run}
