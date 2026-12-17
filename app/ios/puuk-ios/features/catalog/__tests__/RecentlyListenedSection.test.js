@@ -1,6 +1,6 @@
 import React from 'react';
 import TestRenderer, { act } from 'react-test-renderer';
-import { TouchableOpacity, Text } from 'react-native';
+import { StyleSheet, TouchableOpacity, Text } from 'react-native';
 import RecentlyListenedSection, {
   RecentlyListenedCard,
   chunkTracksIntoColumns,
@@ -44,6 +44,22 @@ describe('RecentlyListenedSection', () => {
     });
 
     expect(renderer.toJSON()).toBeNull();
+  });
+
+  test('keeps the history action accessible even when the preview is empty', () => {
+    const navigation = { navigate: jest.fn() };
+    let tree;
+    act(() => {
+      tree = TestRenderer.create(<RecentlyListenedSection navigation={navigation} tracks={[]} />);
+    });
+    const action = tree.root.findByProps({ accessibilityLabel: 'All history' });
+    expect(action.props.accessibilityRole).toBe('button');
+    expect(StyleSheet.flatten(action.props.style).minHeight).toBeGreaterThanOrEqual(44);
+    act(() => action.props.onPress());
+    expect(navigation.navigate).toHaveBeenCalledWith('ListeningHistory');
+    act(() => tree.update(<RecentlyListenedSection tracks={mockTracks} />));
+    expect(tree.root.findAllByProps({ accessibilityLabel: 'All history' })).toHaveLength(0);
+    act(() => tree.unmount());
   });
 
   test('renders static skeleton when loading and tracks is empty', () => {

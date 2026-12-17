@@ -1,10 +1,14 @@
 import React from 'react';
 import TestRenderer, { act } from 'react-test-renderer';
-import { DeviceEventEmitter, Text } from 'react-native';
+import { DeviceEventEmitter, StyleSheet, Text } from 'react-native';
+import { SafeAreaInsetsContext } from 'react-native-safe-area-context';
+import { LinearGradient } from 'expo-linear-gradient';
 import HomeScreen from '../HomeScreen';
 import YourMixCard from '../YourMixCard';
 import { useRecentlyListened } from '../useRecentlyListened';
-import { usePinnedCollections } from '../usePinnedCollections';
+import { LibraryListeningProvider, useLibraryListening } from '../../library/LibraryListeningContext';
+import useDownloaded from '../../downloads/useDownloaded';
+import { fetchCatalogWithCache } from '../../../shared/api/apiCache';
 import { useHomeVault } from '../useHomeVault';
 import { getTrackAuroraHint } from '../../../shared/api/genreMixes';
 
@@ -21,15 +25,11 @@ jest.mock('../useRecentlyListened', () => ({
   })),
 }));
 
-jest.mock('../usePinnedCollections', () => ({
-  usePinnedCollections: jest.fn(() => ({
-    favoritesCount: 259,
-    favoriteTracks: [],
-    offlineCount: 261,
-    botImportsCount: 112,
-    botImportTracks: [],
-    refreshBotImports: jest.fn(),
-  })),
+jest.mock('../../downloads/useDownloaded', () => ({ __esModule: true, default: jest.fn() }));
+
+jest.mock('../../../shared/api/apiCache', () => ({
+  ...jest.requireActual('../../../shared/api/apiCache'),
+  fetchCatalogWithCache: jest.fn(),
 }));
 
 jest.mock('../useHomeVault', () => ({
@@ -134,14 +134,6 @@ describe('HomeScreen', () => {
       isLoading: false,
       refresh: jest.fn(),
     });
-    usePinnedCollections.mockReturnValue({
-      favoritesCount: 259,
-      favoriteTracks: [],
-      offlineCount: 261,
-      botImportsCount: 112,
-      botImportTracks: [],
-      refreshBotImports: jest.fn(),
-    });
     useHomeVault.mockReturnValue({
       tracks: [],
       isLoading: false,
@@ -156,14 +148,14 @@ describe('HomeScreen', () => {
       memberships: { 1: ['punk'], 2: ['punk'], 3: ['new-age'] },
     };
     const screen = (id, playing = true) => (
-      <HomeScreen genreCatalog={genreCatalog} currentTrack={{ id }} isPlaying={playing} bottomInset={181} />
+      <HomeScreen genreCatalog={genreCatalog} currentTrack={{ id }} isPlaying={playing} bottomInset={72} miniPlayerHeight={98} />
     );
     let tree;
     act(() => { tree = TestRenderer.create(screen(1)); });
     const mood = () => YourMixCard.mock.lastCall[0].trackMoodId;
     expect(mood()).toBe('rock');
-    expect(YourMixCard.mock.lastCall[0].bottomInset).toBe(181);
-    expect(YourMixCard.mock.lastCall[0].genreStyles).toBe(genreCatalog.styles);
+    expect(YourMixCard.mock.lastCall[0]).toMatchObject({ bottomInset: 72, miniPlayerHeight: 98 });
+    expect(YourMixCard.mock.lastCall[0]).not.toHaveProperty('genreStyles');
     const initialRenders = YourMixCard.mock.calls.length;
     act(() => tree.update(screen(2)));
     act(() => tree.update(screen(2, false)));
@@ -247,7 +239,7 @@ describe('HomeScreen', () => {
     act(() => renderer.unmount());
   });
 
-  test('renders slides 03 & 04 sections in order and omits old Tracks and Genre Mixes sections', () => {
+  test('orders curated, vault, and recent shelves without pinned collections', () => {
     useRecentlyListened.mockReturnValue({
       history: mockRecentTracks,
       tracks: mockRecentTracks,
@@ -285,26 +277,19 @@ describe('HomeScreen', () => {
     // Present new sections in exact order
     const recentlyIdx = texts.indexOf('recently listened');
     const curatedIdx = texts.indexOf('curated for you');
-    const pinnedIdx = texts.indexOf('pinned');
     const vaultIdx = texts.indexOf('from the vault');
 
-    expect(recentlyIdx).toBeGreaterThanOrEqual(0);
-    expect(curatedIdx).toBeGreaterThan(recentlyIdx);
-    expect(pinnedIdx).toBeGreaterThan(curatedIdx);
-    expect(vaultIdx).toBeGreaterThan(pinnedIdx);
+    expect(curatedIdx).toBeGreaterThanOrEqual(0);
+    expect(vaultIdx).toBeGreaterThan(curatedIdx);
+    expect(recentlyIdx).toBeGreaterThan(vaultIdx);
+    expect(texts).not.toContain('pinned');
+    expect(texts).not.toContain('bot imports');
 
     expect(texts).toContain('give it another spin');
     expect(texts).toContain('handpicked for your taste');
-    expect(texts).toContain('your go-to shelf');
     expect(texts).toContain("haven't played in a while");
     expect(texts).toContain('rock mix');
     expect(texts).toContain('ambient mix');
-    expect(texts).toContain('favorites');
-    expect(texts).toContain('offline');
-    expect(texts).toContain('bot imports');
-    expect(texts).toContain('259 tracks');
-    expect(texts).toContain('261 tracks');
-    expect(texts).toContain('112 tracks');
     expect(texts).toContain('selected ambient works');
     expect(texts).toContain('infinity');
   });
@@ -352,17 +337,31 @@ describe('HomeScreen', () => {
     }).not.toThrow();
   });
 
-  test('renders header dimming scrim with pointerEvents="none"', () => {
+  test.each([0, 20, 59])('the gradient spans the entire header and fades gradually below a %i pt inset', top => {
     let renderer;
     act(() => {
       renderer = TestRenderer.create(
-        <HomeScreen genreMixes={[]} isPlaying={false} currentTrack={null} />,
+        <SafeAreaInsetsContext.Provider value={{ top }}>
+          <HomeScreen genreMixes={[]} />
+        </SafeAreaInsetsContext.Provider>,
       );
     });
-
     const scrim = renderer.root.findByProps({ testID: 'home-header-scrim' });
-    expect(scrim).toBeTruthy();
     expect(scrim.props.pointerEvents).toBe('none');
+    const { height, opacity } = StyleSheet.flatten(scrim.props.style);
+    expect(height).toBe(top + 64 + 80);
+    expect(opacity.__getValue()).toBeCloseTo(0.18);
+    const { colors, locations } = scrim.findByType(LinearGradient).props;
+    expect(locations[0]).toBe(0);
+    expect(locations[3] * height).toBeCloseTo(top + 64);
+    expect(locations[5] * height).toBeGreaterThan(top + 64 + 50);
+    expect(locations.at(-1)).toBe(1);
+    expect(colors).toEqual([
+      'rgba(0, 0, 0, 0.98)', 'rgba(0, 0, 0, 0.90)', 'rgba(0, 0, 0, 0.77)',
+      'rgba(0, 0, 0, 0.61)', 'rgba(0, 0, 0, 0.32)', 'rgba(0, 0, 0, 0.08)',
+      'rgba(0, 0, 0, 0)',
+    ]);
+    act(() => renderer.unmount());
   });
 
   test('tapping recently listened and vault cards calls onPlayTrack and onPressEllipsis', () => {
@@ -420,53 +419,38 @@ describe('HomeScreen', () => {
     expect(onPressEllipsis).toHaveBeenCalledWith(mockVaultTracks[0]);
   });
 
-  test('tapping pinned cards navigates to Favorites, Downloaded, and Bot Imports', () => {
-    const navigate = jest.fn();
-    const botTrack = { id: 'bot-1', title: 'Bot Song', artist: 'Bot Artist' };
-    usePinnedCollections.mockReturnValue({
-      favoritesCount: 10,
-      favoriteTracks: [],
-      offlineCount: 5,
-      botImportsCount: 1,
-      botImportTracks: [botTrack],
-      refreshBotImports: jest.fn(),
-    });
-
-    let renderer;
-    act(() => {
-      renderer = TestRenderer.create(
-        <HomeScreen
-          genreMixes={[]}
-          navigation={{ navigate }}
-          isPlaying={false}
-          currentTrack={null}
-        />,
+  test('shares favorites with history before Library mounts without loading pinned counts', async () => {
+    const navigation = { navigate: jest.fn() };
+    const favorites = [{ id: 'old', title: 'Old favorite' }];
+    useRecentlyListened.mockReturnValue({ history: mockRecentTracks, tracks: mockRecentTracks });
+    let listening;
+    function Reader() {
+      listening = useLibraryListening();
+      return null;
+    }
+    let tree;
+    await act(async () => {
+      tree = TestRenderer.create(
+        <LibraryListeningProvider userId={7}>
+          <HomeScreen navigation={navigation} currentUser={{ id: 7 }} />
+          <Reader />
+        </LibraryListeningProvider>,
       );
     });
-
-    const root = renderer.root;
-    act(() => {
-      root.findByProps({ testID: 'pinned-card-favorites' }).props.onPress();
-    });
-    expect(navigate).toHaveBeenCalledWith('Playlist', {
-      playlistId: 'favorites',
-      playlistName: 'Favorites',
-    });
-
-    act(() => {
-      root.findByProps({ testID: 'pinned-card-offline' }).props.onPress();
-    });
-    expect(navigate).toHaveBeenCalledWith('Downloaded');
-
-    act(() => {
-      root.findByProps({ testID: 'pinned-card-bot-imports' }).props.onPress();
-    });
-    expect(navigate).toHaveBeenCalledWith('Playlist', {
-      playlistId: 'bot-imports',
-      playlistName: 'Bot Imports',
-      tracks: [botTrack],
-      isReadOnly: true,
-    });
+    expect(useDownloaded).not.toHaveBeenCalled();
+    expect(fetchCatalogWithCache).toHaveBeenCalledTimes(1);
+    expect(fetchCatalogWithCache).toHaveBeenCalledWith('/api/favorites', expect.objectContaining({ userId: 7 }));
+    const { onData, signal } = fetchCatalogWithCache.mock.calls[0][1];
+    await act(async () => onData(favorites));
+    expect(listening.favorites[0]).toMatchObject(favorites[0]);
+    expect(useHomeVault.mock.lastCall[0].favorites).toBe(listening.favorites);
+    act(() => tree.root.findByProps({ accessibilityLabel: 'All history' }).props.onPress());
+    expect(navigation.navigate).toHaveBeenCalledWith('ListeningHistory');
+    act(() => { listening.setFavorites([]); });
+    await act(async () => onData(favorites));
+    expect(useHomeVault.mock.lastCall[0].favorites).toEqual([]);
+    act(() => tree.unmount());
+    expect(signal.aborted).toBe(true);
   });
 
   test('scroll visibility updates YourMixCard without re-rendering HomeScreen', () => {
@@ -483,27 +467,31 @@ describe('HomeScreen', () => {
       (node) => typeof node.props.onLayout === 'function',
     );
 
-    act(() => {
-      heroWrapper.props.onLayout({ nativeEvent: { layout: { height: 420 } } });
+    const measure = height => act(() => {
+      heroWrapper.props.onLayout({ nativeEvent: { layout: { height, y: 0 } } });
     });
-
-    act(() => {
-      scrollView.props.onScroll({ nativeEvent: { contentOffset: { y: 500 } } });
+    const scroll = y => act(() => {
+      scrollView.props.onScroll({ nativeEvent: { contentOffset: { y } } });
     });
+    const paused = () => YourMixCard.mock.lastCall[0].paused;
+    measure(844);
+    scroll(843);
+    expect(paused()).toBe(false);
+    scroll(844);
     expect(YourMixCard.mock.lastCall[0].isVisible).toBe(true);
-    expect(YourMixCard.mock.lastCall[0].paused).toBe(true);
-    expect(useRecentlyListened).toHaveBeenCalledTimes(initialHookCalls);
-
-    act(() => {
-      scrollView.props.onScroll({ nativeEvent: { contentOffset: { y: 100 } } });
-    });
-    expect(YourMixCard.mock.lastCall[0].isVisible).toBe(true);
-    expect(YourMixCard.mock.lastCall[0].paused).toBe(false);
+    expect(paused()).toBe(true);
+    scroll(800);
+    expect(paused()).toBe(false);
+    // The mini-player can appear or disappear without another scroll event.
+    measure(844 - 98);
+    expect(paused()).toBe(true);
+    measure(844);
+    expect(paused()).toBe(false);
     expect(useRecentlyListened).toHaveBeenCalledTimes(initialHookCalls);
     act(() => renderer.unmount());
   });
 
-  test('keeps YourMixCard stable when mood ratings update without changing mood order', () => {
+  test('ignores legacy genre controls and keeps YourMixCard stable when ratings change', () => {
     const catalog = {
       families: [
         { id: 'electronic', track_count: 10 },
@@ -529,11 +517,14 @@ describe('HomeScreen', () => {
         <HomeScreen
           genreMixes={[]}
           genreCatalog={catalog}
-          moodRatings={{ favorites: new Set(['1', '999']), dislikes: new Set() }}
+          moodRatings={{ favorites: new Set(), dislikes: new Set(['1']) }}
+          onPlayGenre={jest.fn()}
+          playingGenre={{ id: 'pop', kind: 'family' }}
         />,
       );
     });
     expect(YourMixCard).toHaveBeenCalledTimes(rendersAfterMount);
+    expect(YourMixCard.mock.lastCall[0]).not.toHaveProperty('rankedMoods');
     act(() => renderer.unmount());
   });
 

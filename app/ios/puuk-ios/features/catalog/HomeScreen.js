@@ -8,55 +8,36 @@ import {
 } from 'react-native';
 import { SafeAreaInsetsContext } from 'react-native-safe-area-context';
 import { LinearGradient } from 'expo-linear-gradient';
+import { APP_HEADER_HEIGHT } from '../../shared/components/AppHeader';
 import YourMixCard from './YourMixCard';
-import { rankHomeMoods } from './homeMoods';
 import useTrackMood from './useTrackMood';
 import RecentlyListenedSection from './RecentlyListenedSection';
 import CuratedForYouSection from './CuratedForYouSection';
-import PinnedShelfSection from './PinnedShelfSection';
 import FromTheVaultSection from './FromTheVaultSection';
 import { useRecentlyListened } from './useRecentlyListened';
-import { usePinnedCollections } from './usePinnedCollections';
+import { useFavoriteTracks } from './usePinnedCollections';
 import { useHomeVault } from './useHomeVault';
 
 const SCRIM_COLORS = [
-  'rgba(0, 0, 0, 0.85)',
-  'rgba(0, 0, 0, 0.65)',
-  'rgba(0, 0, 0, 0.35)',
+  'rgba(0, 0, 0, 0.98)',
+  'rgba(0, 0, 0, 0.90)',
+  'rgba(0, 0, 0, 0.77)',
+  'rgba(0, 0, 0, 0.61)',
+  'rgba(0, 0, 0, 0.32)',
   'rgba(0, 0, 0, 0.08)',
-  'transparent',
+  'rgba(0, 0, 0, 0)',
 ];
-const SCRIM_LOCATIONS = [0, 0.35, 0.65, 0.88, 1.0];
-
-function areRankedMoodsEqual(prev, next) {
-  if (prev === next) return true;
-  if (!Array.isArray(prev) || !Array.isArray(next) || prev.length !== next.length) {
-    return false;
-  }
-  for (let i = 0; i < prev.length; i++) {
-    if (
-      prev[i]?.id !== next[i]?.id ||
-      prev[i]?.name_en !== next[i]?.name_en ||
-      prev[i]?.name_ru !== next[i]?.name_ru
-    ) {
-      return false;
-    }
-  }
-  return true;
-}
+const SCRIM_FADE_HEIGHT = 80;
 
 const HeroWaveCard = React.memo(function HeroWaveCard({
   visibilityRef,
   account,
   bottomInset,
-  rankedMoods,
-  genreStyles,
+  miniPlayerHeight,
   trackMoodId,
   trackStyle,
   onLayout,
   onPress,
-  onPlayGenre,
-  playingGenre,
   isVisible,
   isPaused = false,
 }) {
@@ -76,13 +57,10 @@ const HeroWaveCard = React.memo(function HeroWaveCard({
       <YourMixCard
         key={account}
         bottomInset={bottomInset}
-        rankedMoods={rankedMoods}
-        genreStyles={genreStyles}
+        miniPlayerHeight={miniPlayerHeight}
         trackMoodId={trackMoodId}
         trackStyle={trackStyle}
         onPress={onPress}
-        onPlayGenre={onPlayGenre}
-        playingGenre={playingGenre}
         isVisible={isVisible}
         paused={isPaused || !inViewport}
       />
@@ -93,12 +71,11 @@ const HeroWaveCard = React.memo(function HeroWaveCard({
 const HomeScreen = React.memo(function HomeScreen({
   isPlaying,
   currentTrack,
-  bottomInset,
+  bottomInset = 0,
+  miniPlayerHeight = 0,
   onPlayTrack,
   onPlayTrackList,
   onStartWave,
-  playingGenre,
-  onPlayGenre,
   onAddToPlaylist,
   onPressEllipsis,
   currentUser,
@@ -110,7 +87,7 @@ const HomeScreen = React.memo(function HomeScreen({
   isVisible = true,
   isCovered = false,
 }) {
-  // Defer resuming WebGL & offline scans until the 260ms player-collapse
+  // Defer resuming WebGL until the 260ms player-collapse
   // transition finishes so collapsing the full player stays smooth.
   const [coverSettling, setCoverSettling] = useState(false);
   const prevCoveredRef = useRef(isCovered);
@@ -135,7 +112,7 @@ const HomeScreen = React.memo(function HomeScreen({
     () =>
       scrollY.interpolate({
         inputRange: [0, 225],
-        outputRange: [0.25, 1],
+        outputRange: [0.18, 1],
         extrapolate: 'clamp',
       }),
     [scrollY],
@@ -143,17 +120,24 @@ const HomeScreen = React.memo(function HomeScreen({
   const cardBottom = useRef(Infinity);
   const cardInViewport = useRef(true);
   const auroraVisibilityRef = useRef(null);
-  const measureCard = useCallback(({ nativeEvent }) => {
-    cardBottom.current = nativeEvent.layout.height;
-  }, []);
-  const trackCardVisibility = useCallback(({ nativeEvent }) => {
-    const offset = nativeEvent.contentOffset.y;
+  const scrollOffset = useRef(0);
+  const updateCardVisibility = useCallback(() => {
+    const offset = scrollOffset.current;
     const visible = offset < cardBottom.current;
     if (visible !== cardInViewport.current) {
       cardInViewport.current = visible;
       auroraVisibilityRef.current?.(visible);
     }
   }, []);
+  const measureCard = useCallback(({ nativeEvent }) => {
+    const { y = 0, height } = nativeEvent.layout;
+    cardBottom.current = y + height;
+    updateCardVisibility();
+  }, [updateCardVisibility]);
+  const trackCardVisibility = useCallback(({ nativeEvent }) => {
+    scrollOffset.current = nativeEvent.contentOffset.y;
+    updateCardVisibility();
+  }, [updateCardVisibility]);
   const handleScroll = useMemo(
     () =>
       Animated.event([{ nativeEvent: { contentOffset: { y: scrollY } } }], {
@@ -163,8 +147,18 @@ const HomeScreen = React.memo(function HomeScreen({
     [scrollY, trackCardVisibility],
   );
   const insets = React.useContext(SafeAreaInsetsContext);
-  const topInset = insets?.top || (Platform.OS === 'ios' ? 44 : 0);
-  const headerScrimHeight = topInset + 84;
+  const topInset = insets?.top ?? (Platform.OS === 'ios' ? 44 : 0);
+  const headerHeight = topInset + APP_HEADER_HEIGHT;
+  const headerScrimHeight = headerHeight + SCRIM_FADE_HEIGHT;
+  const scrimLocations = useMemo(() => {
+    // Blend through the entire header, then ease out well below the title and avatar.
+    return [
+      0, headerHeight * 0.45, headerHeight * 0.76, headerHeight,
+      headerHeight + SCRIM_FADE_HEIGHT * 0.36,
+      headerHeight + SCRIM_FADE_HEIGHT * 0.74,
+      headerScrimHeight,
+    ].map(y => y / headerScrimHeight);
+  }, [headerHeight, headerScrimHeight]);
   const headerScrimStyle = useMemo(
     () => [styles.headerScrim, { height: headerScrimHeight, opacity: scrimOpacity }],
     [headerScrimHeight, scrimOpacity],
@@ -176,17 +170,8 @@ const HomeScreen = React.memo(function HomeScreen({
     isLoading: isRecentlyListenedLoading,
   } = useRecentlyListened({ currentUser });
 
-  const {
-    favoritesCount,
-    favoriteTracks,
-    offlineCount,
-    botImportsCount,
-    botImportTracks,
-  } = usePinnedCollections({
-    currentUser,
-    moodRatings,
-    isVisible: isVisible && !effectiveCovered,
-  });
+  const account = currentUser?.id ?? currentUser?.user_id;
+  const favoriteTracks = useFavoriteTracks(account);
 
   const { tracks: vaultTracks, isLoading: isVaultLoading } = useHomeVault({
     currentUser,
@@ -204,29 +189,15 @@ const HomeScreen = React.memo(function HomeScreen({
   }, []);
 
   const handleEllipsisTrack = onAddToPlaylist || onPressEllipsis;
-  const hasCurrentTrack = Boolean(currentTrack);
 
-  const account = currentUser?.id ?? currentUser?.user_id;
   const trackMood = useTrackMood(
     currentTrack, genreCatalog, account, isVisible && !effectiveCovered, genreOffline,
   );
-  const prevRankedMoodsRef = useRef(null);
-  const rankedMoods = useMemo(() => {
-    const next = rankHomeMoods(genreCatalog, history, moodRatings);
-    if (areRankedMoodsEqual(prevRankedMoodsRef.current, next)) {
-      return prevRankedMoodsRef.current;
-    }
-    prevRankedMoodsRef.current = next;
-    return next;
-  }, [genreCatalog, history, moodRatings]);
-
   return (
     <View style={styles.container} testID="home-screen">
       <Animated.ScrollView
         ref={scrollViewRef}
-        contentContainerStyle={
-          hasCurrentTrack ? styles.scrollContentWithPlayer : styles.scrollContent
-        }
+        contentContainerStyle={{ paddingBottom: bottomInset + 16 }}
         showsVerticalScrollIndicator={false}
         onScroll={handleScroll}
         scrollEventThrottle={64}
@@ -235,38 +206,20 @@ const HomeScreen = React.memo(function HomeScreen({
           visibilityRef={auroraVisibilityRef}
           account={account}
           bottomInset={bottomInset}
-          rankedMoods={rankedMoods}
-          genreStyles={genreCatalog?.styles}
+          miniPlayerHeight={miniPlayerHeight}
           trackMoodId={trackMood?.family ?? null}
           trackStyle={trackMood?.style ?? null}
           onLayout={measureCard}
           onPress={onStartWave}
-          onPlayGenre={onPlayGenre}
-          playingGenre={playingGenre}
           isVisible={isVisible}
           isPaused={effectiveCovered}
         />
         <View style={styles.sections}>
-          <RecentlyListenedSection
-            tracks={recentlyListenedTracks}
-            isLoading={isRecentlyListenedLoading}
-            currentTrack={currentTrack}
-            isPlaying={isPlaying}
-            onPlayTrack={onPlayTrack}
-            onPressEllipsis={handleEllipsisTrack}
-          />
           <CuratedForYouSection
             currentUser={currentUser}
             navigation={navigation}
             onPlayTrackList={onPlayTrackList}
             sections={genreMixes}
-          />
-          <PinnedShelfSection
-            favoritesCount={favoritesCount}
-            offlineCount={offlineCount}
-            botImportsCount={botImportsCount}
-            botImportTracks={botImportTracks}
-            navigation={navigation}
           />
           <FromTheVaultSection
             tracks={vaultTracks}
@@ -276,8 +229,16 @@ const HomeScreen = React.memo(function HomeScreen({
             onPlayTrack={onPlayTrack}
             onPressEllipsis={handleEllipsisTrack}
           />
+          <RecentlyListenedSection
+            navigation={navigation}
+            tracks={recentlyListenedTracks}
+            isLoading={isRecentlyListenedLoading}
+            currentTrack={currentTrack}
+            isPlaying={isPlaying}
+            onPlayTrack={onPlayTrack}
+            onPressEllipsis={handleEllipsisTrack}
+          />
         </View>
-        <View style={styles.bottomSpacer} />
       </Animated.ScrollView>
       <Animated.View
         pointerEvents="none"
@@ -286,7 +247,7 @@ const HomeScreen = React.memo(function HomeScreen({
       >
         <LinearGradient
           colors={SCRIM_COLORS}
-          locations={SCRIM_LOCATIONS}
+          locations={scrimLocations}
           style={StyleSheet.absoluteFill}
         />
       </Animated.View>
@@ -310,16 +271,5 @@ const styles = StyleSheet.create({
   },
   sections: {
     paddingTop: 12,
-  },
-  bottomSpacer: {
-    height: 120,
-  },
-  scrollContent: {
-    paddingTop: 0,
-    paddingBottom: 70,
-  },
-  scrollContentWithPlayer: {
-    paddingTop: 0,
-    paddingBottom: 100,
   },
 });

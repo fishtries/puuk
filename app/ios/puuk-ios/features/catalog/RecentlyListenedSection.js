@@ -1,4 +1,6 @@
 import React from 'react';
+import { StyleSheet, Text, TouchableOpacity } from 'react-native';
+import { useLibraryAccent } from '../library/libraryTheme';
 import { useTranslation } from '../../shared/localization/useLanguage';
 import HomeTrackShelf, {
   chunkTracksIntoColumns,
@@ -21,6 +23,7 @@ export const RecentlyListenedTrackRow = React.memo(function RecentlyListenedTrac
 export const RecentlyListenedCard = RecentlyListenedTrackRow;
 
 const RecentlyListenedSection = React.memo(function RecentlyListenedSection({
+  navigation,
   tracks = [],
   isLoading = false,
   currentTrack = null,
@@ -29,11 +32,23 @@ const RecentlyListenedSection = React.memo(function RecentlyListenedSection({
   onPressEllipsis,
 }) {
   const translate = useTranslation();
+  const accent = useLibraryAccent();
+  const allHistory = translate('libraryAllHistory');
 
   return (
     <HomeTrackShelf
       title={translate('homeRecentlyListened')}
-      subtitle={translate('homeRecentlySubtitle')}
+      subtitle={tracks?.length || isLoading ? translate('homeRecentlySubtitle') : null}
+      headerAction={navigation?.navigate && (
+        <TouchableOpacity
+          accessibilityRole="button"
+          accessibilityLabel={allHistory}
+          onPress={() => navigation.navigate('ListeningHistory')}
+          style={styles.historyButton}
+        >
+          <Text style={[styles.historyText, { color: accent }]}>{allHistory}</Text>
+        </TouchableOpacity>
+      )}
       tracks={tracks}
       isLoading={isLoading}
       currentTrack={currentTrack}
@@ -50,3 +65,16 @@ const RecentlyListenedSection = React.memo(function RecentlyListenedSection({
 });
 
 export default RecentlyListenedSection;
+
+const styles = StyleSheet.create({
+  historyButton: {
+    minHeight: 44,
+    justifyContent: 'center',
+    paddingLeft: 8,
+    maxWidth: '40%',
+  },
+  historyText: {
+    fontSize: 13,
+    fontWeight: '500',
+  },
+});

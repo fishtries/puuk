@@ -23,6 +23,69 @@ const EMPTY_TRACKS = [];
 const EMPTY_BOT_IMPORTS = { total: 0, tracks: EMPTY_TRACKS };
 const extractUserId = (user) => (user ? (user.id ?? user.user_id ?? user) : null);
 
+// Home also needs favorites before the lazy Library tab has mounted. Share the
+// result with ListeningHistory, including edits made while the request runs.
+export function useFavoriteTracks(userId, serverUrl = SERVER_URL) {
+  const library = useLibraryListening();
+  const [local, setLocal] = useState(null);
+  const setFavorites = library?.setFavorites;
+
+  useEffect(() => {
+    if (userId == null) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    const session = getOfflineSession();
+    const current = () => !signal.aborted && getOfflineSession() === session &&
+      (!session || isOfflineSessionCurrent(session));
+
+    let revision = 0;
+    let lastPublished;
+    const publish = async tracks => {
+      const version = ++revision;
+      if (!current()) return;
+      const projected = session ? overlayFavorites(tracks, await getRatingOverlay(session)) : tracks;
+      if (!current() || version !== revision) return;
+      const next = normalizeTrackList(projected, serverUrl);
+      if (!setFavorites) {
+        setLocal({ userId, serverUrl, tracks: next });
+        return;
+      }
+      const previous = lastPublished;
+      // Only replace our own snapshot. Library and history may have updated
+      // the shared list while a stale cache entry was being revalidated.
+      setFavorites(prev => {
+        if (previous ? prev !== previous : prev.length > 0) return prev;
+        return next;
+      });
+      lastPublished = next;
+    };
+
+    (async () => {
+      if (session && current()) {
+        try {
+          const snapshot = await readCollection(session, FAVORITES_COLLECTION);
+          if (snapshot?.tracks) await publish(snapshot.tracks);
+        } catch {}
+      }
+      if (!current()) return;
+      await fetchCatalogWithCache('/api/favorites', {
+        key: 'favorites',
+        userId,
+        serverUrl,
+        ttlMs: DEFAULT_TTL_MS.favorites,
+        signal,
+        validate: Array.isArray,
+        onData: tracks => publish(tracks).catch(() => {}),
+      });
+    })().catch(() => {});
+    return () => controller.abort();
+  }, [userId, serverUrl, setFavorites]);
+
+  if (userId == null) return EMPTY_TRACKS;
+  if (library) return library.favorites;
+  return local?.userId === userId && local.serverUrl === serverUrl ? local.tracks : EMPTY_TRACKS;
+}
+
 /**
  * Provides live counts and track lists for the Home "pinned" shelf:
  * favorites, offline downloads, and Telegram bot imports.
@@ -34,9 +97,6 @@ export function usePinnedCollections({
   serverUrl: propServerUrl,
 } = {}) {
   const serverUrl = propServerUrl || SERVER_URL || '';
-  const libraryContext = useLibraryListening();
-  const libraryFavorites = libraryContext?.favorites;
-
   let navFocused = true;
   try {
     // eslint-disable-next-line react-hooks/rules-of-hooks
@@ -53,7 +113,7 @@ export function usePinnedCollections({
   }, [propUser]);
   useEffect(() => addAuthListener((user) => setUserId(extractUserId(user))), []);
 
-  // 1. Offline ready track count (same unique-ready calculation as LibraryScreen)
+  // Offline ready track count (same unique-ready calculation as LibraryScreen)
   const downloads = useDownloaded(Boolean(isVisible && userId), {
     includeStorageStatus: false,
   });
@@ -70,69 +130,7 @@ export function usePinnedCollections({
     return ready.size;
   }, [downloads]);
 
-  // 2. Favorite tracks (used for vault fallback + count when moodRatings.favorites isn't ready yet)
-  const [loadedFavorites, setLoadedFavorites] = useState(EMPTY_TRACKS);
-  const updateLoadedFavorites = useCallback((next) => {
-    setLoadedFavorites((prev) => (areTrackListsEqual(prev, next) ? prev : next));
-  }, []);
-  const favAbortRef = useRef(null);
-
-  useEffect(() => {
-    if (!userId) {
-      updateLoadedFavorites(EMPTY_TRACKS);
-      return;
-    }
-    let alive = true;
-    if (favAbortRef.current) favAbortRef.current.abort();
-    const controller = new AbortController();
-    favAbortRef.current = controller;
-
-    (async () => {
-      const session = getOfflineSession();
-      if (session && isOfflineSessionCurrent(session)) {
-        try {
-          const snapshot = await readCollection(session, FAVORITES_COLLECTION);
-          if (alive && !controller.signal.aborted && snapshot?.tracks) {
-            const overlaid = overlayFavorites(
-              snapshot.tracks,
-              await getRatingOverlay(session),
-            );
-            if (alive && !controller.signal.aborted) {
-              updateLoadedFavorites(normalizeTrackList(overlaid, serverUrl));
-            }
-          }
-        } catch {}
-      }
-
-      try {
-        await fetchCatalogWithCache('/api/favorites', {
-          key: 'favorites',
-          userId,
-          serverUrl,
-          ttlMs: DEFAULT_TTL_MS.favorites,
-          signal: controller.signal,
-          validate: (data) => Array.isArray(data),
-          onData: (data) => {
-            if (!alive || controller.signal.aborted) return;
-            updateLoadedFavorites(normalizeTrackList(data, serverUrl));
-          },
-        });
-      } catch {}
-    })();
-
-    return () => {
-      alive = false;
-      controller.abort();
-    };
-  }, [userId, serverUrl, updateLoadedFavorites]);
-
-  const favoriteTracks = useMemo(() => {
-    if (Array.isArray(libraryFavorites) && libraryFavorites.length > 0) {
-      return libraryFavorites;
-    }
-    return loadedFavorites;
-  }, [libraryFavorites, loadedFavorites]);
-
+  const favoriteTracks = useFavoriteTracks(userId, serverUrl);
   const favoritesCount = useMemo(() => {
     if (moodRatings?.favorites instanceof Set) {
       return moodRatings.favorites.size;
@@ -140,7 +138,7 @@ export function usePinnedCollections({
     return favoriteTracks.length;
   }, [moodRatings?.favorites, favoriteTracks]);
 
-  // 3. Bot imports (server endpoint /api/bot-imports with graceful 404 fallback)
+  // Bot imports (server endpoint /api/bot-imports with graceful 404 fallback)
   const [botImports, setBotImports] = useState(EMPTY_BOT_IMPORTS);
   const updateBotImports = useCallback((next) => {
     setBotImports((prev) =>

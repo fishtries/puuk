@@ -107,6 +107,7 @@ const HomeShelfColumn = React.memo(function HomeShelfColumn({
 const HomeTrackShelf = React.memo(function HomeTrackShelf({
   title,
   subtitle,
+  headerAction,
   tracks = [],
   isLoading = false,
   currentTrack = null,
@@ -213,7 +214,7 @@ const HomeTrackShelf = React.memo(function HomeTrackShelf({
     [fullColumnWidth],
   );
 
-  if (!isLoading && !hasTracks) {
+  if (!isLoading && !hasTracks && !headerAction) {
     return null;
   }
 
@@ -228,6 +229,7 @@ const HomeTrackShelf = React.memo(function HomeTrackShelf({
             <Text style={styles.sectionSubtitle}>{subtitle}</Text>
           )}
         </View>
+        {headerAction}
       </View>
 
       {isLoading && !hasTracks ? (
@@ -248,7 +250,7 @@ const HomeTrackShelf = React.memo(function HomeTrackShelf({
             ))}
           </View>
         </ScrollView>
-      ) : (
+      ) : hasTracks ? (
         <FlatList
           horizontal
           showsHorizontalScrollIndicator={false}
@@ -266,7 +268,7 @@ const HomeTrackShelf = React.memo(function HomeTrackShelf({
           decelerationRate="fast"
           snapToAlignment="start"
         />
-      )}
+      ) : null}
     </View>
   );
 });
