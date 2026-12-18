@@ -171,7 +171,7 @@ function makeGL() {
 test('createRenderer sets up all passes including precomputed overhead map and renders frames', () => {
   const { gl, boundUnits, deletedShaders } = makeGL();
   const render = createRenderer(gl, 0);
-  expect(boundUnits).toEqual([0, 1, 2, 3, 4, 5, 6, 7]);
+  expect(boundUnits).toEqual([0, 1, 2, 3, 4, 5, 6]);
   expect(gl.createProgram).toHaveBeenCalledTimes(6);
   expect(deletedShaders).toHaveLength(7);
   expect(gl.uniform1i).toHaveBeenCalledWith(expect.stringContaining(':overheadMap'), 6);
@@ -184,56 +184,7 @@ test('createRenderer sets up all passes including precomputed overhead map and r
   expect(gl.createProgram).toHaveBeenCalledTimes(6);
   expect(deletedShaders).toHaveLength(7); // 6 fragment shaders + 1 shared vertex shader
   expect(gl.endFrameEXP).toHaveBeenCalledTimes(3);
-  expect(gl.drawArrays).toHaveBeenCalledTimes(27); // The amber curtain is still visible.
-});
-
-test('only Your Mix and R&B / Soul draw a second curtain, fading with the live blend', () => {
-  const { gl } = makeGL();
-  const render = createRenderer(gl, 0);
-  const frame = (time, index, weight) => {
-    gl.drawArrays.mockClear();
-    gl.uniform1f.mockClear();
-    render(time, index, true);
-    const weights = gl.uniform1f.mock.calls.filter(([name]) => name.endsWith(':distantWeight'));
-    // Both the scene and the bloom must forget the last distant texture.
-    expect(weights.map(([, value]) => value)).toEqual([weight, weight]);
-    expect(gl.drawArrays).toHaveBeenCalledTimes(weight > 0 ? 9 : 8);
-  };
-  frame(0, 1, 1);
-  frame(1200, 1, 0.5);
-  frame(2400, 9, 0);
-  frame(3600, 2, 0.5);
-  frame(4800, 2, 0.5);
-  frame(6000, 2, 0);
-  for (let index = 3; index <= 12; index++) {
-    render(2400 * index, index, true);
-    frame(2400 * (index + 1), index, index === 9 ? 1 : 0);
-  }
-  expect(gl.createProgram).toHaveBeenCalledTimes(6);
-});
-
-test('portrait projection follows the player without reallocating or resetting the blend', () => {
-  const { gl } = makeGL();
-  const render = createRenderer(gl, 0);
-  const full = { width: 585, height: 1142 };
-  const mini = { width: 585, height: 995 };
-  const scale = size => Math.sqrt(size.height / size.width / 1.55);
-  const projections = () => gl.uniform1f.mock.calls.filter(([name]) => name.endsWith(':verticalScale'));
-  const [, , , width, height] = gl.texImage2D.mock.calls[0];
-  expect(height).toBeGreaterThan(width);
-  render(0, 0, true, false, full);
-  expect(gl.viewport).toHaveBeenLastCalledWith(0, 0, full.width, full.height);
-  render(32, 1, true, false, full);
-  render(1232, 1, true, false, mini);
-  expect(gl.viewport).toHaveBeenLastCalledWith(0, 0, mini.width, mini.height);
-  expect(gl.uniform3f).toHaveBeenCalledWith(expect.stringContaining(':first'), 0.5, 0.5, 0);
-  render(2432, 1, true, false, mini);
-  const [fullPass, amberPass, resizedPass] = projections();
-  expect(fullPass[0]).not.toBe(amberPass[0]);
-  expect(resizedPass[0]).toBe(fullPass[0]);
-  expect(projections().map(([, value]) => value)).toEqual([scale(full), scale(full), scale(mini)]);
-  expect(gl.texImage2D).toHaveBeenCalledTimes(8);
-  expect(gl.createProgram).toHaveBeenCalledTimes(6);
+  expect(gl.drawArrays).toHaveBeenCalledTimes(24); // 8 passes per frame
 });
 
 test('loading repeats a 3 s sweep every 5 s across genre changes without frame drift', () => {
@@ -242,12 +193,7 @@ test('loading repeats a 3 s sweep every 5 s across genre changes without frame d
   const frame = (time, index, loading) => {
     gl.uniform1f.mockClear();
     render(time, index, !loading, loading);
-    const [folds, header] = gl.uniform1f.mock.calls.filter(([key]) => key.endsWith(':loading'));
-    if (header) {
-      expect(header[0]).not.toBe(folds[0]);
-      expect(header[1]).toBe(folds[1]);
-    }
-    return folds;
+    return gl.uniform1f.mock.calls.find(([key]) => key.endsWith(':loading'));
   };
   const [full, start] = frame(0, 0, true);
   const [amber, quarter] = frame(750, 0, true);
@@ -264,9 +210,9 @@ test('loading repeats a 3 s sweep every 5 s across genre changes without frame d
   expect(frame(11500, 0, true)).toEqual([amber, 0.5]);
   expect(frame(12250, 0, false)).toEqual([amber, 0.75]);
   expect(frame(13000, 0, false)).toEqual([amber, 0]);
-  expect(gl.uniform1f.mock.calls.filter(([key]) => key.endsWith(':loading'))).toHaveLength(2);
   expect(frame(15750, 0, false)).toBeUndefined();
   expect(gl.createProgram).toHaveBeenCalledTimes(6);
+  expect(gl.drawArrays).toHaveBeenCalledTimes(13 * 8);
 });
 
 test('fast loads still get a full sweep and only a subsequent load can trigger another', () => {

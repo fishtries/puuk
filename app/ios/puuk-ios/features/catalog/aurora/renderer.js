@@ -114,8 +114,8 @@ export function createRenderer(gl, initial) {
     for (const name of names) uniforms[name] = gl.getUniformLocation(id, name);
     return { id, uniforms };
   }
-  // Bind each render target to its own texture unit once. Eight units fit
-  // the WebGL minimum; each pass reads only earlier targets.
+  // Bind each render target to its own texture unit once. Seven units fit
+  // within the WebGL minimum of eight; each pass reads only earlier targets.
   function target(unit, width, height) {
     gl.activeTexture(gl.TEXTURE0 + unit);
     const texture = gl.createTexture();
@@ -138,38 +138,31 @@ export function createRenderer(gl, initial) {
     gl.viewport(0, 0, target.width, target.height);
   }
   const draw = () => gl.drawArrays(gl.TRIANGLES, 0, 3);
-  const fieldInputs = ['timeAngle', 'loading', 'verticalScale', 'distant'];
-  const amberField = program(volumeAmber, fieldInputs);
+  const amberField = program(volumeAmber, ['timeAngle', 'loading']);
   // Compile before playback can retarget the wave. The first draw primes
   // the full pipeline, then steady amber frames use the cheaper shader.
-  const field = program(volume, [...fieldInputs, 'first', 'second', 'genres', 'styles', 'clocks']);
-  const extract = program(highlights, ['source', 'distantMap', 'distantWeight']);
+  const field = program(volume, ['timeAngle', 'loading', 'first', 'second', 'genres', 'styles', 'clocks']);
+  const extract = program(highlights, ['source']);
   const glow = program(blur, ['source', 'direction']);
   const skyLight = program(overhead, ['farGlow']);
-  const final = program(compose, [
-    'hdr', 'distantMap', 'distantWeight', 'nearGlow', 'farGlow', 'overheadMap', 'skyTint', 'morph', 'phase', 'loading',
-  ]);
+  const final = program(compose, ['hdr', 'nearGlow', 'farGlow', 'overheadMap', 'skyTint', 'morph', 'phase']);
   gl.deleteShader(vs);
-  // Spend more of the fixed ray budget on vertical detail. Changing player
-  // height only updates the projection, never the framebuffer allocations.
-  const scene = target(0, 224, 352);
-  const bright = target(1, 56, 88);
-  const temp = target(2, 56, 88);
-  const near = target(3, 56, 88);
-  const small = target(4, 18, 30);
-  const far = target(5, 18, 30);
+  // Trace the light at a bounded resolution and composite at display resolution.
+  const scene = target(0, 288, 304);
+  const bright = target(1, 72, 76);
+  const temp = target(2, 72, 76);
+  const near = target(3, 72, 76);
+  const small = target(4, 24, 26);
+  const far = target(5, 24, 26);
   // Precompute the 1D overhead illumination once per frame instead of 25 taps per display pixel.
   const canopy = target(6, 128, 1);
-  const distant = target(7, 104, 112);
 
   gl.useProgram(extract.id);
   gl.uniform1i(extract.uniforms.source, scene.unit);
-  gl.uniform1i(extract.uniforms.distantMap, distant.unit);
   gl.useProgram(skyLight.id);
   gl.uniform1i(skyLight.uniforms.farGlow, far.unit);
   gl.useProgram(final.id);
   gl.uniform1i(final.uniforms.hdr, scene.unit);
-  gl.uniform1i(final.uniforms.distantMap, distant.unit);
   gl.uniform1i(final.uniforms.nearGlow, near.unit);
   gl.uniform1i(final.uniforms.farGlow, far.unit);
   gl.uniform1i(final.uniforms.overheadMap, canopy.unit);
@@ -182,16 +175,8 @@ export function createRenderer(gl, initial) {
     // The two passes share the same viewport.
     gl.bindFramebuffer(gl.FRAMEBUFFER, output.buffer);
     gl.uniform1i(glow.uniforms.source, scratch.unit);
-    gl.uniform2f(glow.uniforms.direction, 0, radius * output.width / output.height);
+    gl.uniform2f(glow.uniforms.direction, 0, radius * 0.95);
     draw();
-  }
-
-  function setSweep(pass, progress) {
-    // Both volume programs and the reflected header must clear their last
-    // highlight even if a different program was active when the sweep ended.
-    if (progress === pass.sweep) return;
-    gl.uniform1f(pass.uniforms.loading, progress);
-    pass.sweep = progress;
   }
 
   const phase = (time, period) => ((time % period) / period) * 2 * Math.PI;
@@ -199,18 +184,10 @@ export function createRenderer(gl, initial) {
   let lastFullWeights;
   let wasLoading = false;
   let sweepStart = -loadingSweepMs;
-  return (now, selected, isPlaying, loading = false, viewport) => {
-    const width = viewport?.width ?? gl.drawingBufferWidth;
-    const height = viewport?.height ?? gl.drawingBufferHeight;
-    // Partially compensate for extra height on tall portrait screens.
-    const aspect = height / width;
-    const verticalScale = Math.min(1.22, Math.max(0.93, Math.sqrt(aspect / 1.55)));
+  return (now, selected, isPlaying, loading = false) => {
     const time = motionClock(now, isPlaying);
     const angle = phase(time, 24000);
     const w = wave(now, selected);
-    // Only Your Mix and R&B / Soul have a second curtain. Reuse the live
-    // blend so interrupted transitions fade it in and out continuously.
-    const distantWeight = w[0] + w[9];
     // A new load can start during the quiet gap. Repeats stay on the original
     // five-second clock even when a frame lands past a cycle boundary.
     const interval = wasLoading ? loadingSweepIntervalMs : loadingSweepMs;
@@ -225,11 +202,11 @@ export function createRenderer(gl, initial) {
     const active = w === resting[0] && previous ? amberField : field;
     gl.useProgram(active.id);
     gl.uniform1f(active.uniforms.timeAngle, angle);
-    if (active.verticalScale !== verticalScale) {
-      gl.uniform1f(active.uniforms.verticalScale, verticalScale);
-      active.verticalScale = verticalScale;
+    // Clear each program once, including when it was inactive at the end.
+    if (sweep > 0 || active.hasLight !== false) {
+      gl.uniform1f(active.uniforms.loading, sweep);
+      active.hasLight = sweep > 0;
     }
-    setSweep(active, sweep);
     if (active === field) {
       if (w !== lastFullWeights) {
         gl.uniform3f(field.uniforms.first, w[0], w[1], w[2]);
@@ -243,15 +220,7 @@ export function createRenderer(gl, initial) {
       }
     }
     draw();
-    if (distantWeight > 0) {
-      destination(distant);
-      gl.uniform1i(active.uniforms.distant, 1);
-      gl.uniform1f(active.uniforms.timeAngle, phase(time + 5300, 24000));
-      draw();
-      gl.uniform1i(active.uniforms.distant, 0);
-    }
     gl.useProgram(extract.id);
-    if (w !== previous) gl.uniform1f(extract.uniforms.distantWeight, distantWeight);
     destination(bright);
     draw();
     gl.useProgram(glow.id);
@@ -262,10 +231,8 @@ export function createRenderer(gl, initial) {
     draw();
     gl.useProgram(final.id);
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-    gl.viewport(0, 0, width, height);
-    setSweep(final, sweep);
+    gl.viewport(0, 0, gl.drawingBufferWidth, gl.drawingBufferHeight);
     if (w !== previous) {
-      gl.uniform1f(final.uniforms.distantWeight, distantWeight);
       let red = 0, green = 0, blue = 0;
       for (let i = 0; i < w.length; i++) {
         red += w[i] * sky[i][0];

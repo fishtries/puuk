@@ -1,37 +1,16 @@
-// Screen coordinates run from the status bar to the bottom of the hero.
-// The header reflection and the folds must see the same moving light.
-const loadingSweep = `
+// Illuminate the existing folds before bloom, so their reflections follow the
+// same sweep. No extra sampling, and empty space never emits any light.
+const loadingLight = `
 uniform float loading;
-float sweepAt(vec2 point, float ridge){
-  float path=point.x+.24*(point.y-.5)+.07*sin(6.6*point.y+2.7*point.x)-.06*ridge;
-  float travel=mix(loading,smoothstep(0.,1.,loading),.35);
-  float center=mix(-.29,1.29,travel);
-  float fade=smoothstep(0.,.30,loading)*(1.-smoothstep(.70,1.,loading));
-  return fade*(1.-smoothstep(0.,.70,abs(path-center)));
-}
-`;
-
-const distantHeight = '0.68';
-const curtain = `
-${loadingSweep}
-uniform float verticalScale;
-uniform bool distant;
-// Both curtains use the same material, viewed from opposite sides and at
-// different depths. The distant surface covers the upper part of the hero.
-vec2 curtainPoint(){
-  if(distant) return vec2(1.-uv.x,.59+(uv.y*${distantHeight}-.30)*1.31*verticalScale);
-  return vec2(uv.x,.50+(uv.y-.56)*verticalScale);
-}
 vec3 lightOnFolds(vec3 energy){
-  vec2 point=uv;
-  if(distant){
-    point.y*=${distantHeight};
-    energy*=.64*smoothstep(.02,.20,point.y)*(1.-smoothstep(.42,.66,point.y));
-  }
   if(loading<=0.) return energy;
   float peak=max(0.,max(energy.r,max(energy.g,energy.b)));
   float ridge=smoothstep(.04,1.3,peak);
-  float shine=sweepAt(point,ridge);
+  float path=uv.x+.18*(uv.y-.5)+.07*sin(6.6*uv.y+2.7*uv.x)-.06*ridge;
+  float travel=mix(loading,smoothstep(0.,1.,loading),.35);
+  float center=mix(-.23,1.23,travel);
+  float fade=smoothstep(0.,.30,loading)*(1.-smoothstep(.70,1.,loading));
+  float shine=fade*(1.-smoothstep(0.,.68,abs(path-center)));
   return energy*(1.+shine*(.82+1.02*shine))
          +vec3(1.,.94,.87)*peak*shine*shine*(.05+.19*ridge);
 }
@@ -39,12 +18,12 @@ vec3 lightOnFolds(vec3 energy){
 
 export const volumeAmber = `
 precision highp float;varying highp vec2 uv;uniform float timeAngle;
-${curtain}
+${loadingLight}
 float sq(float x){return x*x;}
 float pow3(float x){return x*x*x;}
 float pow10(float x){float x2=x*x;float x4=x2*x2;return x4*x4*x2;}
 void main(){
-  vec2 p=curtainPoint();
+  vec2 p=uv;
   float t=3.*timeAngle+6.28318530718*773./960.;
   float c=cos(t),s=sin(t),s2=sin(2.*t);
   float shear=.14+.13*cos(3.9*p.x+t);
@@ -102,7 +81,7 @@ void main(){
 
 export const volume = `
 precision highp float;varying highp vec2 uv;uniform float timeAngle;
-${curtain}
+${loadingLight}
 float sq(float x){return x*x;}
 float pow3(float x){return x*x*x;}
 float pow4(float x){float x2=x*x;return x2*x2;}
@@ -394,7 +373,7 @@ void main(){
   float pop=second.x, latinWeight=second.y, ambient=second.z;
   float baseWeight=amber+ambient;
   float phase=timeAngle+6.28318530718*270./2880.;
-  vec2 p=curtainPoint();
+  vec2 p=uv;
   vec2 normal;
   float r,cap,push,fall,side,direct,radial;
   if(hip>0.){
@@ -679,21 +658,10 @@ void main(){
 
   if(ambient>0.){
     float exposure=.50+.50*smoothstep(.015,.30,dot(energy,vec3(.25,.6,.15)));
-    energy+=ambient*exposure*tideLight(p);
+    energy+=ambient*exposure*tideLight(uv);
   }
   // Square-root encoding preserves the dark folds on RGBA8 devices.
   gl_FragColor=vec4(sqrt(max(lightOnFolds(energy),vec3(0.))*.125),1.);
-}
-`;
-
-// Combine both fields in linear light before extracting their shared bloom.
-const mergeCurtains = `
-uniform sampler2D distantMap;
-uniform float distantWeight;
-vec3 combine(vec3 front, vec2 point){
-  if(distantWeight<=0.) return 8.*front*front;
-  vec3 back=texture2D(distantMap,vec2(point.x,point.y/${distantHeight})).rgb;
-  return 8.*(front*front+distantWeight*back*back);
 }
 `;
 
@@ -701,10 +669,9 @@ export const highlights = `
 precision highp float;
 varying vec2 uv;
 uniform sampler2D source;
-${mergeCurtains}
 void main(){
   vec3 v=texture2D(source,uv).rgb;
-  vec3 e=combine(v,uv);
+  vec3 e=8.*v*v;
   gl_FragColor=vec4(.25*e*smoothstep(.15,.83,dot(e,vec3(.36,.52,.12))),1.);
 }
 `;
@@ -735,7 +702,7 @@ void main(){
   for(int j=0;j<5;j++){
     float depth=(float(j)+.5)/5.;
     float spread=.10+.12*depth;
-    float y=.19+.65*depth;
+    float y=.095+.61*depth;
     float yw=.64+.60*sin(3.141593*depth);
     float cx=x-.085*depth;
     vec3 row=texture2D(farGlow,vec2(cx-2.*spread,y)).rgb*.13002875
@@ -757,8 +724,7 @@ uniform sampler2D hdr,nearGlow,farGlow,overheadMap;
 uniform float phase;
 uniform vec3 skyTint;
 uniform float morph;
-${loadingSweep}
-${mergeCurtains}
+vec3 decode(vec3 value){return 8.*value*value;}
 float waveSin(float normalOffset,float electronicOffset){
   float w=mix(morph,smoothstep(0.,1.,morph),.24);
   return mix(sin(3.*phase+6.28318530718*773./960.+normalOffset),sin(phase+6.28318530718*270./2880.+electronicOffset),w);
@@ -770,23 +736,22 @@ vec3 overhead(float x){
   vec3 ov=texture2D(overheadMap,vec2((x+.1)/1.05,.5)).rgb;
   return 5.*ov*ov;
 }
-
 void main(){
   vec2 point=vec2(uv.x,1.-uv.y);
   float tint=smoothstep(.025,.993,morph);
-  vec3 scene=combine(texture2D(hdr,point).rgb,point);
-  vec3 halo=.52*texture2D(nearGlow,point).rgb+.90*texture2D(farGlow,point).rgb;
+  float v=(point.y-12./134.35)/(1.-12./134.35);
+  vec2 field=vec2(point.x,v);
+  vec3 scene=decode(texture2D(hdr,field).rgb);
+  vec3 halo=.52*texture2D(nearGlow,field).rgb+.90*texture2D(farGlow,field).rgb;
   halo*=4.*mix(vec3(1.16,.71,.64),vec3(1.07,.83,.97),tint);
-  float mask=smoothstep(.0,.22,point.y);
-  vec3 radiance=scene+halo;
-  // Keep the colour of the crests when the loading light reaches its peak.
-  float exposure=1.+.18*dot(radiance,vec3(.35,.50,.15));
-  vec3 light=(1.-exp(-radiance/exposure))*mask;
+  float mask=smoothstep(.002,.18,v)*(1.-smoothstep(.76,.993,v));
+  vec3 light=(1.-exp(-scene-halo))*mask;
 
   float x=.5+(point.x-.5)*.81-point.y*.19;
   vec3 incoming=overhead(x);
   float strength=dot(incoming,vec3(.35,.50,.15));
-  float falloff=exp(-point.y*(3.25+.70*(1.-point.x)))*(1.-smoothstep(.31,.60,point.y));
+  // Coordinates use the entire hero. The logo and controls sit at y = .17.
+  float falloff=exp(-point.y*(3.25+.70*(1.-point.x)))*(1.-smoothstep(.29,.55,point.y));
   float opening=.53+.56*exp(-sq((point.x-.65+.24*point.y)/.62));
   vec3 skyColor=mix(vec3(1.34,.40,.085),vec3(.94,.24,.44),tint);
   vec3 sky=(skyColor*(.23+.98*strength)+.40*incoming)*falloff*opening;
@@ -802,17 +767,11 @@ void main(){
   float reflection=(left*(.59+.19*waveSin(.65,.65))+right*(.48+.17*waveSin(.6707963,.6707963)));
   vec3 bounce=mix(vec3(1.25,.39,.09),vec3(.93,.27,.46),tint);
   sky+=veil*reflection*(.39+.74*strength)*(bounce+.23*incoming);
-  sky*=skyTint*.72;
-  // Carry a little diffused colour below the last ridge, even on quiet waves.
-  sky+=incoming*.35*smoothstep(.51,.82,point.y);
-  if(loading>0.) sky*=1.+.67*sweepAt(point,0.);
-  sky/=1.+.52*dot(sky,vec3(.35,.50,.15));
+  sky*=skyTint;
   light+=(1.-light)*(1.-exp(-sky));
   vec3 floorColor=vec3(3.,3.,4.)/255.;
   float dither=fract(52.9829189*fract(dot(gl_FragCoord.xy,vec2(.06711056,.00583715))))-.5;
   float noiseMask=max(mask,smoothstep(.002,.055,max(sky.r,sky.g)));
-  // Fade the floor and dither too, so no grey edge meets the next section.
-  float fade=1.-smoothstep(.93,1.,point.y);
-  gl_FragColor=vec4(fade*(floorColor+(1.-floorColor)*light+1.45*dither*noiseMask/255.),1.);
+  gl_FragColor=vec4(floorColor+(1.-floorColor)*light+1.45*dither*noiseMask/255.,1.);
 }
 `;

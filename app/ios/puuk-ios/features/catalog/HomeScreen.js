@@ -8,7 +8,7 @@ import {
 } from 'react-native';
 import { SafeAreaInsetsContext } from 'react-native-safe-area-context';
 import { LinearGradient } from 'expo-linear-gradient';
-import { APP_HEADER_HEIGHT } from '../../shared/components/AppHeader';
+import { rankHomeMoods } from './homeMoods';
 import YourMixCard from './YourMixCard';
 import useTrackMood from './useTrackMood';
 import RecentlyListenedSection from './RecentlyListenedSection';
@@ -19,25 +19,43 @@ import { useFavoriteTracks } from './usePinnedCollections';
 import { useHomeVault } from './useHomeVault';
 
 const SCRIM_COLORS = [
-  'rgba(0, 0, 0, 0.98)',
-  'rgba(0, 0, 0, 0.90)',
-  'rgba(0, 0, 0, 0.77)',
-  'rgba(0, 0, 0, 0.61)',
-  'rgba(0, 0, 0, 0.32)',
+  'rgba(0, 0, 0, 0.85)',
+  'rgba(0, 0, 0, 0.65)',
+  'rgba(0, 0, 0, 0.35)',
   'rgba(0, 0, 0, 0.08)',
-  'rgba(0, 0, 0, 0)',
+  'transparent',
 ];
-const SCRIM_FADE_HEIGHT = 80;
+const SCRIM_LOCATIONS = [0, 0.35, 0.65, 0.88, 1.0];
+
+function areRankedMoodsEqual(prev, next) {
+  if (prev === next) return true;
+  if (!Array.isArray(prev) || !Array.isArray(next) || prev.length !== next.length) {
+    return false;
+  }
+  for (let i = 0; i < prev.length; i++) {
+    if (
+      prev[i]?.id !== next[i]?.id ||
+      prev[i]?.name_en !== next[i]?.name_en ||
+      prev[i]?.name_ru !== next[i]?.name_ru
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
 
 const HeroWaveCard = React.memo(function HeroWaveCard({
   visibilityRef,
   account,
   bottomInset,
-  miniPlayerHeight,
+  rankedMoods,
+  genreStyles,
   trackMoodId,
   trackStyle,
   onLayout,
   onPress,
+  onPlayGenre,
+  playingGenre,
   isVisible,
   isPaused = false,
 }) {
@@ -57,10 +75,13 @@ const HeroWaveCard = React.memo(function HeroWaveCard({
       <YourMixCard
         key={account}
         bottomInset={bottomInset}
-        miniPlayerHeight={miniPlayerHeight}
+        rankedMoods={rankedMoods}
+        genreStyles={genreStyles}
         trackMoodId={trackMoodId}
         trackStyle={trackStyle}
         onPress={onPress}
+        onPlayGenre={onPlayGenre}
+        playingGenre={playingGenre}
         isVisible={isVisible}
         paused={isPaused || !inViewport}
       />
@@ -76,6 +97,8 @@ const HomeScreen = React.memo(function HomeScreen({
   onPlayTrack,
   onPlayTrackList,
   onStartWave,
+  playingGenre,
+  onPlayGenre,
   onAddToPlaylist,
   onPressEllipsis,
   currentUser,
@@ -112,7 +135,7 @@ const HomeScreen = React.memo(function HomeScreen({
     () =>
       scrollY.interpolate({
         inputRange: [0, 225],
-        outputRange: [0.18, 1],
+        outputRange: [0.25, 1],
         extrapolate: 'clamp',
       }),
     [scrollY],
@@ -148,17 +171,7 @@ const HomeScreen = React.memo(function HomeScreen({
   );
   const insets = React.useContext(SafeAreaInsetsContext);
   const topInset = insets?.top ?? (Platform.OS === 'ios' ? 44 : 0);
-  const headerHeight = topInset + APP_HEADER_HEIGHT;
-  const headerScrimHeight = headerHeight + SCRIM_FADE_HEIGHT;
-  const scrimLocations = useMemo(() => {
-    // Blend through the entire header, then ease out well below the title and avatar.
-    return [
-      0, headerHeight * 0.45, headerHeight * 0.76, headerHeight,
-      headerHeight + SCRIM_FADE_HEIGHT * 0.36,
-      headerHeight + SCRIM_FADE_HEIGHT * 0.74,
-      headerScrimHeight,
-    ].map(y => y / headerScrimHeight);
-  }, [headerHeight, headerScrimHeight]);
+  const headerScrimHeight = topInset + 84;
   const headerScrimStyle = useMemo(
     () => [styles.headerScrim, { height: headerScrimHeight, opacity: scrimOpacity }],
     [headerScrimHeight, scrimOpacity],
@@ -193,6 +206,16 @@ const HomeScreen = React.memo(function HomeScreen({
   const trackMood = useTrackMood(
     currentTrack, genreCatalog, account, isVisible && !effectiveCovered, genreOffline,
   );
+  const prevRankedMoodsRef = useRef(null);
+  const rankedMoods = useMemo(() => {
+    const next = rankHomeMoods(genreCatalog, history, moodRatings);
+    if (areRankedMoodsEqual(prevRankedMoodsRef.current, next)) {
+      return prevRankedMoodsRef.current;
+    }
+    prevRankedMoodsRef.current = next;
+    return next;
+  }, [genreCatalog, history, moodRatings]);
+
   return (
     <View style={styles.container} testID="home-screen">
       <Animated.ScrollView
@@ -205,12 +228,15 @@ const HomeScreen = React.memo(function HomeScreen({
         <HeroWaveCard
           visibilityRef={auroraVisibilityRef}
           account={account}
-          bottomInset={bottomInset}
-          miniPlayerHeight={miniPlayerHeight}
+          bottomInset={bottomInset + miniPlayerHeight}
+          rankedMoods={rankedMoods}
+          genreStyles={genreCatalog?.styles}
           trackMoodId={trackMood?.family ?? null}
           trackStyle={trackMood?.style ?? null}
           onLayout={measureCard}
           onPress={onStartWave}
+          onPlayGenre={onPlayGenre}
+          playingGenre={playingGenre}
           isVisible={isVisible}
           isPaused={effectiveCovered}
         />
@@ -247,7 +273,7 @@ const HomeScreen = React.memo(function HomeScreen({
       >
         <LinearGradient
           colors={SCRIM_COLORS}
-          locations={scrimLocations}
+          locations={SCRIM_LOCATIONS}
           style={StyleSheet.absoluteFill}
         />
       </Animated.View>

@@ -1,6 +1,6 @@
 import { useTranslation } from '../shared/localization/useLanguage';
 import React, { useState, useEffect, useCallback, useMemo } from 'react';
-import { View, StyleSheet, DeviceEventEmitter, Platform, useWindowDimensions } from 'react-native';
+import { View, StyleSheet, DeviceEventEmitter, Platform } from 'react-native';
 import {
   SafeAreaView,
   useSafeAreaInsets,
@@ -28,7 +28,6 @@ import AppHeader, { APP_HEADER_HEIGHT } from '../shared/components/AppHeader';
 import { getMiniPlayerHeight } from '../components/fullplayer/playerStyles';
 import TabContentPlaceholder from '../shared/components/TabContentPlaceholder';
 import HomeScreen from '../features/catalog/HomeScreen';
-import { getWaveHeight } from '../features/catalog/homeLayout';
 import SearchScreen from '../features/search/SearchScreen';
 import LibraryScreen from '../features/library/LibraryScreen';
 import { getSettings, addSettingsListener } from '../shared/storage/settings';
@@ -108,13 +107,12 @@ const HomeTab = React.memo(function HomeTab({ isCovered, ...props }) {
   const focused = useIsFocused();
   const ready = useFirstTabFrame(focused);
   const insets = useSafeAreaInsets();
-  const { height } = useWindowDimensions();
   const miniPlayerHeight = props.currentTrack ? getMiniPlayerHeight(insets.bottom) : 0;
   React.useLayoutEffect(() => {
     if (ready) markTabTrace('home-content-commit');
   }, [ready]);
   if (!ready) {
-    return <TabContentPlaceholder heroHeight={getWaveHeight(height, miniPlayerHeight, props.bottomInset)} />;
+    return <TabContentPlaceholder heroHeight={insets.top + APP_HEADER_HEIGHT + 215} covers />;
   }
   // The tabs overlay the scene, while the mini-player sits below it.
   return <HomeScreen {...props} miniPlayerHeight={miniPlayerHeight} isVisible={focused} isCovered={isCovered} />;

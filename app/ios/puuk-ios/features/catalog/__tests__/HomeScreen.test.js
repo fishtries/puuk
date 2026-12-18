@@ -154,8 +154,8 @@ describe('HomeScreen', () => {
     act(() => { tree = TestRenderer.create(screen(1)); });
     const mood = () => YourMixCard.mock.lastCall[0].trackMoodId;
     expect(mood()).toBe('rock');
-    expect(YourMixCard.mock.lastCall[0]).toMatchObject({ bottomInset: 72, miniPlayerHeight: 98 });
-    expect(YourMixCard.mock.lastCall[0]).not.toHaveProperty('genreStyles');
+    expect(YourMixCard.mock.lastCall[0].bottomInset).toBe(170);
+    expect(YourMixCard.mock.lastCall[0].genreStyles).toBe(genreCatalog.styles);
     const initialRenders = YourMixCard.mock.calls.length;
     act(() => tree.update(screen(2)));
     act(() => tree.update(screen(2, false)));
@@ -337,7 +337,7 @@ describe('HomeScreen', () => {
     }).not.toThrow();
   });
 
-  test.each([0, 20, 59])('the gradient spans the entire header and fades gradually below a %i pt inset', top => {
+  test.each([0, 20, 59])('dims the wave behind the header with a %i pt inset', top => {
     let renderer;
     act(() => {
       renderer = TestRenderer.create(
@@ -349,18 +349,11 @@ describe('HomeScreen', () => {
     const scrim = renderer.root.findByProps({ testID: 'home-header-scrim' });
     expect(scrim.props.pointerEvents).toBe('none');
     const { height, opacity } = StyleSheet.flatten(scrim.props.style);
-    expect(height).toBe(top + 64 + 80);
-    expect(opacity.__getValue()).toBeCloseTo(0.18);
+    expect(height).toBe(top + 84);
+    expect(opacity.__getValue()).toBeCloseTo(0.25);
     const { colors, locations } = scrim.findByType(LinearGradient).props;
-    expect(locations[0]).toBe(0);
-    expect(locations[3] * height).toBeCloseTo(top + 64);
-    expect(locations[5] * height).toBeGreaterThan(top + 64 + 50);
-    expect(locations.at(-1)).toBe(1);
-    expect(colors).toEqual([
-      'rgba(0, 0, 0, 0.98)', 'rgba(0, 0, 0, 0.90)', 'rgba(0, 0, 0, 0.77)',
-      'rgba(0, 0, 0, 0.61)', 'rgba(0, 0, 0, 0.32)', 'rgba(0, 0, 0, 0.08)',
-      'rgba(0, 0, 0, 0)',
-    ]);
+    expect(locations).toEqual([0, 0.35, 0.65, 0.88, 1]);
+    expect(colors.at(-1)).toBe('transparent');
     act(() => renderer.unmount());
   });
 
@@ -491,7 +484,7 @@ describe('HomeScreen', () => {
     act(() => renderer.unmount());
   });
 
-  test('ignores legacy genre controls and keeps YourMixCard stable when ratings change', () => {
+  test('keeps YourMixCard stable when mood ratings update without changing mood order', () => {
     const catalog = {
       families: [
         { id: 'electronic', track_count: 10 },
@@ -517,14 +510,11 @@ describe('HomeScreen', () => {
         <HomeScreen
           genreMixes={[]}
           genreCatalog={catalog}
-          moodRatings={{ favorites: new Set(), dislikes: new Set(['1']) }}
-          onPlayGenre={jest.fn()}
-          playingGenre={{ id: 'pop', kind: 'family' }}
+          moodRatings={{ favorites: new Set(['1', '999']), dislikes: new Set() }}
         />,
       );
     });
     expect(YourMixCard).toHaveBeenCalledTimes(rendersAfterMount);
-    expect(YourMixCard.mock.lastCall[0]).not.toHaveProperty('rankedMoods');
     act(() => renderer.unmount());
   });
 
