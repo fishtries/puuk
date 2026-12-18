@@ -1,4 +1,5 @@
 export interface Track {
+  wave_trace?: { source?: string; allow_preview?: boolean };
   audio_revision?: string | null;
   audio_unavailable?: boolean;
   playlist_entry_id?: number;

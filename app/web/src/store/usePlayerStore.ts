@@ -18,6 +18,7 @@ import {
   toggleLikeTrack,
 } from '../api/tracks';
 import { fetchWaveQueue, sendWaveFeedback } from '../api/wave';
+import { WaveSearch } from './waveSearch';
 import {
   WAVE_BATCH_SIZE,
   WAVE_PREFETCH_THRESHOLD,
@@ -95,6 +96,7 @@ function requestWaveBatch(
   currentTrackId: string | undefined,
   exclusions: WaveExclusionSets,
   mode?: 'start' | 'mix',
+  probes?: string[],
 ): Promise<Track[]> {
   if (waveFetchPromise) return waveFetchPromise;
 
@@ -106,6 +108,7 @@ function requestWaveBatch(
     currentTrackId: mode === 'start' ? undefined : currentTrackId,
     previousTrackId: mode === 'start' ? currentTrackId : undefined,
     mode,
+    probes,
     limit: WAVE_BATCH_SIZE,
     excludeTrackIds: exclusions.excludeTrackIds,
     queuedTrackIds: exclusions.queuedTrackIds,
@@ -123,6 +126,8 @@ function requestWaveBatch(
 export const usePlayerStore = create<PlayerStoreState>((set, get) => {
   let source: AudioDelivery | null = null;
   let personalWave = false;
+  const waveSearch = new WaveSearch();
+  let openingTrack: Track | undefined;
   let desiredPlaying = false;
   let exhausted = false;
   let episode: { controller: AbortController; generation: number } | null = null;
@@ -281,7 +286,9 @@ export const usePlayerStore = create<PlayerStoreState>((set, get) => {
       // requestWaveBatch de-duplicates concurrent callers by sharing one promise,
       // so a second Next press waits for the same in-flight request instead of
       // dropping it and returning an empty batch.
-      const tracks = await requestWaveBatch(currentTrack?.id, exclusions, start ? 'start' : personalWave ? 'mix' : undefined);
+      const tracks = (start && waveSearch.takePreview()) ||
+        await requestWaveBatch(currentTrack?.id, exclusions, start ? 'start' : personalWave ? 'mix' : undefined,
+          start ? waveSearch.probes : undefined);
       return generation === queueGeneration ? tracks : [];
     } catch (e) {
       if (generation === queueGeneration) console.warn('Wave queue fetch failed:', e);
@@ -417,7 +424,8 @@ export const usePlayerStore = create<PlayerStoreState>((set, get) => {
       const listenMs = Math.round(currentTime * 1000);
       const totalMs = Math.round((currentTrack.duration || duration || 0) * 1000);
       if (localStorage.getItem('puuk_token')) {
-        sendWaveFeedback(currentTrack.id, 'skip', listenMs, totalMs, isWaveActive ? 'wave' : 'manual').catch(() => {});
+        sendWaveFeedback(currentTrack.id, 'skip', listenMs, totalMs, isWaveActive ? 'wave' : 'manual',
+          waveSearch.outcome(currentTrack.id, 'skip')).catch(() => {});
       }
     }
 
@@ -460,7 +468,11 @@ export const usePlayerStore = create<PlayerStoreState>((set, get) => {
   audioEngine.setUserVolume(INITIAL_VOLUME);
 
   audioEngine.on('timeupdate', ({ currentTime, duration }) => {
-    if (!get().currentTrack) return;
+    const state = get();
+    if (!state.currentTrack) return;
+    if (personalWave && state.status === 'playing' && currentTime > state.currentTime) {
+      waveSearch.heard(state.currentTrack, state.queue, state.wavePlayedIds);
+    }
     if (currentTime > get().currentTime) clearStall();
     set({ currentTime, duration: duration || get().duration });
   });
@@ -483,7 +495,8 @@ export const usePlayerStore = create<PlayerStoreState>((set, get) => {
     const { repeatMode, currentTrack, duration } = get();
     if (currentTrack && localStorage.getItem('puuk_token')) {
       const trackDurationMs = Math.round((currentTrack.duration || duration || 0) * 1000);
-      sendWaveFeedback(currentTrack.id, 'finish', trackDurationMs, trackDurationMs, get().isWaveActive ? 'wave' : 'manual').catch(() => {});
+      sendWaveFeedback(currentTrack.id, 'finish', trackDurationMs, trackDurationMs, get().isWaveActive ? 'wave' : 'manual',
+        waveSearch.outcome(currentTrack.id, 'finish')).catch(() => {});
     }
 
     if (repeatMode === 'one' && currentTrack) {
@@ -533,6 +546,7 @@ export const usePlayerStore = create<PlayerStoreState>((set, get) => {
       if (!captureApiSession().token) { set({ isLoginOpen: true }); return; }
       if (source !== 'wave' && (newQueue || source)) {
         personalWave = false;
+        waveSearch.reset();
         invalidateWaveRequests();
         set({
           isWaveActive: source === 'search',
@@ -541,6 +555,8 @@ export const usePlayerStore = create<PlayerStoreState>((set, get) => {
           wavePlayedIds: source === 'search' ? [track.id] : [],
         });
       }
+      if (personalWave) waveSearch.select(track.id, track === openingTrack);
+      openingTrack = undefined;
       const state = get();
       let updatedQueue = source === 'search' ? [track] : newQueue || (state.queue.length > 0 ? state.queue : [track]);
       let index = atIndex != null && updatedQueue[atIndex]?.id === track.id ? atIndex : updatedQueue.indexOf(track);
@@ -704,6 +720,7 @@ export const usePlayerStore = create<PlayerStoreState>((set, get) => {
       if (!get().isWaveActive) return get().startWave();
       invalidateWaveRequests();
       personalWave = false;
+      waveSearch.reset();
       set({ isWaveActive: false, isWaveLoading: false, autoplayAfterQueue: false });
       return false;
     },
@@ -719,12 +736,20 @@ export const usePlayerStore = create<PlayerStoreState>((set, get) => {
       set({ isWaveActive: true });
       const waveTracks = await loadWaveBatch(true);
       if (generation !== queueGeneration) return false;
-      const fresh = mergeWaveTracks([], waveTracks, new Set(currentTrack ? [currentTrack.id] : []));
+      const excluded = new Set(waveSearch.probes);
+      if (currentTrack) excluded.add(currentTrack.id);
+      const fresh = mergeWaveTracks([], waveTracks, excluded);
       if (!fresh.length) {
         set({ isWaveActive: wasActive });
         return false;
       }
+      if (personalWave && currentTrack) {
+        const outcome = waveSearch.outcome(currentTrack.id, 'skip', true);
+        if (outcome) void sendWaveFeedback(currentTrack.id, 'skip', get().currentTime * 1000,
+          currentTrack.duration * 1000, 'wave', outcome).catch(() => {});
+      }
       personalWave = true;
+      openingTrack = fresh[0];
       set({ wavePlayedIds: trimPlayedIds([...wavePlayedIds, ...(currentTrack ? [currentTrack.id] : [])]) });
       await get().playTrack(fresh[0], fresh, 'wave');
       return true;
@@ -789,6 +814,8 @@ export const usePlayerStore = create<PlayerStoreState>((set, get) => {
     },
 
     clearQueue: () => {
+      waveSearch.reset();
+      personalWave = false;
       invalidateWaveRequests();
       set({ queue: [], currentTrackIndex: -1, isWaveActive: false, isWaveLoading: false, autoplayAfterQueue: false });
     },
@@ -966,6 +993,8 @@ export const usePlayerStore = create<PlayerStoreState>((set, get) => {
     },
 
     resetUserData: () => {
+      waveSearch.reset();
+      personalWave = false;
       pendingLikes.clear();
       ++audioLoadGeneration;
       invalidateWaveRequests();

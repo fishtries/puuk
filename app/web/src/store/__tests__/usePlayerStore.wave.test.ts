@@ -310,6 +310,34 @@ describe('Wave batch consumption', () => {
     assert.equal(usePlayerStore.getState().currentTrack?.id, next);
   });
 
+  it('prepares one restart after audio progress, keeps Next local and tags the search', async () => {
+    const { audioEngine } = await import('../../engine/AudioEngine.ts');
+    const first = track('00000000-0000-4000-a000-000000000041');
+    const second = track('00000000-0000-4000-a000-000000000042');
+    const third = track('00000000-0000-4000-a000-000000000043');
+    waveQueueReplies = [[{ ...first, wave_trace: { source: 'group' } }, third], [second, third]];
+    await usePlayerStore.getState().startWave();
+    assert.equal(waveQueueFetchUrls.length, 1);
+    const engine = audioEngine as unknown as { emit: (type: string, data: object) => void };
+    for (const currentTime of [0.1, 0.2]) engine.emit('timeupdate', { currentTime, duration: 180 });
+    await settleAsyncChains();
+    assert.equal(waveQueueFetchUrls.length, 2);
+    const query = new URL(waveQueueFetchUrls[1], 'http://localhost').searchParams;
+    assert.deepEqual(query.getAll('probe_track_ids'), [first.id]);
+    assert.equal(query.get('preview'), 'true');
+    assert.equal(usePlayerStore.getState().queue[1].id, third.id);
+    await usePlayerStore.getState().startWave();
+    assert.equal(waveQueueFetchUrls.length, 2);
+    assert.equal(usePlayerStore.getState().currentTrack?.id, second.id);
+    await usePlayerStore.getState().nextTrack();
+    assert.equal(usePlayerStore.getState().currentTrack?.id, third.id);
+    const feedback = networkCalls.filter(call => call.url.includes('/api/wave/feedback'));
+    assert.equal(feedback[0].body?.wave_restarted, true);
+    assert.equal(feedback[1].body?.wave_restarted, false);
+    assert.ok(feedback[0].body?.wave_search_id);
+    assert.equal(feedback[0].body?.wave_search_id, feedback[1].body?.wave_search_id);
+  });
+
   it('5. repeated Next consumes the buffer: played head leaves the queue, ids are remembered', async () => {
     seedWave('00000000-0000-4000-a000-000000000042', ['00000000-0000-4000-a000-000000000042', '00000000-0000-4000-a000-000000000043', '00000000-0000-4000-a000-000000000044', '00000000-0000-4000-a000-000000000045', '00000000-0000-4000-a000-000000000046', '00000000-0000-4000-a000-000000000047', '00000000-0000-4000-a000-000000000048', '00000000-0000-4000-a000-000000000049'], ['00000000-0000-4000-a000-000000000042']);
 
