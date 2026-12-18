@@ -3,8 +3,9 @@ import numpy as np
 
 import db
 from repositories.recording_reviews import blocked_track_ids
-from config import COLLECTION_NAME, WAVE_PERSONALIZATION_WEIGHT
-from repositories.wave import recent_wave_exposure
+from config import COLLECTION_NAME, WAVE_GROUP_STARTS_ENABLED, WAVE_PERSONALIZATION_WEIGHT
+from repositories.wave import recent_wave_exposure, taste_snapshot
+from services.wave_starts import WaveCatalog
 from services.media_locations import qdrant_point_id
 from user_profile import get_or_compute_user_embedding
 
@@ -34,6 +35,12 @@ def rank_downloads(user_id, track_ids, client):
         return plan
 
     audio = np.stack(vectors)
+    catalog = WaveCatalog(tracks, audio) if WAVE_GROUP_STARTS_ENABLED else None
+    if catalog and catalog.groups:
+        plan['groups'] = [
+            [[tracks[i] for i in group], weight]
+            for group, weight in zip(catalog.groups, catalog.weights(taste_snapshot(user_id)))
+        ]
     profile = get_or_compute_user_embedding(user_id, client)
     affinity = np.zeros(len(tracks))
     if profile is not None and profile.shape == audio.shape[1:]:

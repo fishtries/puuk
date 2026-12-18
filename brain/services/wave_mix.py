@@ -17,7 +17,7 @@ def _run_length(events):
     outcomes = []
     for event in events:
         if (event.get('context') != 'wave' or event['event_type'] not in ('finish', 'skip')
-                or event.get('provenance') in ('qa', 'import')):
+                or event.get('provenance') in ('qa', 'import') or event.get('wave_restarted')):
             continue
         try:
             at = instant(event['ts'])

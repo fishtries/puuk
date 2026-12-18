@@ -30,7 +30,9 @@ def telemetry_db(tmp_path, monkeypatch):
                 track_id TEXT REFERENCES tracks(id), event_type TEXT,
                 listen_duration_ms INTEGER, track_duration_ms INTEGER,
                 event_id TEXT, occurred_at TEXT, context TEXT, client TEXT,
-                provenance TEXT DEFAULT 'listening', playback_id TEXT);
+                provenance TEXT DEFAULT 'listening', playback_id TEXT,
+                wave_search_id TEXT, wave_opening INTEGER DEFAULT 0,
+                wave_restarted INTEGER DEFAULT 0);
             CREATE TABLE track_stats(
                 track_id TEXT PRIMARY KEY REFERENCES tracks(id),
                 play_count INTEGER, skip_count INTEGER, like_count INTEGER,

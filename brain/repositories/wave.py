@@ -138,7 +138,7 @@ def recent_wave_exposure(user_id):
                 SELECT track_id, julianday(COALESCE(occurred_at,created_at)),
                     event_type='skip' AND COALESCE(context,'unknown')!='manual'
                     AND listen_duration_ms < 30000 AND listen_duration_ms*2 < track_duration_ms
-                FROM user_wave_feedback WHERE user_id=? AND event_type IN ('finish','skip')
+                FROM user_wave_feedback WHERE user_id=? AND event_type IN ('finish','skip') AND NOT wave_restarted
                     AND provenance NOT IN ('qa','import')
             )
             SELECT track_id, SUM(1.0 - (julianday('now')-ts)/30.0) AS exposure,
@@ -341,7 +341,8 @@ def get_taste_revision(user_id):
 
 def record_listening_event(user_id, track_id, event_type, listen_duration_ms=0,
                            track_duration_ms=0, event_id=None, occurred_at=None,
-                           context=None, client=None, provenance='listening', *, playback_id=None):
+                           context=None, client=None, provenance='listening', *, playback_id=None,
+                           wave_search_id=None, wave_opening=False, wave_restarted=False):
     """Event, like and counters commit together. Return False for an exact retry.
 
     Reusing an ID for another payload is a conflict, never a silent new action.
@@ -352,9 +353,12 @@ def record_listening_event(user_id, track_id, event_type, listen_duration_ms=0,
         with conn:
             conn.execute('BEGIN IMMEDIATE')
             values = (track_id, event_type, listen_duration_ms, track_duration_ms,
-                      occurred_at, context, client, provenance, playback_id)
+                      occurred_at, context, client, provenance, playback_id,
+                      wave_search_id, wave_opening, wave_restarted)
             if event_id:
-                old = conn.execute('SELECT track_id,event_type,listen_duration_ms,track_duration_ms,occurred_at,context,client,provenance,playback_id FROM user_wave_feedback WHERE user_id=? AND event_id=?', (user_id,event_id)).fetchone()
+                old = conn.execute("""SELECT track_id,event_type,listen_duration_ms,track_duration_ms,
+                    occurred_at,context,client,provenance,playback_id,wave_search_id,wave_opening,wave_restarted
+                    FROM user_wave_feedback WHERE user_id=? AND event_id=?""", (user_id,event_id)).fetchone()
                 if old:
                     if tuple(old) != values:
                         raise ValueError('event_id already used for a different event')
@@ -368,16 +372,17 @@ def record_listening_event(user_id, track_id, event_type, listen_duration_ms=0,
                 if history and tuple(history) != (track_id, occurred_at, context):
                     raise ValueError('playback_id already used for a different play')
             conn.execute("""INSERT INTO user_wave_feedback
-                (user_id,track_id,event_type,listen_duration_ms,track_duration_ms,event_id,occurred_at,context,client,provenance,playback_id)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?)""", (user_id, track_id, event_type, listen_duration_ms,
-                         track_duration_ms, event_id, occurred_at, context, client, provenance, playback_id))
+                (user_id,event_id,track_id,event_type,listen_duration_ms,track_duration_ms,occurred_at,
+                 context,client,provenance,playback_id,wave_search_id,wave_opening,wave_restarted)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", (user_id, event_id, *values))
             if event_type == 'like':
                 conn.execute("""INSERT OR IGNORE INTO user_favorites(user_id,track_id,provenance,before_taste_reset)
                     VALUES (?,?,'manual',EXISTS(SELECT 1 FROM user_taste_resets WHERE user_id=?
                         AND julianday(?) <= julianday(reset_at)))""", (user_id,track_id,user_id,occurred_at))
                 conn.execute("UPDATE user_favorites SET provenance='manual' WHERE user_id=? AND track_id=? AND provenance='import'", (user_id,track_id))
-            update_track_stats(track_id, event_type,
-                min(1., max(0., listen_duration_ms / max(track_duration_ms, 1))), conn=conn)
+            if not wave_restarted:
+                update_track_stats(track_id, event_type,
+                    min(1., max(0., listen_duration_ms / max(track_duration_ms, 1))), conn=conn)
         return True
     finally:
         conn.close()
@@ -391,7 +396,8 @@ def taste_snapshot(user_id, limit=2000):
         revision = conn.execute('SELECT revision FROM user_taste_revisions WHERE user_id=?', (user_id,)).fetchone()
         window = dict(_taste_window(conn, user_id), limit=limit)
         events = conn.execute(f"""SELECT track_id,event_type,listen_duration_ms,track_duration_ms,
-            COALESCE(occurred_at,created_at) AS ts,created_at AS received_at,context,provenance
+            COALESCE(occurred_at,created_at) AS ts,created_at AS received_at,context,provenance,
+            wave_search_id,wave_opening,wave_restarted,client,id AS event_order
             FROM user_wave_feedback WHERE user_id=:user_id AND {_NEW_FEEDBACK}
             ORDER BY id DESC LIMIT :limit""", window).fetchall()
         history = conn.execute(f"""SELECT h.track_id,'start' AS event_type, h.played_at AS ts,

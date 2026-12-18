@@ -1,21 +1,24 @@
 """«Моя Волна» endpoints: next track, personalized queue."""
+import logging
 import random
+from types import SimpleNamespace
 import uuid
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
+from qdrant_client.http.exceptions import ApiException
 
 import db
 from auth import get_current_user
-from config import WAVE_PERSONALIZATION_WEIGHT, get_base_url
-from repositories.wave import recent_wave_exposure
+from config import COLLECTION_NAME, WAVE_PERSONALIZATION_WEIGHT, WAVE_START_PREFETCH_ENABLED, get_base_url
+from repositories.wave import recent_wave_exposure, taste_snapshot
 from repositories.wave_openings import recent_openings, reserve_opening
 from repositories.recording_reviews import blocked_track_ids
 from services.offline_wave import rank_downloads
 from services.aurora import point_hint, tag_hint
 from services.media_locations import qdrant_point_id
-from services import wave_mix
+from services import wave_mix, wave_starts
 from services.recommendation_service import (
     build_wave_track_payload,
     client,
@@ -45,22 +48,70 @@ def _normalize_exclude_ids(raw_ids: list[str] | None) -> set[str]:
     return set(cleaned[-MAX_EXCLUDE_IDS:])
 
 
-def _start_queue(user_id, last, limit, hard, recent, queued, *, trace=None):
+def _group_queue(catalog, user_id, limit, hard, recent, queued, probes, preview, trace):
+    ids = catalog.shortlist(taste_snapshot(user_id), hard, recent, queued, probes)
+    if not ids:
+        return []
+    # Keep rotation inside the sampled direction. Refresh the actual audio
+    # metadata before starting, since the catalog is periodically rebuilt.
+    live = db.get_tracks_by_ids(ids)
+    if not live:
+        return []
+    try:
+        points = client.retrieve(collection_name=COLLECTION_NAME,
+                                 ids=[qdrant_point_id(tid) for tid in ids if tid in live],
+                                 with_vectors=True, with_payload=True, timeout=3)
+    except (ApiException, OSError):
+        logging.getLogger(__name__).warning('Wave opening lookup failed', exc_info=True)
+        return []
+    ready = {str(p.id): p for p in points if p.vector is not None and not (p.payload or {}).get('needs_embedding')}
+    available = [tid for tid in ids if tid in ready and tid in live]
+    if not available:
+        return []
+    tid = available[0] if preview else reserve_opening(user_id, available, recent, queued)
+    first = ready[tid]
+    result = [SimpleNamespace(id=tid, payload=first.payload or {}, score=1.)]
+    if limit > 1:
+        try:
+            result.extend(get_smart_recommendations(
+                tid, limit - 1, first, dislike_ids=hard | probes, exclude_ids=recent,
+                queued_ids=queued, user_id=user_id, personal_mix=True,
+            ))
+        except (ApiException, OSError):
+            # The player can refill from this head after a transient outage.
+            logging.getLogger(__name__).warning('Wave continuation unavailable', exc_info=True)
+    if trace is not None:
+        for i, track in enumerate(result, 1):
+            trace[str(track.id)] = dict(anchor_id=tid, source='group' if i == 1 else 'current',
+                                        mix_position=i)
+        trace[tid]['allow_preview'] = WAVE_START_PREFETCH_ENABLED
+    return result
+
+
+def _start_queue(user_id, last, limit, hard, recent, queued, *, trace=None, probes=None, preview=False):
+    probes = probes or set()
     last = last or next(iter(db.get_user_listening_history(user_id, limit=1)), None)
-    previous = None
-    if last and (point_id := qdrant_point_id(last)) is not None:
-        records = retrieve_track_point(point_id)
-        previous = records[0] if records else None
     if last:
         hard = hard | {str(last)}
     exposure = recent_wave_exposure(user_id)
     avoid = recent | {tid for tid, (plays, skipped) in exposure.items() if plays >= 3 or skipped}
     withheld = avoid | set(recent_openings(user_id))
+    catalog = wave_starts.catalog
+    if catalog is not None:
+        result = _group_queue(catalog, user_id, limit, hard, withheld, queued, probes, preview, trace)
+        if result:
+            return result
+    # No complete groups yet, a tiny catalog, or recovery during refresh.
+    previous = None
+    if last and (point_id := qdrant_point_id(last)) is not None:
+        records = retrieve_track_point(point_id)
+        previous = records[0] if records else None
+    hard = hard | probes
     points = wave_mix.mixed_queue(user_id, previous, True, max(limit, 8), hard, withheld, queued, trace=trace)
     if not points:
         return []
     ids = [str(p.id) for p in points]
-    index = ids.index(reserve_opening(user_id, ids, avoid, queued))
+    index = 0 if preview else ids.index(reserve_opening(user_id, ids, avoid, queued))
     return [points[index], *points[:index], *points[index + 1:]][:limit]
 
 
@@ -126,6 +177,8 @@ def get_wave_queue_endpoint(
     queued_track_ids: list[str] = Query(default=[], description="ID треков, уже стоящих в очереди клиента"),
     mode: Literal["start", "mix", "similar"] | None = None,
     previous_track_id: str | None = None,
+    probe_track_ids: list[str] = Query(default=[], max_length=100),
+    preview: bool = False,
     explain: bool = False,
     current_user: dict = Depends(get_current_user)
 ):
@@ -138,7 +191,8 @@ def get_wave_queue_endpoint(
     queued = _normalize_exclude_ids(queued_track_ids)
     trace = {} if explain else None
     if restart:
-        recommendations = _start_queue(user_id, previous_track_id, limit, hard, recent, queued, trace=trace)
+        recommendations = _start_queue(user_id, previous_track_id, limit, hard, recent, queued, trace=trace,
+                                       probes=_normalize_exclude_ids(probe_track_ids), preview=preview)
     else:
         try:
             existing = retrieve_track_point(current_track_id)

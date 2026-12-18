@@ -54,6 +54,9 @@ class WaveFeedbackRequest(BaseModel):
     playback_id: str | None = Field(default=None, min_length=1, max_length=128)
     context: Literal['wave', 'manual', 'unknown'] = 'unknown'
     client: str | None = Field(default=None, max_length=64)
+    wave_search_id: str | None = Field(default=None, min_length=1, max_length=96)
+    wave_opening: bool = False
+    wave_restarted: bool = False
 
     @field_validator('occurred_at')
     @classmethod
@@ -66,6 +69,12 @@ class WaveFeedbackRequest(BaseModel):
 
     @model_validator(mode='after')
     def validate_playback_identity(self):
+        if self.wave_search_id and (self.context != 'wave' or self.event_type == 'like'):
+            raise ValueError('Wave searches require a Wave playback outcome')
+        if (self.wave_opening or self.wave_restarted) and not self.wave_search_id:
+            raise ValueError('Wave selection requires a search ID')
+        if self.wave_restarted and self.event_type != 'skip':
+            raise ValueError('Only a skip can be caused by a restart')
         if self.playback_id is not None:
             if self.event_id != self.playback_id or self.occurred_at is None or self.event_type == 'like':
                 raise ValueError('playback_id requires a matching event_id, occurred_at and skip or finish')
@@ -110,6 +119,8 @@ def record_wave_feedback(
             event_id=feedback.event_id,
             occurred_at=feedback.occurred_at.isoformat() if feedback.occurred_at else None,
             context=feedback.context, client=feedback.client, playback_id=feedback.playback_id,
+            wave_search_id=feedback.wave_search_id, wave_opening=feedback.wave_opening,
+            wave_restarted=feedback.wave_restarted,
         )
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc

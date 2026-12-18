@@ -22,7 +22,7 @@ def track_weights(snapshot, *, now=None, like_weight=2.):
             at, received = instant(e['ts']), instant(e['received_at'])
         except (ValueError, TypeError, KeyError):
             continue
-        if at > now or received > now or e.get('provenance') in {'import', 'qa'}:
+        if at > now or received > now or e.get('provenance') in {'import', 'qa'} or e.get('wave_restarted'):
             continue
         events.append((e, at))
     activity = Counter(at.date() for _, at in events)

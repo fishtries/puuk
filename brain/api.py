@@ -14,7 +14,7 @@ from services.catalog_compression import CatalogCompressionMiddleware
 
 import config
 import db
-from services import recommendation_service
+from services import recommendation_service, wave_starts
 from services.media_locations import extract_full_metadata  # noqa: F401 (compat export)
 from services.library_service import scan_library
 
@@ -184,11 +184,17 @@ async def lifespan(app: FastAPI):
 
     genre_owner = _acquire_process_lock(GENRE_SYNC_LOCK_PATH) if GENRE_SYNC_ENABLED else None
     genre_task = asyncio.create_task(_genre_sync_loop()) if genre_owner is not None else None
+    wave_task = (asyncio.create_task(wave_starts.refresh_catalog(client))
+                 if config.WAVE_GROUP_STARTS_ENABLED else None)
 
     try:
         yield
     finally:
         from services.delivery_service import shutdown as delivery_shutdown
+        if wave_task is not None:
+            wave_task.cancel()
+            await asyncio.gather(wave_task, return_exceptions=True)
+            wave_starts.catalog = None
         hash_owner.stop.set()
         purge_owner.stop.set()
         app.state.delivery_clean_shutdown = await delivery_shutdown()

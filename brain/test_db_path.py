@@ -24,6 +24,7 @@ os.environ.setdefault("EMBEDDING_RECONCILE_ENABLED", "false")
 # В тестах запрещаем фоновое чтение громкости и жанров из рабочего Qdrant.
 os.environ.setdefault("LOUDNESS_SYNC_ENABLED", "false")
 os.environ.setdefault("GENRE_SYNC_ENABLED", "false")
+os.environ.setdefault("WAVE_GROUP_STARTS_ENABLED", "false")
 
 if 'config' in sys.modules:
     print("!!! CONFIG ALREADY LOADED at test_db_path import:", file=sys.stderr)
