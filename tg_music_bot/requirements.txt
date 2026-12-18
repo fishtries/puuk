@@ -1,5 +1,7 @@
 aiogram
-yt-dlp
+yt-dlp>=2025.3.21
+yt-dlp-yandex-music>=2026.9.24
+# System packages: ffmpeg and ffprobe (FFmpeg)
 python-dotenv==1.0.1
 spotdl>=4.6.0
 anyio>=4.14.2

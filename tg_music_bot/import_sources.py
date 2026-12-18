@@ -12,6 +12,7 @@ import time
 from urllib.parse import parse_qs, urlencode, urlsplit, urlunsplit
 from zipfile import ZipFile
 
+import yandex_music
 from import_progress import progress_reporter, ytdlp_progress
 from spotify_metadata import album_songs, cover_url, fetch_entity, preview_url
 from spotify_playlist import INCOMPLETE as SPOTIFY_PLAYLIST_INCOMPLETE, read_public_playlist
@@ -39,6 +40,8 @@ def canonical_link(link):
     except ValueError:
         raise ValueError('Пришлите обычную ссылку на музыкальную площадку') from None
 
+    if host == yandex_music.HOST:
+        return yandex_music.canonical(link)
     query = parse_qs(parsed.query)
     path = parsed.path.rstrip('/')
     if host in {'youtu.be', 'youtube.com', 'www.youtube.com', 'm.youtube.com', 'music.youtube.com'}:
@@ -62,7 +65,7 @@ def canonical_link(link):
             if host == 'm.vk.com':
                 host = 'vk.com'
         return urlunsplit(('https', host, path, parsed.query, ''))
-    raise ValueError('Пришлите ссылку на трек, альбом или плейлист YouTube, SoundCloud, Spotify или VK Музыки')
+    raise ValueError('Пришлите ссылку на трек, альбом или плейлист YouTube, SoundCloud, Spotify, Яндекс Музыки или VK Музыки')
 
 
 def _spotify_song(track, row):
@@ -242,6 +245,8 @@ def resolve_link(url):
     host = urlsplit(url).hostname
     if host == 'open.spotify.com':
         title, kind, sources = _spotify(url)
+    elif host == yandex_music.HOST:
+        title, kind, sources = yandex_music.resolve(url, MAX_POSITIONS)
     elif host in {'vk.com', 'm.vk.com', 'vk.ru', 'vk.cc', 'music.vk.com', 'vk.link'}:
         from vk_music import resolve
         title, kind, sources = resolve(url)
@@ -583,8 +588,6 @@ def _download_with_cover(source, directory, progress=None):
 
 
 def download_source(source, directory, *, progress=None):
-    import yt_dlp
-
     kind = source['type']
     directory.mkdir(parents=True, exist_ok=True)
     if replacement := source.get('replacement'):
@@ -624,6 +627,10 @@ def download_source(source, directory, *, progress=None):
     if kind == 'vk':
         from vk_music import download
         return download(source, directory, progress=progress)
+    if kind == 'yandex':
+        artifact = yandex_music.download(source, directory)
+        artifact['sha256'] = digest_file(artifact['path'])
+        return artifact
     if kind == 'spotify':
         from source_worker import download_song
 
@@ -642,6 +649,8 @@ def download_source(source, directory, *, progress=None):
             raise RecordingUnavailable(result['error'], result.get('alternative'), result.get('temporary', False))
         track = result['track']
         return {'path': track['filepath'], 'sha256': digest_file(track['filepath']), 'evidence': track['source']}
+
+    import yt_dlp
 
     def check(info, *, incomplete=False):
         if not incomplete and str(info.get('id')) != source['provider_id']:

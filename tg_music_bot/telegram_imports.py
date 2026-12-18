@@ -550,6 +550,8 @@ class TelegramImports:
                 lines.append(escape(row['error'][:220]))
             else:
                 lines.append(f"{row['position']:02d}. {escape(source['title'][:110])}")
+                if source.get('type') == 'yandex':
+                    lines.append(escape(row['error'][:160]))
             if row['run_after']:
                 lines.append('Повторю автоматически')
             if row['run_after'] == 0 and job['state'] in {'active', 'finished'}:

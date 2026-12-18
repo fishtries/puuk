@@ -6,6 +6,7 @@ import asyncio
 import uuid
 import shutil
 import secrets
+from urllib.parse import urlsplit
 from datetime import datetime, timezone, timedelta
 from dotenv import load_dotenv
 from aiogram import Bot, Dispatcher, types, F
@@ -23,6 +24,7 @@ if brain_dir not in sys.path:
     sys.path.insert(0, brain_dir)
 
 import db
+import yandex_music
 from repositories.artist_credits import CreditSource
 from services.media_locations import resolve_import_album
 from downloader import download_audio, download_spotify, search_soundcloud
@@ -216,7 +218,7 @@ async def cmd_help(message: Message):
         "🔑 <b>Вход в приложение (iOS / Web):</b>\n"
         "• Отправьте <code>/code</code>, чтобы получить одноразовый код входа.\n\n"
         "🎵 <b>Поиск и скачивание музыки:</b>\n"
-        "• Отправьте ссылку на трек или плейлист (YouTube, Spotify, VK, SoundCloud)\n"
+        "• Отправьте ссылку на трек или плейлист (YouTube, Spotify, Яндекс Музыка, VK, SoundCloud)\n"
         "• Или отправьте название песни текстом для поиска по SoundCloud\n\n"
         "⚙️ <b>Режим работы:</b>\n"
         "• Команда <code>/start</code> открывает главное меню:\n"
@@ -290,16 +292,16 @@ def enqueue_embedding_tasks(track_records: list[dict], music_dir: str = MUSIC_DI
 def index_downloaded_tracks(track_info: dict, puuk_user: dict | None, music_dir: str = MUSIC_DIR) -> int:
     """Индексирует скачанные треки в SQLite и добавляет их в Лайки пользователя.
 
-    Для Spotify обрабатывает каждый трек из track_info['tracks'] с реальными
+    Для подборок обрабатывает каждый трек из track_info['tracks'] с реальными
     метаданными (title/artist/album), для остальных — сам track_info.
-    Плейлисты Spotify индексируются, но в Лайки не добавляются — только
+    Плейлисты индексируются, но в Лайки не добавляются — только
     одиночные треки.
     """
     if not puuk_user:
         return 0
 
-    is_playlist = track_info.get('is_spotify') and track_info.get('total_tracks', 0) > 1
-    candidates = track_info.get('tracks', []) if track_info.get('is_spotify') else [track_info]
+    is_playlist = track_info.get('is_yandex') or (track_info.get('is_spotify') and track_info.get('total_tracks', 0) > 1)
+    candidates = track_info.get('tracks', []) if track_info.get('is_spotify') or is_playlist else [track_info]
     indexed = 0
     real_files: list[dict] = []
     for meta in candidates:
@@ -392,14 +394,21 @@ async def process_download(user_id: int, chat_id: int, url: str, status_msg: Mes
         asyncio.run_coroutine_threadsafe(update_progress_async(text), loop)
 
     mode = 'server' if queued else user_modes.get(user_id, 'server')
-    if not queued and mode == 'server' and 'open.spotify.com/' in url and download_jobs is not None:
+    try:
+        is_yandex = urlsplit(url).hostname == yandex_music.HOST
+    except ValueError:
+        await status_msg.edit_text('Некорректная ссылка.')
+        return
+    if not is_yandex and not queued and mode == 'server' and 'open.spotify.com/' in url and download_jobs is not None:
         job_id = download_jobs.enqueue(user_id, chat_id, status_msg.message_id, url)
         await status_msg.edit_text(f'⏳ Загрузка №{job_id} добавлена в очередь. Статус: /downloads')
         return
     output_dir = MUSIC_DIR if mode == 'server' else f'/tmp/music_req_{uuid.uuid4()}'
 
     try:
-        if 'spotify.com' in url:
+        if is_yandex:
+            track_info = await asyncio.to_thread(yandex_music.download_batch, url, output_dir, update_progress_sync)
+        elif 'spotify.com' in url:
             track_info = await download_spotify(url, output_dir=output_dir, progress_cb=update_progress_async, checkpoint_dir=checkpoint_dir)
         else:
             track_info = await loop.run_in_executor(None, download_audio, url, output_dir, update_progress_sync)
@@ -418,7 +427,10 @@ async def process_download(user_id: int, chat_id: int, url: str, status_msg: Mes
                         await bot.send_audio(chat_id, audio)
                     except Exception as e:
                         logging.error(f"Error sending audio {file_path}: {e}")
-                await status_msg.delete()
+                if track_info.get('is_yandex') and track_info.get('failures'):
+                    await status_msg.edit_text(track_info['failures'][0]['title'])
+                else:
+                    await status_msg.delete()
             else:
                 await status_msg.edit_text("❌ Не удалось найти скачанные файлы.")
                 
@@ -431,14 +443,15 @@ async def process_download(user_id: int, chat_id: int, url: str, status_msg: Mes
             liked_note = ""
             
             # Автоматическая индексация; в Лайки попадают только одиночные треки (7.1)
-            indexed_count = index_downloaded_tracks(track_info, puuk_user)
-            is_playlist = track_info.get('is_spotify') and track_info.get('total_tracks', 0) > 1
+            indexed_count = index_downloaded_tracks(track_info, puuk_user, MUSIC_DIR)
+            is_playlist = track_info.get('is_yandex') or (track_info.get('is_spotify') and track_info.get('total_tracks', 0) > 1)
             if indexed_count and not is_playlist:
                 liked_note = f"\n❤️ <b>Добавлено в ваши Лайки в Puuk: {indexed_count}</b>"
             elif indexed_count and is_playlist:
                 liked_note = f"\n📚 <b>Проиндексировано треков: {indexed_count}</b>"
 
-            if track_info.get('is_spotify'):
+            if track_info.get('is_spotify') or track_info.get('is_yandex'):
+                provider = 'Яндекс Музыка' if is_yandex else 'Spotify'
                 total_dl = track_info.get('total_tracks', 0)
                 expected = track_info.get('expected_tracks', total_dl)
                 failed = track_info.get('failed_tracks', 0)
@@ -446,7 +459,7 @@ async def process_download(user_id: int, chat_id: int, url: str, status_msg: Mes
                 source_type = track_info.get('source_type', 'Spotify')
                 heading = "⚠️ Загрузка завершена с пропусками" if failed else "✅ Загрузка завершена"
                 response_text = (
-                    f"<b>{heading}</b>\nSpotify: {source_type}\n"
+                    f"<b>{heading}</b>\n{provider}: {html.escape(str(source_type)[:200])}\n"
                     f"Обработано треков: {total_dl} из {expected}"
                     + (f"\nУже в библиотеке: {reused}" if reused else "")
                     + (f"\nНе удалось загрузить: {failed}" if failed else "")
@@ -458,7 +471,7 @@ async def process_download(user_id: int, chat_id: int, url: str, status_msg: Mes
                         f"• {html.escape(str(item['title'])[:100])}"
                         for item in failures[:6]
                     )
-                    response_text += f"\n\nНе найдено:\n{details}"
+                    response_text += f"\n\nПропуски:\n{details}"
                     if len(failures) > 6:
                         response_text += f"\n… ещё {len(failures) - 6}"
                     response_text += "\nПришли ссылку на нужную версию в YouTube или SoundCloud."
