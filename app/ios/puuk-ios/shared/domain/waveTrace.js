@@ -13,6 +13,7 @@ const actions = {
 const sources = {
   current: 'waveSourceCurrent',
   taste: 'waveSourceTaste',
+  group: 'waveSourceGroup',
   random: 'waveSourceRandom',
   alternate: 'waveSourceAlternate',
   local_neighbors: 'waveSourceLocalNeighbors',

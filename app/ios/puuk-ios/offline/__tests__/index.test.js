@@ -1228,6 +1228,37 @@ test('offline Wave follows saved recommendation links and rebuilds from a new st
 });
 
 
+test('offline restarts use saved groups and both heard openings without banning their neighbours', async () => {
+  const api = require('../../shared/api/api');
+  const { refreshWavePlan } = require('../wavePlan');
+  const session = await login('wave-groups', { origin: 'https://wave-groups.test', userId: '17' });
+  const ids = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i'];
+  for (const id of ids) await publishTrack(session, { id });
+  const fetch = jest.spyOn(api, 'authFetch').mockResolvedValue({
+    ok: true,
+    json: async () => ({
+      starts: [], blocked: [],
+      next: { a: ['b', 'c'], d: ['e', 'f'] },
+      groups: [[ids.slice(0, 3), 3], [ids.slice(3, 6), 2], [ids.slice(6), 1]],
+    }),
+  });
+  const random = jest.spyOn(Math, 'random').mockReturnValue(0.5);
+  try {
+    await refreshWavePlan(session, new AbortController().signal);
+    mockReopenDatabase();
+    const { tracks } = await selectLocalWaveTracks(session, { probes: ['a', 'd'] });
+    expect(tracks[0].id).toBe('g');
+    expect(tracks.map(track => track.id).sort()).toEqual(['b', 'c', 'e', 'f', 'g', 'h', 'i']);
+    const last = await selectLocalWaveTracks(session, { probes: ids.slice(0, 8) });
+    expect(last.tracks.map(track => track.id)).toEqual(['i']);
+    const exhausted = await selectLocalWaveTracks(session, { probes: ids });
+    expect(exhausted.tracks).toEqual([]);
+  } finally {
+    fetch.mockRestore();
+    random.mockRestore();
+  }
+});
+
 test('local openings rotate after process restart without playback history', async () => {
   const session = await login('opening-rotation', { origin: 'https://rotation.test', userId: '17' });
   for (const id of ['a', 'b', 'c']) await publishTrack(session, { id });

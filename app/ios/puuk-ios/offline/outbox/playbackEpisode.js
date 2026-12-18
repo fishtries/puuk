@@ -116,6 +116,11 @@ export function completePlayback(episode, outcome) {
       if (isOfflineSessionCurrent(episode.session))
         return recordOutcome(episode.session, {
           ...episode.play,
+          ...(episode.waveSearchId && {
+            waveSearchId: episode.waveSearchId,
+            waveOpening: episode.waveOpening,
+            waveRestarted: episode.waveRestarted,
+          }),
           outcome,
           listenDurationMs,
           trackDurationMs,

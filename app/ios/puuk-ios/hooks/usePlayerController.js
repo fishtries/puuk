@@ -51,6 +51,7 @@ import {
   observePlayback,
 } from '../offline/outbox/playbackEpisode';
 import { recordPlayStart } from '../shared/api/artists';
+import { WaveSearch } from '../shared/domain/waveSearch';
 import {
   queueKey,
   carryQueueIdentity,
@@ -130,13 +131,13 @@ const requestWave = (url, signal) => boundedMediaOperation(async requestSignal =
   return response.json();
 }, { signal, timeout: WAVE_REQUEST.timeout });
 
-async function readyReserveBeforeResponse(request, session, history) {
+async function readyReserveBeforeResponse(request, session, history, probes) {
   if (!session) return null;
   let timer;
   const local = new Promise(resolve => {
     timer = setTimeout(async () => {
       try {
-        const ready = await selectLocalWaveTracks(session, { history });
+        const ready = await selectLocalWaveTracks(session, { history, ...(probes.length && { probes }) });
         if (ready.tracks.length) resolve(ready);
       } catch {
         // The original request can still provide an online queue.
@@ -175,19 +176,24 @@ async function playableOfflineEntries(tracks, session) {
 }
 
 /** URL /api/wave/queue с повторяющимися query-параметрами исключений. */
-function buildWaveQueueUrl(trackId, { excludeIds = [], queuedIds = [], limit = 50, mode, previousTrackId } = {}) {
+function buildWaveQueueUrl(trackId, { excludeIds = [], queuedIds = [], limit = 50, mode, previousTrackId,
+  probes = [], preview = false } = {}) {
   const params = new URLSearchParams({ limit: String(limit) });
   params.set('explain', 'true');
   if (mode) params.append('mode', mode);
+  if (preview) params.append('preview', 'true');
+  for (const id of probes) params.append('probe_track_ids', id);
   if (previousTrackId != null) params.append('previous_track_id', String(previousTrackId));
   const canonicalId = getTrackId(trackId);
   if (canonicalId !== null) {
     params.append('current_track_id', String(canonicalId));
   }
-  for (const id of capIds(excludeIds))
-    params.append('exclude_track_ids', String(id));
+  const heard = new Set(probes);
+  const recent = capIds(excludeIds).filter(id => !heard.has(id));
+  for (const id of recent.slice(Math.max(0, recent.length + heard.size - MAX_EXCLUDE_IDS)))
+    params.append('exclude_track_ids', id);
   for (const id of capIds(queuedIds))
-    params.append('queued_track_ids', String(id));
+    if (!heard.has(id)) params.append('queued_track_ids', id);
   return `/api/wave/queue?${params.toString()}`;
 }
 
@@ -598,6 +604,7 @@ export default function usePlayerController({ setTracks }) {
   }, [invalidateQueueRequest, setGenreContinuation]);
 
   const playbackEpisodeRef = useRef(null);
+  const [waveSearch] = useState(() => new WaveSearch());
   const confirmedStartRef = useRef(new Set());
   const playbackRequestRef = useRef(0);
   const currentRequestIdRef = useRef(null);
@@ -634,6 +641,7 @@ export default function usePlayerController({ setTracks }) {
 
   useEffect(() => {
     const unsubscribe = typeof addSessionListener === 'function' ? addSessionListener(() => {
+      waveSearch.reset();
       playbackEpisodeRef.current = null;
       // Synchronous native revocation precedes SecureStore writes/auth rendering.
       defaultPlaybackCoordinator.cancelCurrent('logout', player);
@@ -824,6 +832,7 @@ export default function usePlayerController({ setTracks }) {
 
       const hadOwner = authReadyRef.current;
       if (hadOwner) {
+        waveSearch.reset();
         playbackEpisodeRef.current = null;
         currentRequestIdRef.current = null;
         playbackRequestRef.current += 1;
@@ -1153,7 +1162,7 @@ export default function usePlayerController({ setTracks }) {
 
   /** Делегируем воспроизведение координатору */
   const loadAndPlay = useCallback(
-    (track, context = isWaveSessionRef.current ? 'wave' : 'manual', { offlineOnly = false, startingRequest } = {}) => {
+    (track, context = isWaveSessionRef.current ? 'wave' : 'manual', { offlineOnly = false, startingRequest, opening = false } = {}) => {
       if (!mountedRef.current) return Promise.resolve({ superseded: true });
       track = projectRating(track);
       const trackId = getTrackId(track);
@@ -1167,11 +1176,13 @@ export default function usePlayerController({ setTracks }) {
       const requestId = `selection_${++selectionSequence}`;
       const authEpoch = authEpochRef.current;
       if (queueRequestRef.current !== startingRequest) queueRequestRef.current?.controller.abort();
-      completePlayback(playbackEpisodeRef.current, 'skip');
-      playbackEpisodeRef.current = createPlaybackEpisode(
+      const episode = createPlaybackEpisode(
         requestId, trackId, context,
         () => actualPlaybackRateRef.current, track?.duration,
       );
+      waveSearch.select(playbackEpisodeRef.current, episode, opening);
+      completePlayback(playbackEpisodeRef.current, 'skip');
+      playbackEpisodeRef.current = episode;
       currentRequestIdRef.current = null;
       defaultPlaybackCoordinator.cancelCurrent('superseded', player);
       currentRequestIdRef.current = requestId;
@@ -1693,6 +1704,7 @@ export default function usePlayerController({ setTracks }) {
   }) => {
     const { tracks, reserveIds } = readyReserve ?? await selectLocalWaveTracks(session, {
       current: restart ? null : current,
+      probes: restart ? waveSearch.probes : [],
       future, history: previous, exclude: restart ? exclude : [...exclude, ...removedQueueIdsRef.current],
     });
     const manualIds = new Set(future.filter((track) =>
@@ -1701,10 +1713,10 @@ export default function usePlayerController({ setTracks }) {
     for (const [index, track] of tracks.entries()) {
       if (!valid()) return false;
       const trackId = String(getTrackId(track));
-      if (dislikeIdsRef.current.has(trackId)) continue;
+      if (dislikeIdsRef.current.has(trackId) || (restart && waveSearch.probes.includes(trackId))) continue;
       const next = normalizeTrackDto(track);
       if (!next) continue;
-      const result = await tryWaveTrack(next, { offlineOnly: true, startingRequest });
+      const result = await tryWaveTrack(next, { offlineOnly: true, startingRequest, opening: restart });
       if (!valid({ allowIntentChange: true }) || result?.superseded) return false;
       if (result?.error) {
         if (!valid()) return false;
@@ -2096,8 +2108,17 @@ export default function usePlayerController({ setTracks }) {
       const episode = playbackEpisodeRef.current;
       if (episode?.requestId === requestId && result.requestId === requestId) {
         observePlayback(episode, event, result.intent);
+        if (episode.waveOpening && !episode.heard && (result.didStart || episode.play)) {
+          const trace = currentTrackRef.current?.wave_trace;
+          const prepare = canRequestWave() && trace?.source === 'group' && trace.allow_preview !== false;
+          waveSearch.heard(episode, prepare ? (probes, signal) => requestWave(buildWaveQueueUrl(null, {
+            mode: 'start', preview: true, probes, limit: 8, previousTrackId: episode.trackId,
+            excludeIds: [...dislikeIdsRef.current, ...historyRef.current.map(getTrackId), episode.trackId],
+          }), signal) : null);
+        }
         if (result.didFinish) {
           episode.finishRevision = event.intentRevision;
+          if (episode.listenSeconds > 0) waveSearch.finish(episode);
           completePlayback(episode, 'finish');
         } else if (episode.finished === 'finish' && event.nativeEvent === 'intent' &&
           event.nativeIntent === 'play' && event.intentRevision > episode.finishRevision) {
@@ -2126,6 +2147,7 @@ export default function usePlayerController({ setTracks }) {
     );
     return () => {
       mountedRef.current = false;
+      waveSearch.reset();
       queueRequestRef.current?.controller.abort();
       playbackEpisodeRef.current = null;
       currentRequestIdRef.current = null;
@@ -2137,7 +2159,7 @@ export default function usePlayerController({ setTracks }) {
       prevSub?.remove?.();
       defaultPlaybackCoordinator.cancelCurrent('unmount', player);
     };
-  }, [player, invalidateQueueRequest, loadAndPlay]);
+  }, [player, invalidateQueueRequest, loadAndPlay, waveSearch, canRequestWave]);
 
   // Old binaries retain completion presentation, without v1 recovery attribution.
   useEffect(() => {
@@ -2620,13 +2642,20 @@ export default function usePlayerController({ setTracks }) {
         const controller = new AbortController();
         const openings = snapshot?.openingIds ?? [];
         const lastPlayed = new Map(played.map((track, index) => [String(getTrackId(track)), index]));
-        const response = requestWave(buildWaveQueueUrl(null, {
+        const probes = waveSearch.probes;
+        const prepared = waveSearch.takePreview(getTrackId(formerTrack));
+        const usePrepared = prepared?.length && !dislikes.has(String(getTrackId(prepared[0]))) &&
+          !dislikeIdsRef.current.has(String(getTrackId(prepared[0])));
+        const response = (usePrepared ? Promise.resolve(prepared) : requestWave(buildWaveQueueUrl(null, {
           limit: 8, mode: 'start', previousTrackId: getTrackId(formerTrack),
+          probes,
           excludeIds: [...dislikes, ...openings, ...played.map(getTrackId)],
-        }), controller.signal).then(data => {
+        }), controller.signal)).then(data => {
           if (!Array.isArray(data)) return [];
+          const grouped = data[0]?.wave_trace?.source === 'group';
           // The server can return recent tracks after exhausting other candidates.
-          return data.filter(track => getTrackId(track) !== null && !dislikes.has(String(getTrackId(track)))).sort((a, b) =>
+          return data.filter(track => getTrackId(track) !== null && !dislikes.has(String(getTrackId(track))) &&
+            !probes.includes(String(getTrackId(track)))).sort((a, b) => grouped ? 0 :
             openings.indexOf(String(getTrackId(a))) - openings.indexOf(String(getTrackId(b))) ||
             (lastPlayed.get(String(getTrackId(a))) ?? -1) - (lastPlayed.get(String(getTrackId(b))) ?? -1))
             .map((track, i) => ({ ...track, wave_trace: { ...track.wave_trace, action: 'start', start_position: i + 1 } }));
@@ -2635,7 +2664,7 @@ export default function usePlayerController({ setTracks }) {
         queueRequestRef.current = request;
         let data;
         try {
-          const readyReserve = await readyReserveBeforeResponse(request, session, played);
+          const readyReserve = await readyReserveBeforeResponse(request, session, played, probes);
           if (!valid()) return;
           if (readyReserve) {
             const started = await advanceLocalWave({
@@ -2663,7 +2692,7 @@ export default function usePlayerController({ setTracks }) {
             track && !dislikeIdsRef.current.has(String(getTrackId(track)))));
           const [first, ...future] = candidates;
           if (first) {
-            const result = await tryWaveTrack(first);
+            const result = await tryWaveTrack(first, { opening: true });
             if (!valid({ allowIntentChange: true }) || result?.superseded) return;
             if (!result?.error) {
               beginWaveSession(session);
@@ -2704,6 +2733,7 @@ export default function usePlayerController({ setTracks }) {
   }, [advanceLocalWave, beginWaveSession, canRequestWave, fetchQueue, tryWaveTrack, refreshFutureWave, saveCurrentWave, setCurrentTrack, setHistory, setUpNextQueue, setWaveMode]);
 
   const dismissPlayer = useCallback(async () => {
+    waveSearch.reset();
     completePlayback(playbackEpisodeRef.current, 'skip');
     playbackEpisodeRef.current = null;
     currentRequestIdRef.current = null;

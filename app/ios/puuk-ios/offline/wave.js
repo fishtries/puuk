@@ -211,9 +211,36 @@ function pickRecommendation(plan, seed, playable, played, history, oldest, artis
   return { key: choices.at(-1), source };
 }
 
+// Download plans contain ranked neighbours, not the full audio vectors.
+// Use the closest rank across all heard openings as a soft similarity signal.
+function localOpening(plan, choices, probes) {
+  if (!plan?.groups?.length) return null;
+  const closeness = new Map();
+  for (const probe of probes) {
+    const nearby = plan.next[probe] ?? [];
+    nearby.forEach((key, rank) => {
+      closeness.set(key, Math.max(closeness.get(key) ?? 0, 1 - rank / nearby.length));
+    });
+  }
+  let best = Infinity;
+  let pick = null;
+  for (const [members, weight] of plan.groups) {
+    const eligible = members.filter(key => choices.has(key));
+    if (!eligible.length) continue;
+    const key = eligible.reduce((a, b) => (closeness.get(a) ?? 0) <= (closeness.get(b) ?? 0) ? a : b);
+    const novelty = Math.exp(-8 * (closeness.get(key) ?? 0) ** 2);
+    const cost = -Math.log(1 - Math.random()) / (weight * novelty);
+    if (cost < best) {
+      best = cost;
+      pick = { key, source: 'local_start' };
+    }
+  }
+  return pick;
+}
+
 export async function selectLocalWaveTracks(
   session,
-  { current, future = [], history = [], exclude = [] },
+  { current, future = [], history = [], exclude = [], probes = [] },
 ) {
   const [library, ratings, retained, snapshot, plan] = await Promise.all([
     listPlayableTracks(session),
@@ -224,7 +251,7 @@ export async function selectLocalWaveTracks(
   ]);
   if (!isOfflineSessionCurrent(session)) return { tracks: [], reserveIds: new Set() };
   const reserveIds = new Set([...retained, ...(snapshot?.reserve || []).map(id)]);
-  const excluded = new Set([...exclude.map(id), id(current), ...ratings.dislikes, ...(plan?.blocked || [])]);
+  const excluded = new Set([...exclude.map(id), ...probes, id(current), ...ratings.dislikes, ...(plan?.blocked || [])]);
   const playable = new Map(
     library.filter((track) => !excluded.has(id(track))).map((track) => [id(track), track]),
   );
@@ -256,8 +283,9 @@ export async function selectLocalWaveTracks(
       available = available.filter(item => item.lastPlayed === oldestPlay);
     }
     const choices = available === remaining ? playable : new Map(available.map(item => [id(item.track), item.track]));
-    const proposal = pickRecommendation(plan, seed, choices, lastPlayed, history,
-      available[0].lastPlayed, artist, ratings.favorites, !seed || (tracks.length > 0 && tracks.length % 4 === 0));
+    const proposal = (!seed && localOpening(plan, choices, probes)) ||
+      pickRecommendation(plan, seed, choices, lastPlayed, history,
+        available[0].lastPlayed, artist, ratings.favorites, !seed || (tracks.length > 0 && tracks.length % 4 === 0));
     let pick = proposal ? available.find(item => id(item.track) === proposal.key) : available[0];
     if (!proposal && artist && artist === pick.artist) {
       pick = available.find(item => item.lastPlayed === pick.lastPlayed && item.artist && item.artist !== artist) ?? pick;

@@ -242,6 +242,17 @@ test('keeps immutable playback payloads and original occurrence across response 
   ).toThrow('Invalid');
 });
 
+test('a Wave restart keeps its search and opening markers through offline replay', async () => {
+  await instance().recordOutcome(alice, {
+    ...outcome, outcome: 'skip', waveSearchId: 'search-1', waveOpening: true, waveRestarted: true,
+  });
+  await instance().drain(alice);
+  expect(authFetch.mock.calls[0][1].body).toMatchObject({
+    wave_search_id: 'search-1', wave_opening: true, wave_restarted: true,
+    context: 'wave', event_type: 'skip', event_id: 'play-1',
+  });
+});
+
 test('honors Retry-After for feedback only and drains past a deleted track', async () => {
   const outbox = instance();
   await outbox.recordOutcome(alice, outcome);

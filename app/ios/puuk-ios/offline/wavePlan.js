@@ -37,6 +37,7 @@ export async function refreshWavePlan(session, signal, force = false) {
   if (!force && cached?.inventory === inventory && Date.now() - cached.updated < freshness) return;
 
   const ranked = [];
+  const groups = [];
   const next = Object.create(null);
   const blocked = [];
   for (let offset = 0; offset < ids.length; offset += batchSize) {
@@ -58,12 +59,17 @@ export async function refreshWavePlan(session, signal, force = false) {
         throw new Error('Invalid Wave neighbors');
       next[id] = neighbors;
     }
+    for (const [members, weight] of plan.groups ?? []) {
+      if (!Array.isArray(members) || !members.every(key => allowed.has(key)) ||
+          !Number.isFinite(weight) || weight <= 0) throw new Error('Invalid Wave group');
+      groups.push([members, weight]);
+    }
     ranked.push(...plan.starts);
     blocked.push(...plan.blocked);
   }
   const starts = ranked.sort((a, b) => b[1] - a[1]).map(entry => entry[0]);
   db.runSync('INSERT OR REPLACE INTO offline_wave_plan VALUES (?,?,?,?)',
-    owner, inventory, Date.now(), JSON.stringify({ starts, next, blocked }));
+    owner, inventory, Date.now(), JSON.stringify({ starts, next, blocked, ...(groups.length && { groups }) }));
 }
 
 export function startWavePlanSync() {

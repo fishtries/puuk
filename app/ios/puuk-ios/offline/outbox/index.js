@@ -213,6 +213,11 @@ export function createOfflineOutbox({
             event_id: play.playbackId,
             track_id: play.trackId,
             event_type: play.outcome,
+            ...(play.waveSearchId && {
+              wave_search_id: play.waveSearchId,
+              wave_opening: Boolean(play.waveOpening),
+              wave_restarted: Boolean(play.waveRestarted),
+            }),
             listen_duration_ms: play.listenDurationMs,
             track_duration_ms: play.trackDurationMs,
             client: 'ios',
