@@ -9,6 +9,9 @@ import { readOfflineWaveStatus, readWaveQueue, saveWaveQueue, selectLocalWaveTra
 import { listRetentionReasons, reconcileRetention, setRetentionReason } from '../collections';
 import { setLocalRating } from '../outbox/runtime';
 import { offlineDatabase } from '../storage';
+import { startOfflineArtwork, getOfflineCoverUri } from '../artwork';
+import { startLyricsSync, readSelectedLyrics } from '../lyrics';
+import { parseLyricsResult } from '../lyrics/provider';
 import { localGenreCatalog, localGenrePage, saveGenreProjection } from '../genreMixes';
 import { fetch as downloadFetch } from 'expo/fetch';
 import { mediaDelivery } from '../../shared/api/media';
@@ -100,6 +103,7 @@ jest.mock('expo-file-system', () => {
       create() {
         mockFiles.set(this.uri, 0);
       }
+      writeSync(data) { mockFiles.set(this.uri, data.byteLength); }
       open() {
         return {
           close() {},
@@ -875,6 +879,92 @@ async function publishTrack(session, dto, bytes = 512, reason) {
     receipt: { status: 200, stagingPath: transfer.stagingPath, bytes, sha256: version },
   });
 }
+
+test('reconnect repairs previously published Wave audio, then a cold offline start reads the cover and timed lyrics', async () => {
+  const api = require('../../shared/api/api');
+  const network = require('../../utils/networkPolicy');
+  const user = { origin: 'https://repair.test', userId: '10' };
+  const session = await login('repair', user);
+  const song = { id: '81b947ab-8313-416c-8cdb-14528b303043', title: 'Cached' };
+  const other = { id: '31b947ab-8313-416c-8cdb-14528b303043', title: 'No lyrics' };
+  await publishTrack(session, song);
+  await publishTrack(session, other);
+  await saveWaveQueue(session, { current: { id: 'past' }, history: [], future: [other, song] });
+  const url = user.origin + '/api/cover/' + song.id;
+  let online = false;
+  const listeners = new Set();
+  const get = jest.spyOn(network, 'getCurrentNetworkPolicy').mockImplementation(() => ({ isConnected: online }));
+  const subscribe = jest.spyOn(network, 'subscribeNetworkPolicy').mockImplementation(fn => {
+    listeners.add(fn);
+    return () => listeners.delete(fn);
+  });
+  const fetch = jest.spyOn(api, 'authFetch').mockImplementation(async path => {
+    if (path.includes('/cover/')) return {
+      ok: true, headers: { get: name => name === 'content-type' ? 'image/jpeg' : null },
+      arrayBuffer: async () => new Uint8Array([255, 216, 255, 217]).buffer,
+    };
+    return { ok: true, json: async () => path.endsWith('/lyrics')
+      ? path.includes(song.id) ? { syncedLyrics: '[00:01.25]Hello' } : { lyricsStatus: 'empty' }
+      : { content_version: version } };
+  });
+  const artwork = startOfflineArtwork();
+  const lyrics = startLyricsSync();
+  try {
+    await new Promise(resolve => setImmediate(resolve));
+    expect(fetch).not.toHaveBeenCalled();
+    online = true;
+    listeners.forEach(fn => fn(get()));
+    await new Promise(resolve => setImmediate(resolve));
+    expect(getOfflineCoverUri(url)).toMatch(/^file:.*covers.*jpg$/);
+    online = false;
+    listeners.forEach(fn => fn(get()));
+    closeOfflineSession();
+    mockReopenDatabase();
+    const restored = await login('repair', user, 2);
+    fetch.mockClear();
+    const { tracks } = await selectLocalWaveTracks(restored, {});
+    expect(tracks[0].id).toBe(song.id);
+    expect(getOfflineCoverUri(url)).toMatch(/^file:.*covers.*jpg$/);
+    const result = await readSelectedLyrics(restored, song.id, version);
+    expect(parseLyricsResult(result, song.id).lines[0]).toMatchObject({ time: 1.25, text: 'Hello' });
+    expect((await readSelectedLyrics(restored, other.id)).state).toBe('unknown');
+    expect(fetch).not.toHaveBeenCalled();
+    await login('different', { ...user, userId: '11' });
+    expect(getOfflineCoverUri(url)).toBeNull();
+  } finally {
+    artwork(); lyrics();
+    fetch.mockRestore(); get.mockRestore(); subscribe.mockRestore();
+  }
+});
+
+test('the last synced recommendations lead the offline queue before the neighbour plan arrives', async () => {
+  const session = await login('ranked', { ...owner, userId: 'ranked' });
+  const [a, b, c, library] = ['a', 'b', 'c', 'library'].map(id => ({ id, artist: id }));
+  for (const song of [library, a, b, c]) await publishTrack(session, song);
+  await saveWaveQueue(session, { current: { id: 'last' }, future: [b, c, a], history: [] });
+  const { tracks } = await selectLocalWaveTracks(session, {});
+  expect(tracks.map(track => track.id)).toEqual(['b', 'c', 'a', 'library']);
+});
+
+test('Wave checks a bounded batch of files and fills holes from the remaining ranking', async () => {
+  const session = await login('fast-start', { ...owner, userId: 'batch' });
+  const songs = Array.from({ length: 40 }, (_, i) => ({ id: 'song-' + i }));
+  for (const song of songs) await publishTrack(session, song);
+  await new Promise(resolve => setImmediate(resolve));
+  const missing = await acquirePlayable(session, songs[0].id);
+  missing.release();
+  mockFiles.delete(missing.uri);
+  const reads = jest.spyOn(File.prototype, 'exists', 'get');
+  try {
+    const { tracks } = await selectLocalWaveTracks(session, { current: { id: 'previous' }, future: songs.slice(0, 12) });
+    expect(tracks).toHaveLength(12);
+    expect(tracks[0].id).toBe(songs[1].id);
+    expect(tracks.some(item => item.id === songs[0].id)).toBe(false);
+    expect(reads.mock.calls.length).toBeLessThan(songs.length);
+  } finally {
+    reads.mockRestore();
+  }
+});
 
 test('removing a retained track and undoing offline restores the same bytes across collections', async () => {
   const session = await login('remove-download');

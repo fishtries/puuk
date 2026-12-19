@@ -12,6 +12,7 @@ import { recordPlayStart } from '../../shared/api/artists';
 import { resolveLockScreenCover } from '../../shared/media/CoverImage';
 import { recordOutcome, recordStarted } from '../../offline/outbox/runtime';
 import { createOfflineId } from '../../offline/session';
+import { selectLocalWaveTracks } from '../../offline/wave';
 import { updateSetting } from '../../shared/storage/settings';
 
 const mockSession = { owner: { userId: 1, origin: 'https://puuk.app' }, activationId: 'a', generation: 1 };
@@ -73,6 +74,7 @@ jest.mock('../../utils/playbackCoordinator', () => {
 });
 jest.mock('../../utils/networkPolicy', () => ({
   getCurrentNetworkPolicy: () => mockCurrentNetworkPolicy,
+  getNetworkPolicy: async () => mockCurrentNetworkPolicy,
   subscribeNetworkPolicy: () => () => {},
 }));
 jest.mock('expo-audio', () => ({
@@ -254,6 +256,7 @@ describe('usePlayerController with accepted real coordinator', () => {
     mockAuthListeners.clear();
     mockActiveSession = mockSession;
     mockAcquirePlayable.mockResolvedValue(null);
+    selectLocalWaveTracks.mockReset().mockResolvedValue({ tracks: [], reserveIds: new Set() });
     let playId = 0;
     createOfflineId.mockImplementation(() => `play-${++playId}`);
     getAuthHeaders.mockResolvedValue({ Authorization: 'Bearer synthetic' });
@@ -301,6 +304,45 @@ describe('usePlayerController with accepted real coordinator', () => {
     jest.useRealTimers();
   });
 
+  test.each(['ticket', 'buffering', 'next'])('Wave switches to verified audio when remote %s never starts', async phase => {
+    authFetch.mockResolvedValueOnce({ ok: true, json: async () => [track('A'), track('B'), track('C')] });
+    selectLocalWaveTracks.mockResolvedValue({ tracks: [track('C')], reserveIds: new Set(['C']) });
+    mockAcquirePlayable.mockImplementation(async (_session, id) =>
+      id === 'C' ? { uri: 'file:///C', release() {} } : null,
+    );
+    if (phase === 'ticket') mockCoordinator.resolveMedia = () => new Promise(() => {});
+    let start;
+    await act(async () => { start = controller.startWave(); await flush(); });
+    expect(controller.currentTrack.id).toBe('A');
+    if (phase === 'next') {
+      await progress(1);
+      await act(async () => { await controller.fetchNextTrack(); await flush(); });
+      expect(controller.currentTrack.id).toBe('B');
+    }
+    await advance(650);
+    await start;
+    expect(controller.currentTrack.id).toBe('C');
+    expect(controller.currentPlayback.source).toBe('local');
+    expect(recordOutcome).not.toHaveBeenCalled();
+    await advance(5000);
+    expect(controller.currentTrack.id).toBe('C');
+  });
+
+  test('a late reserve lookup cannot replace remote playback that has started', async () => {
+    authFetch.mockResolvedValueOnce({ ok: true, json: async () => [track('A'), track('B')] });
+    await act(async () => { await controller.startWave(); await flush(); });
+    let finish;
+    selectLocalWaveTracks.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    await advance(650);
+    await progress(1);
+    await act(async () => {
+      finish({ tracks: [track('B')], reserveIds: new Set(['B']) });
+      await flush();
+    });
+    expect(controller.currentTrack.id).toBe('A');
+    expect(mockPlayer.replaceWithAttempt).toHaveBeenCalledTimes(1);
+  });
+
   test('Wave tries recovery once and keeps the track selected if it fails', async () => {
     authFetch.mockResolvedValueOnce({ ok: true, json: async () => [track('A'), track('B')] });
     await act(async () => { await controller.startWave(); await flush(); });
@@ -334,9 +376,8 @@ describe('usePlayerController with accepted real coordinator', () => {
   });
 
   test('terminal Wave fallback keeps the confirmed start and closes the failed listening episode without an outcome', async () => {
-    const { selectLocalWaveTracks } = require('../../offline/wave');
     authFetch.mockResolvedValueOnce({ ok: true, json: async () => [track('A')] });
-    selectLocalWaveTracks.mockResolvedValueOnce({ tracks: [track('B')], reserveIds: new Set(['B']) });
+    selectLocalWaveTracks.mockResolvedValue({ tracks: [track('B')], reserveIds: new Set(['B']) });
     mockAcquirePlayable.mockImplementation(async (_session, id) =>
       id === 'B' ? { uri: 'file:///B', release() {} } : null,
     );

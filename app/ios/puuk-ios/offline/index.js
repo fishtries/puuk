@@ -341,14 +341,29 @@ export async function readPlayableIds(session, trackIds) {
   return isOfflineSessionCurrent(session) ? ready : new Set();
 }
 
+function indexedMedia(db, owner) {
+  return db.getAllAsync(
+    `SELECT m.* FROM media m JOIN track_version v ON v.owner=m.owner AND
+     v.track_id=m.track_id AND v.desired_version=m.version WHERE m.owner=?
+     AND NOT EXISTS (SELECT 1 FROM download_exclusion e WHERE e.owner=m.owner AND e.track_id=m.track_id)
+     ORDER BY m.verified_at DESC, m.track_id`, owner,
+  );
+}
+
+const mediaTrack = row => (row.track && JSON.parse(row.track)) || { id: row.track_id };
+
+// Rank the published rows first. Wave verifies only the proposed queue against
+// the filesystem, then acquirePlayable checks the selected file again at play.
+export function listIndexedTracks(session) {
+  return useIndex(session, [], async (db, owner) => {
+    const rows = await indexedMedia(db, owner);
+    return isOfflineSessionCurrent(session) ? rows.map(mediaTrack) : [];
+  });
+}
+
 export function listPlayableTracks(session) {
   return useIndex(session, [], async (db, owner) => {
-    const rows = await db.getAllAsync(
-      `SELECT m.* FROM media m JOIN track_version v ON v.owner=m.owner AND
-       v.track_id=m.track_id AND v.desired_version=m.version WHERE m.owner=?
-       AND NOT EXISTS (SELECT 1 FROM download_exclusion e WHERE e.owner=m.owner AND e.track_id=m.track_id)
-       ORDER BY m.verified_at DESC, m.track_id`, owner,
-    );
+    const rows = await indexedMedia(db, owner);
     const tracks = [];
     let sliceStart = Date.now();
     for (const row of rows) {
@@ -358,7 +373,7 @@ export function listPlayableTracks(session) {
       }
       if (!isOfflineSessionCurrent(session)) return [];
       if (matchesFile(offlineFile(row.path), row.bytes)) {
-        tracks.push(row.track ? JSON.parse(row.track) : { id: row.track_id });
+        tracks.push(mediaTrack(row));
       } else if (db.getFirstSync('SELECT 1 FROM media WHERE path=?', row.path)) {
         // A publication or cleanup may have replaced this row since the snapshot.
         removeMissing(db, session, row);

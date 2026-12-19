@@ -1333,6 +1333,32 @@ describe('usePlayerController', () => {
     });
     afterEach(() => jest.useRealTimers());
 
+    test('failed requests keep the next skips local and retry during playback without a network event', async () => {
+      authFetch.mockRejectedValueOnce(new Error('server unreachable'));
+      selectLocalWaveTracks.mockResolvedValue({
+        tracks: ['a', 'b', 'c', 'd'].map(id => ({ id })), reserveIds: new Set(['a', 'b', 'c', 'd']),
+      });
+      await act(async () => controller.startWave());
+      expect(controller.currentTrack.id).toBe('a');
+      await act(async () => controller.fetchNextTrack());
+      expect(controller.currentTrack.id).toBe('b');
+      expect(selectLocalWaveTracks).toHaveBeenCalledTimes(1);
+      expect(queueIds()).toEqual(['c', 'd']);
+      authFetch.mockResolvedValue({ ok: true, json: async () => [{ id: 'fresh', duration: 3600 }] });
+      await act(async () => jest.advanceTimersByTimeAsync(30001));
+      expect(controller.currentTrack.id).toBe('b');
+      expect(queueIds()).toEqual(['fresh']);
+      expect(defaultPlaybackCoordinator.play).toHaveBeenCalledTimes(2);
+    });
+
+    test('a slow connection starts from disk without waiting for a timer', async () => {
+      defaultPlaybackCoordinator.getState.mockReturnValueOnce({ networkStatus: 'slow' });
+      await act(async () => controller.startWave());
+      expect(controller.currentTrack.id).toBe('ready');
+      expect(defaultPlaybackCoordinator.play.mock.lastCall[2]).toMatchObject({ offlineOnly: true });
+      expect(authFetch.mock.calls.some(([url]) => url.includes('current_track_id=ready'))).toBe(true);
+    });
+
     test('a restart after a reserve win remembers the audible reserve, not the late reply', async () => {
       let start;
       await act(async () => { start = controller.startWave(); });
@@ -1350,9 +1376,8 @@ describe('usePlayerController', () => {
     test.each(['play', 'switch'])('slow recommendations arrive after local playback (%s)', async action => {
       let start;
       await act(async () => { start = controller.startWave(); });
-      await act(async () => jest.advanceTimersByTimeAsync(399));
-      expect(defaultPlaybackCoordinator.play).not.toHaveBeenCalled();
-      await act(async () => jest.advanceTimersByTimeAsync(1));
+      expect(selectLocalWaveTracks).toHaveBeenCalledTimes(1);
+      await act(async () => jest.advanceTimersByTimeAsync(120));
       await start;
       expect(selectLocalWaveTracks).toHaveBeenCalledWith(mockSession, { history: [{ id: 'recent' }] });
       expect(controller.currentTrack.id).toBe('ready');
@@ -1383,7 +1408,7 @@ describe('usePlayerController', () => {
       await act(async () => { start = controller.startWave(); });
       if (scenario !== 'fast network') await act(async () => jest.advanceTimersByTimeAsync(450));
       await act(async () => { reply(); await start; });
-      if (scenario === 'fast network') expect(selectLocalWaveTracks).not.toHaveBeenCalled();
+      expect(selectLocalWaveTracks).toHaveBeenCalledTimes(1);
       expect(controller.currentTrack.id).toBe('ready');
       expect(queueIds()).toEqual(['fresh']);
       expect(defaultPlaybackCoordinator.play.mock.lastCall[2].offlineOnly).toBeUndefined();
@@ -1469,6 +1494,27 @@ describe('usePlayerController', () => {
     await act(async () => controller.fetchNextTrack({ finished: true }));
     expect(controller.currentTrack.id).toBe('new-after-drain');
     expect(defaultPlaybackCoordinator.play.mock.lastCall[2]).not.toHaveProperty('offlineOnly');
+  });
+
+  test('disconnect prepares a verified continuation before Next and keeps the current track playing', async () => {
+    authFetch.mockResolvedValue({ ok: true, json: async () => [
+      { id: 'heard' }, { id: 'remote', duration: 3600 }, { id: 'local' },
+    ] });
+    await act(async () => controller.startWave());
+    selectLocalWaveTracks.mockClear().mockResolvedValue({
+      tracks: [{ id: 'local', coverArt: '/api/cover/local?v=7' }, { id: 'similar' }, { id: 'next' }],
+      reserveIds: new Set(['local']),
+    });
+    getNetworkStateAsync.mockResolvedValue({ isConnected: false, type: 'NONE' });
+    await act(async () => getNetworkPolicy());
+    expect(controller.currentTrack.id).toBe('heard');
+    expect(defaultPlaybackCoordinator.play).toHaveBeenCalledTimes(1);
+    expect(queueIds()).toEqual(['local', 'similar', 'next']);
+    expect(saveWaveQueue.mock.lastCall[2].updateReserve).toBe(false);
+    await act(async () => controller.fetchNextTrack({ finished: true }));
+    expect(selectLocalWaveTracks).toHaveBeenCalledTimes(1);
+    expect(defaultPlaybackCoordinator.play.mock.lastCall[2].offlineOnly).toBe(true);
+    expect(controller.currentTrack.coverArt).toBe('https://puuk.app/api/cover/local');
   });
 
   test('network reachability cannot refresh Wave before S4 drain and never replaces the current source', async () => {

@@ -5,7 +5,7 @@ import {
   cleanupUnretainedMedia,
   displayTrack,
   listDownloadJobs,
-  listPlayableTracks,
+  listIndexedTracks,
   readPlayableIds,
 } from './index';
 import {
@@ -20,6 +20,7 @@ import {
 } from './downloads/runtime';
 import { getLocalDislikeIds, getLocalRatingIds } from './outbox/runtime';
 import { offlineDatabase } from './storage';
+import { offlineCoverFile } from './artworkFiles';
 import {
   getOfflineSession,
   isOfflineSessionCurrent,
@@ -238,19 +239,51 @@ function localOpening(plan, choices, probes) {
   return pick;
 }
 
+// Prefer a complete opening among equally fresh choices. Missing artwork or
+// lyrics must never disqualify an otherwise playable download.
+async function preparedOpening(session, preferred, choices) {
+  const db = await offlineDatabase();
+  if (!isOfflineSessionCurrent(session)) return preferred;
+  const owner = ownerKey(session.owner);
+  const candidates = [...new Set([preferred, ...choices.slice(0, LOCAL_WAVE_BATCH_SIZE)])];
+  const ready = new Set(db.getAllSync(
+    `SELECT l.track_id FROM lyrics l JOIN track_version v USING (owner, track_id)
+     WHERE l.owner=? AND l.version=v.desired_version AND l.track_id IN (${candidates.map(() => '?').join(',')})
+       AND CASE WHEN json_valid(l.result) THEN json_extract(l.result,'$.state')='ready' ELSE 0 END`,
+    owner, ...candidates.map(item => id(item.track)),
+  ).map(row => row.track_id));
+  let best = preferred;
+  let score = -1;
+  for (const item of candidates) {
+    const key = id(item.track);
+    let value = Number(ready.has(key));
+    try {
+      const cover = offlineCoverFile(session.owner, key);
+      if (cover.exists && cover.size > 0) value++;
+    } catch { /* A cover is optional. */ }
+    if (value > score) {
+      best = item;
+      score = value;
+      if (score === 2) break;
+    }
+  }
+  return best;
+}
+
 export async function selectLocalWaveTracks(
   session,
   { current, future = [], history = [], exclude = [], probes = [] },
 ) {
   const [library, ratings, retained, snapshot, plan] = await Promise.all([
-    listPlayableTracks(session),
+    listIndexedTracks(session),
     getLocalRatingIds(session),
     listReasonTracks(session, WAVE_REASON),
     readWaveQueue(session),
     readWavePlan(session),
   ]);
   if (!isOfflineSessionCurrent(session)) return { tracks: [], reserveIds: new Set() };
-  const reserveIds = new Set([...retained, ...(snapshot?.reserve || []).map(id)]);
+  const positions = new Map((snapshot?.reserve ?? []).map((track, index) => [id(track), index]));
+  const reserveIds = new Set([...retained, ...positions.keys()]);
   const excluded = new Set([...exclude.map(id), ...probes, id(current), ...ratings.dislikes, ...(plan?.blocked || [])]);
   const playable = new Map(
     library.filter((track) => !excluded.has(id(track))).map((track) => [id(track), track]),
@@ -261,11 +294,14 @@ export async function selectLocalWaveTracks(
     track,
     artist: artistKey(track),
     lastPlayed: lastPlayed.get(key) ?? -1,
-    priority: Number(reserveIds.has(key)) + Number(ratings.favorites.has(key)),
+    // If the neighbour plan hasn't synced yet, follow the server's saved
+    // Wave ahead of older reserve entries and the general library.
+    position: positions.get(key) ?? queueLimit,
+    priority: 2 * Number(reserveIds.has(key)) + Number(ratings.favorites.has(key)),
     tieBreaker: Math.random(),
   }));
   remaining.sort((a, b) => a.lastPlayed - b.lastPlayed ||
-    b.priority - a.priority || a.tieBreaker - b.tieBreaker);
+    a.position - b.position || b.priority - a.priority || a.tieBreaker - b.tieBreaker);
   let artist = artistKey(tracks.at(-1) ?? current ?? history.at(-1));
   const action = current ? 'local_continue' : 'local_start';
   while (tracks.length < LOCAL_WAVE_BATCH_SIZE && remaining.length) {
@@ -290,16 +326,33 @@ export async function selectLocalWaveTracks(
     if (!proposal && artist && artist === pick.artist) {
       pick = available.find(item => item.lastPlayed === pick.lastPlayed && item.artist && item.artist !== artist) ?? pick;
     }
+    if (!seed && available.length > 1) {
+      // Keep the choice within the personal plan or saved Wave reserve.
+      const recommended = new Set([...(plan?.starts ?? []), ...reserveIds]);
+      const alternatives = available.filter(item => recommended.has(id(item.track)));
+      pick = await preparedOpening(session, pick, alternatives.length ? alternatives : available);
+    }
     remaining.splice(remaining.indexOf(pick), 1);
     playable.delete(id(pick.track));
     tracks.push({ ...pick.track, wave_trace: {
-      action, source: proposal?.source ?? 'local_library',
+      action, source: proposal?.key === id(pick.track) ? proposal.source : 'local_library',
       ...(proposal?.source === 'local_neighbors' ? { anchor_id: id(seed), anchor_title: seed.title } : {}),
     } });
     artist = pick.artist;
   }
-  const fallback = remaining.map(({ track }) => ({ ...track, wave_trace: { action, source: 'local_library' } }));
-  return { tracks: [...tracks, ...fallback], reserveIds };
+  const ready = await readPlayableIds(session, tracks.map(id));
+  const verified = tracks.filter(track => ready.has(id(track)));
+  // Continue down the ranking if files have disappeared since publication.
+  for (let start = 0; verified.length < LOCAL_WAVE_BATCH_SIZE && start < remaining.length; start += LOCAL_WAVE_BATCH_SIZE) {
+    const batch = remaining.slice(start, start + LOCAL_WAVE_BATCH_SIZE);
+    const available = await readPlayableIds(session, batch.map(item => id(item.track)));
+    for (const { track } of batch) {
+      if (available.has(id(track))) verified.push({ ...track, wave_trace: { action, source: 'local_library' } });
+      if (verified.length === LOCAL_WAVE_BATCH_SIZE) break;
+    }
+    if (!isOfflineSessionCurrent(session)) break;
+  }
+  return isOfflineSessionCurrent(session) ? { tracks: verified, reserveIds } : { tracks: [], reserveIds: new Set() };
 }
 
 export async function readOfflineWaveStatus(session = getOfflineSession(), storageBudget) {
