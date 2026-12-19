@@ -61,7 +61,7 @@ function requestKey(session, trackId, version, authGeneration, persisted) {
 
 export function createLyricsProvider({
   readMediaKey, readLyrics, saveLyricsResult, isOfflineSessionCurrent,
-  fetchLyrics, fetchContentVersion, getAuthGeneration,
+  fetchLyrics, fetchContentVersion, getAuthGeneration, isOnline = () => true,
 }) {
   const requests = new Map();
 
@@ -105,7 +105,7 @@ export function createLyricsProvider({
 
   function refreshLyrics(session, mediaKey, { signal } = {}) {
     const { trackId, contentVersion } = mediaKey ?? {};
-    if (!matchesKey(session, mediaKey, trackId) || !isOfflineSessionCurrent(session)) {
+    if (!isOnline() || !matchesKey(session, mediaKey, trackId) || !isOfflineSessionCurrent(session)) {
       return Promise.resolve(UNKNOWN);
     }
     const generation = getAuthGeneration();
@@ -158,6 +158,7 @@ export function createLyricsProvider({
       return current() && latestKey?.contentVersion === mediaKey.contentVersion ? result : UNKNOWN;
     }
 
+    if (!isOnline()) return UNKNOWN;
     const key = requestKey(session, trackId, version, generation, false);
     const result = await shareRequest(key, signal, async requestSignal => {
       if (requestSignal.aborted || !current()) return UNKNOWN;

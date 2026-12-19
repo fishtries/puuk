@@ -1,0 +1,178 @@
+import { AppState } from 'react-native';
+import { getCurrentNetworkPolicy, subscribeNetworkPolicy } from '../utils/networkPolicy';
+import { addSettingsListener, getSettings } from '../shared/storage/settings';
+import { offlineDatabase } from './storage';
+import { getOfflineSession, isOfflineSessionCurrent, ownerKey, subscribeOfflineIndex } from './session';
+
+const batchSize = 50;
+
+// Each asset type has its own single request slot. A slow lyrics lookup must
+// not delay cover downloads or audio. New publications jump ahead of repairs.
+export function createMediaSync({ getSession, isCurrent, listUnknown, refresh, subscribeIndex,
+  subscribeNetwork, getNetwork, subscribeAppState }) {
+  return function start() {
+    let stopped = false;
+    let online = getNetwork()?.isConnected !== false;
+    let active = true;
+    let controller = new AbortController();
+    let busy = false;
+    let scanning = false;
+    let cursor = '';
+    let timer;
+    let retryTimer;
+    let retry = false;
+    let retried = false;
+    let inFlight;
+    const publications = new Map();
+    const identity = key => JSON.stringify([key.trackId, key.contentVersion]);
+
+    function reset() {
+      clearTimeout(timer);
+      clearTimeout(retryTimer);
+      controller.abort();
+      controller = new AbortController();
+      publications.clear();
+      inFlight = null;
+      scanning = false;
+      retry = retried = false;
+    }
+
+    async function run() {
+      if (busy || stopped || !active || !online) return;
+      const session = getSession();
+      if (!session || !isCurrent(session)) return;
+      const { signal } = controller;
+      const current = () => !signal.aborted && isCurrent(session);
+      busy = true;
+      const seen = new Set();
+      let rows = [];
+      try {
+        while (current() && seen.size < batchSize) {
+          let key;
+          const fromScan = !publications.size;
+          if (!fromScan) {
+            const [id, publication] = publications.entries().next().value;
+            publications.delete(id);
+            key = publication;
+          } else {
+            if (!rows.length) {
+              if (!scanning) break;
+              const limit = Math.min(20, batchSize - seen.size);
+              rows = await listUnknown(session, cursor, limit);
+              if (!current()) return;
+              if (rows.length < limit) scanning = false;
+              if (!rows.length) { cursor = ''; break; }
+              if (publications.size) continue;
+            }
+            key = rows.shift();
+          }
+          const id = identity(key);
+          if (seen.has(id)) {
+            if (fromScan) cursor = key.cursor ?? key.trackId;
+            continue;
+          }
+          seen.add(id);
+          inFlight = id;
+          try {
+            const result = await refresh(session, key, { signal });
+            if (current() && result?.state === 'unknown') retry = true;
+          } catch {
+            if (current()) retry = true;
+          }
+          if (!current()) return;
+          if (fromScan) cursor = key.cursor ?? key.trackId;
+          inFlight = null;
+        }
+        if (rows.length) scanning = true;
+        if (!scanning) cursor = '';
+      } catch {
+        if (current()) { scanning = false; retry = true; }
+      } finally {
+        busy = false;
+        if (current()) {
+          clearTimeout(timer);
+          if (publications.size || scanning) timer = setTimeout(run, 1000);
+          else if (retry && !retried) {
+            retried = true;
+            retryTimer = setTimeout(scan, 60000);
+          }
+        } else if (!stopped && (scanning || publications.size)) void run();
+      }
+    }
+
+    function scan() {
+      scanning = true;
+      void run();
+    }
+    const unsubscribeIndex = subscribeIndex(event => {
+      if (event.type === 'closed') { reset(); cursor = ''; }
+      if (event.type === 'opened') scan();
+      if (event.type === 'published' && isCurrent(event.session)) {
+        if (!online || !active) { cursor = ''; return; }
+        const id = identity(event.mediaKey);
+        if (id === inFlight || publications.has(id)) return;
+        if (publications.size < batchSize) publications.set(id, event.mediaKey);
+        else { scanning = true; cursor = ''; }
+        void run();
+      }
+    });
+    const unsubscribeNetwork = subscribeNetwork(policy => {
+      const wasOnline = online;
+      online = policy?.isConnected !== false;
+      if (!online) reset();
+      else if (!wasOnline) scan();
+    });
+    const unsubscribeApp = subscribeAppState(state => {
+      active = state === 'active';
+      if (!active) reset();
+      else scan();
+    });
+    scan();
+    return () => { stopped = true; reset(); unsubscribeIndex(); unsubscribeNetwork(); unsubscribeApp(); };
+  };
+}
+
+// Newest downloads first, including those completed by iOS while JS was asleep.
+async function listPublished(session, after, limit, lyrics) {
+  const db = await offlineDatabase();
+  if (!isOfflineSessionCurrent(session)) return [];
+  const rows = await db.getAllAsync(
+    `SELECT m.track_id, m.version, m.verified_at FROM media m
+     JOIN track_version v ON v.owner=m.owner AND v.track_id=m.track_id AND v.desired_version=m.version
+     JOIN activation a ON a.singleton=1 AND a.owner=m.owner AND a.activation_id=?
+     ${lyrics ? 'LEFT JOIN lyrics l ON l.owner=m.owner AND l.track_id=m.track_id AND l.version=m.version' : ''}
+     WHERE m.owner=? AND (m.verified_at, m.track_id) < (?, ?)
+       AND NOT EXISTS (SELECT 1 FROM download_exclusion e WHERE e.owner=m.owner AND e.track_id=m.track_id)
+       ${lyrics ? `AND (l.result IS NULL OR CASE WHEN json_valid(l.result) THEN json_extract(l.result, '$.state') = 'unknown' ELSE 1 END)` : ''}
+     ORDER BY m.verified_at DESC, m.track_id DESC LIMIT ?`,
+    session.activationId, ownerKey(session.owner), after?.time ?? Number.MAX_SAFE_INTEGER, after?.id ?? '', limit,
+  );
+  return isOfflineSessionCurrent(session) ? rows.map(row => ({
+    owner: session.owner, trackId: row.track_id, contentVersion: row.version,
+    cursor: { time: row.verified_at, id: row.track_id },
+  })) : [];
+}
+
+export function startMediaSync(refresh, { lyrics = false } = {}) {
+  const network = () => {
+    const policy = getCurrentNetworkPolicy();
+    return policy?.type === 'cellular' && getSettings().allowCellularDownloads === false
+      ? { isConnected: false } : policy;
+  };
+  return createMediaSync({
+    getSession: getOfflineSession, isCurrent: isOfflineSessionCurrent,
+    listUnknown: (session, after, limit) => listPublished(session, after, limit, lyrics),
+    refresh, subscribeIndex: subscribeOfflineIndex, getNetwork: network,
+    subscribeNetwork: listener => {
+      const unsubscribe = subscribeNetworkPolicy(() => listener(network()));
+      const settings = addSettingsListener(({ key }) => {
+        if (key === 'allowCellularDownloads') listener(network());
+      });
+      return () => { unsubscribe(); settings(); };
+    },
+    subscribeAppState: listener => {
+      const subscription = AppState.addEventListener('change', listener);
+      return () => subscription.remove();
+    },
+  })();
+}

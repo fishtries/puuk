@@ -1,4 +1,4 @@
-import { createLyricsSync } from '../runtime';
+import { createMediaSync } from '../../mediaSync';
 
 const flush = async () => { for (let i = 0; i < 20; i += 1) await Promise.resolve(); };
 
@@ -14,7 +14,7 @@ function setup() {
     local = 'ready';
     return { state: local };
   });
-  const start = createLyricsSync({
+  const start = createMediaSync({
     getSession: () => current, isCurrent: s => s === current,
     listUnknown: jest.fn(async () => local === 'unknown' ? [key] : []), refresh,
     subscribeIndex: fn => { index = fn; return () => {}; },
@@ -54,7 +54,7 @@ test('an unknown track does not prevent other tracks from being prepared on reco
   const keys = ['a', 'b'].map(trackId => ({ owner: session.owner, trackId, contentVersion: 'a'.repeat(64) }));
   let network;
   const refresh = jest.fn(async (s, key) => ({ state: key.trackId === 'a' ? 'unknown' : 'ready' }));
-  const stop = createLyricsSync({
+  const stop = createMediaSync({
     getSession: () => session, isCurrent: s => s === session,
     listUnknown: async (s, after) => keys.filter(key => key.trackId > after), refresh,
     subscribeIndex: () => () => {}, subscribeNetwork: fn => { network = fn; return () => {}; },
@@ -74,7 +74,7 @@ test('publication bursts share one request slot and deduplicate in-flight keys',
     concurrent += 1; peak = Math.max(peak, concurrent);
     return new Promise(done => { resolve = () => { concurrent -= 1; done({ state: 'ready' }); }; });
   });
-  const stop = createLyricsSync({
+  const stop = createMediaSync({
     getSession: () => session, isCurrent: s => s === session, listUnknown: async () => [], refresh,
     subscribeIndex: fn => { index = fn; return () => {}; }, subscribeNetwork: () => () => {},
     getNetwork: () => ({}), subscribeAppState: () => () => {},
@@ -104,7 +104,7 @@ test('publication failure is retried through the provider and remains readable o
     isOfflineSessionCurrent: s => s === session, fetchLyrics,
     fetchContentVersion: async () => key.contentVersion, getAuthGeneration: () => 1,
   });
-  const stop = createLyricsSync({
+  const stop = createMediaSync({
     getSession: () => session, isCurrent: s => s === session,
     listUnknown: async (s, after) => !saved && !after ? [key] : [],
     refresh: provider.refreshLyrics,
@@ -130,7 +130,7 @@ test('bounded scans resume past persistent unknown results on a later reconnect'
   const keys = Array.from({ length: 55 }, (_, i) => ({ owner: session.owner, trackId: String(i).padStart(2, '0'), contentVersion: 'a'.repeat(64) }));
   let network;
   const refresh = jest.fn(async () => ({ state: 'unknown' }));
-  const stop = createLyricsSync({
+  const stop = createMediaSync({
     getSession: () => session, isCurrent: s => s === session,
     listUnknown: async (s, after, limit) => keys.filter(key => key.trackId > after).slice(0, limit), refresh,
     subscribeIndex: () => () => {}, subscribeNetwork: fn => { network = fn; return () => {}; },
@@ -141,4 +141,49 @@ test('bounded scans resume past persistent unknown results on a later reconnect'
   network({ isConnected: false }); network({ isConnected: true }); await flush();
   expect(refresh.mock.calls.slice(50).map(call => call[1].trackId)).toEqual(['50', '51', '52', '53', '54']);
   stop();
+});
+
+test('a new download jumps ahead of the repair backlog and the scan continues without a network event', async () => {
+  jest.useFakeTimers();
+  const session = { owner: { origin: 'server', userId: '1' }, activationId: 'a', generation: 1 };
+  const key = trackId => ({ owner: session.owner, trackId, contentVersion: 'a'.repeat(64) });
+  const backlog = Array.from({ length: 55 }, (_, i) => key(String(i).padStart(2, '0')));
+  let index, release;
+  const refresh = jest.fn(async () => ({ state: 'ready' }))
+    .mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
+  const stop = createMediaSync({
+    getSession: () => session, isCurrent: s => s === session,
+    listUnknown: async (s, after, limit) => backlog.filter(entry => entry.trackId > after).slice(0, limit), refresh,
+    subscribeIndex: fn => { index = fn; return () => {}; }, subscribeNetwork: () => () => {},
+    getNetwork: () => ({ isConnected: true }), subscribeAppState: () => () => {},
+  })();
+  try {
+    await flush();
+    index({ type: 'published', session, mediaKey: key('new') });
+    release({ state: 'ready' });
+    await jest.advanceTimersByTimeAsync(0);
+    expect(refresh.mock.calls.slice(0, 3).map(call => call[1].trackId)).toEqual(['00', 'new', '01']);
+    expect(refresh).toHaveBeenCalledTimes(50);
+    await jest.advanceTimersByTimeAsync(1000);
+    expect(refresh).toHaveBeenCalledTimes(56);
+    expect(refresh.mock.lastCall[1].trackId).toBe('54');
+  } finally {
+    stop();
+    jest.useRealTimers();
+  }
+});
+
+test('a failed repair retries once while online, without a retry loop', async () => {
+  jest.useFakeTimers();
+  const t = setup();
+  t.refresh.mockRejectedValue(new Error('timeout'));
+  const stop = t.start();
+  try {
+    await flush();
+    await jest.advanceTimersByTimeAsync(180000);
+    expect(t.refresh).toHaveBeenCalledTimes(2);
+  } finally {
+    stop();
+    jest.useRealTimers();
+  }
 });

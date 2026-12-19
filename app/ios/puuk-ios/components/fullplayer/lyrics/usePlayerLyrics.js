@@ -36,7 +36,7 @@ export default function usePlayerLyrics(track, playbackMediaKey, enabled = true)
   }, [trackId]);
 
   useEffect(() => subscribeOfflineIndex(event => {
-    if ((event?.type === 'published' || event?.type === 'missing') &&
+    if (['published', 'missing', 'lyrics'].includes(event?.type) &&
         session && isOfflineSessionCurrent(event.session) &&
         String(event.mediaKey?.trackId) === trackId &&
         (!version || event.mediaKey.contentVersion === version)) {
