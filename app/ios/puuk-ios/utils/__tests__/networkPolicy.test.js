@@ -57,6 +57,19 @@ describe('networkPolicy', () => {
     unsubscribe();
   });
 
+  test('a late network snapshot cannot override a newer offline observation', async () => {
+    let resolve;
+    getNetworkStateAsync.mockImplementationOnce(() => new Promise(done => { resolve = done; }));
+    const stale = getNetworkPolicy();
+    getNetworkStateAsync.mockResolvedValueOnce({ isConnected: false, type: 'NONE' });
+    await getNetworkPolicy();
+    resolve({ isConnected: true, type: 'WIFI' });
+    expect(await stale).toMatchObject({ isConnected: false });
+    expect(getCurrentNetworkPolicy().isConnected).toBe(false);
+    getNetworkStateAsync.mockResolvedValueOnce({ isConnected: true, type: 'WIFI' });
+    await getNetworkPolicy();
+  });
+
   test('returns SAFE_NETWORK_POLICY immediately upon module import before any async query', () => {
     jest.isolateModules(() => {
       const {

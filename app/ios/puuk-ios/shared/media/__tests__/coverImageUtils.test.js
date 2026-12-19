@@ -188,6 +188,19 @@ describe('components/CoverImage and utils', () => {
       jest.restoreAllMocks();
     });
 
+    it('uses downloaded Wave artwork immediately with a live token and skips remote prefetch', () => {
+      jest.spyOn(api, 'getCachedAuthHeaders').mockReturnValue({ Authorization: 'Bearer token' });
+      jest.spyOn(artwork, 'getOfflineCoverUri').mockReturnValue('file:///cover.jpg');
+      const load = jest.spyOn(Image, 'getSizeWithHeaders');
+      const uri = '/api/cover/81b947ab-8313-416c-8cdb-14528b303043';
+      let renderer;
+      act(() => { renderer = TestRenderer.create(<CoverImage source={uri} style={playerCoverStyle} />); });
+      expect(renderer.root.findByType(Image).props.source).toEqual({ uri: 'file:///cover.jpg' });
+      prefetchCover(uri);
+      expect(load).not.toHaveBeenCalled();
+      act(() => renderer.unmount());
+    });
+
     it('loads protected covers into the native loader with authorization headers', () => {
       jest.spyOn(api, 'getCachedAuthHeaders').mockReturnValue({ Authorization: 'Bearer token_abc' });
       const load = jest.spyOn(Image, 'getSizeWithHeaders').mockResolvedValue({width: 10, height: 10});

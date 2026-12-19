@@ -54,6 +54,7 @@ export function isPolicyOnline(policy) {
 
 let currentPolicy = SAFE_NETWORK_POLICY; // SAFE baseline before async network detection completes
 let observationStarted = false;
+let revision = 0;
 const listeners = new Set();
 
 /**
@@ -106,11 +107,12 @@ export function getCurrentNetworkPolicy() {
  * @returns {Promise<{ type: string, maxConcurrent: number, lookahead: number }>}
  */
 export async function getNetworkPolicy() {
+  const request = ++revision;
   try {
     const state = await getNetworkStateAsync();
-    return applyPolicy(state);
+    return request === revision ? applyPolicy(state) : currentPolicy;
   } catch {
-    return applyPolicy(null);
+    return request === revision && isPolicyOnline(currentPolicy) ? applyPolicy(null) : currentPolicy;
   }
 }
 
@@ -134,6 +136,7 @@ export function startNetworkObserving() {
   try {
     if (typeof addNetworkStateListener === 'function') {
       addNetworkStateListener((state) => {
+        revision++;
         applyPolicy(state);
       });
     }

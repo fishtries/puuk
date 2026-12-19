@@ -3,6 +3,8 @@ import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import { Image, View, StyleSheet, PixelRatio } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { getOfflineCoverUri } from '../../offline/artwork';
+import { subscribeOfflineIndex } from '../../offline/session';
+import { getCurrentNetworkPolicy, subscribeNetworkPolicy } from '../../utils/networkPolicy';
 import {
   getCachedAuthHeaders,
   authFetch,
@@ -155,12 +157,15 @@ export const prefetchCover = (rawUri, optionsOrLegacyToken = playerCoverOptions,
   const uri = resolveCoverUri(rawUri, optionsOrLegacyToken, legacyOptions);
   if (!uri) return;
   if (isServerCoverUri(uri)) {
+    if (getCurrentNetworkPolicy()?.isConnected === false || getOfflineCoverUri(uri)) return;
     const headers = getCachedAuthHeaders();
     if (headers) Image.getSizeWithHeaders(uri, headers)?.catch(() => {});
   } else {
     Image.prefetch(uri)?.catch(() => {});
   }
 };
+
+const isOffline = () => getCurrentNetworkPolicy()?.isConnected === false;
 
 function CoverImage({
   source,
@@ -233,6 +238,22 @@ function CoverImage({
   const isArtworkPath = Boolean(rawUri && isArtistArtworkUri(rawUri));
   const isArtwork = isArtistContext || isArtworkPath;
 
+  const [coverRevision, setCoverRevision] = useState(0);
+  const offline = React.useSyncExternalStore(subscribeNetworkPolicy, isOffline);
+  useEffect(() => {
+    if (isArtwork || typeof rawUri !== 'string' || !rawUri.includes('/api/cover/')) return;
+    return subscribeOfflineIndex(event => {
+      if (event.type === 'opened' || event.type === 'closed' ||
+          (event.type === 'cover' && rawUri.includes(`/api/cover/${event.trackId}`))) {
+        setCoverRevision(value => value + 1);
+      }
+    });
+  }, [isArtwork, rawUri]);
+
+  useEffect(() => {
+    if (!offline) setHasError(false);
+  }, [offline]);
+
   const prevUriRef = React.useRef(rawUri);
   const prevVersionRef = React.useRef(effectiveVersion);
 
@@ -262,21 +283,21 @@ function CoverImage({
     if (isArtwork && hasError) {
       return { kind: 'placeholder' };
     }
-    const localCover =
-      rawUri && !isArtwork && (hasError || !authHeaders)
-        ? getOfflineCoverUri(rawUri)
-        : null;
     if (typeof source === 'number') {
       return { kind: 'image', imageSource: source };
     }
-    if (localCover) {
-      return { kind: 'image', imageSource: { uri: localCover } };
-    }
-    if (rawUri && !hasError) {
+    if (rawUri) {
       const parsed = parseCoverUri(rawUri);
       if (parsed) {
         const isServer = parsed.origin === serverOrigin;
         if (isServer) {
+          // Offline snapshots reconstruct an unversioned cover URL. A token
+          // may still be present even when the server is unreachable.
+          if (!isArtwork && (offline || hasError || !authHeaders || !parsed.searchParams.has('v'))) {
+            const local = getOfflineCoverUri(parsed.toString());
+            if (local) return { kind: 'image', imageSource: { uri: local } };
+          }
+          if (offline || hasError) return isArtwork ? { kind: 'placeholder' } : { kind: 'image', imageSource: defaultSource };
           if (authHeaders) {
             const resolvedUri = formatParsedCoverUri(parsed, {
               version: effectiveVersion,
@@ -295,6 +316,7 @@ function CoverImage({
           }
           return { kind: 'image', imageSource: defaultSource };
         }
+        if (hasError) return { kind: 'image', imageSource: defaultSource };
         const uri = formatParsedCoverUri(parsed, null);
         if (uri) return { kind: 'image', imageSource: { uri } };
       }
@@ -302,6 +324,8 @@ function CoverImage({
     return { kind: 'image', imageSource: defaultSource };
   }, [
     isDataUri,
+    offline,
+    coverRevision,
     source,
     isArtwork,
     rawUri,

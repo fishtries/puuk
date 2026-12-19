@@ -1,6 +1,9 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { getCurrentNetworkPolicy, subscribeNetworkPolicy } from '../../utils/networkPolicy';
 import { authFetch } from '../api/api';
 import { getTrackId } from '../domain/trackAdapter';
+
+const isOnline = () => getCurrentNetworkPolicy()?.isConnected !== false;
 
 function colorKey(track) {
   const id = getTrackId(track);
@@ -8,6 +11,8 @@ function colorKey(track) {
 }
 
 export default function useTrackCoverColors(current, next, visible) {
+  const online = useSyncExternalStore(subscribeNetworkPolicy, isOnline);
+  const enabled = visible && online;
   const currentKey = colorKey(current);
   const nextKey = colorKey(next);
   const requests = useRef(new Map());
@@ -24,13 +29,13 @@ export default function useTrackCoverColors(current, next, visible) {
   useEffect(() => {
     const wanted = new Set([currentKey, nextKey].filter(Boolean));
     for (const [key, controller] of requests.current) {
-      if (!visible || !wanted.has(key)) {
+      if (!enabled || !wanted.has(key)) {
         controller.abort();
         requests.current.delete(key);
       }
     }
     for (const key of wanted) {
-      if (!visible || colors[key] || requests.current.has(key)) continue;
+      if (!enabled || colors[key] || requests.current.has(key)) continue;
       const controller = new AbortController();
       requests.current.set(key, controller);
       const [id] = JSON.parse(key);
@@ -43,11 +48,11 @@ export default function useTrackCoverColors(current, next, visible) {
         });
     }
     setColors(previous => {
-      const retained = Object.entries(previous).filter(([key, color]) => wanted.has(key) && (visible || color));
+      const retained = Object.entries(previous).filter(([key, color]) => wanted.has(key) && (enabled || color));
       return retained.length === Object.keys(previous).length ? previous : Object.fromEntries(retained);
     });
-  }, [currentKey, nextKey, visible, colors]);
+  }, [currentKey, nextKey, enabled, colors]);
 
-  const currentPending = visible && currentKey !== null && colors[currentKey] === undefined;
+  const currentPending = enabled && currentKey !== null && colors[currentKey] === undefined;
   return [current?.cover_color || colors[currentKey], next?.cover_color || colors[nextKey], currentPending];
 }
