@@ -156,9 +156,17 @@ test('switches live between seamless and floating tabs with and without a mini-p
     await act(async () => jest.advanceTimersByTime(64));
     expect(bar().insets.bottom).toBe(6);
     expect(home()).toMatchObject({ bottomInset: 58, miniPlayerHeight: 98 });
+    const compactIconStyle = StyleSheet.flatten(
+      bar().descriptors[bar().state.routes[bar().state.index].key].options.tabBarIconStyle,
+    );
+    expect(compactIconStyle.marginTop).toBe(0);
     expect(tree.root.findAllByType('BlurView')).toHaveLength(0);
     await act(async () => tree.update(app(null)));
     expect(home()).toMatchObject({ bottomInset: 86, miniPlayerHeight: 0 });
+    const regularIconStyle = StyleSheet.flatten(
+      bar().descriptors[bar().state.routes[bar().state.index].key].options.tabBarIconStyle,
+    );
+    expect(regularIconStyle.marginTop).toBe(4);
   } finally {
     await act(async () => tree?.unmount());
     await updateSetting('tabBarStyle', 'fade');

@@ -510,7 +510,12 @@ const MainTabsScreen = React.memo(function MainTabsScreen({
       tabBarBackground: renderTabBarBackground,
       tabBarInactiveTintColor: '#98989F',
       tabBarLabelStyle: styles.tabBarLabelStyle,
-      tabBarIconStyle: styles.tabBarIconStyle,
+      // The compact bar sits directly above the mini-player. Keep its icon
+      // at the normal baseline instead of carrying the extra spacing used by
+      // the taller, safe-area padded bar.
+      tabBarIconStyle: hasCurrentTrack
+        ? styles.tabBarIconStyleCompact
+        : styles.tabBarIconStyle,
     }),
   }), [native, barHeight, accentColor]);
 
@@ -633,6 +638,9 @@ const styles = StyleSheet.create({
   },
   tabBarIconStyle: {
     marginTop: 4,
+  },
+  tabBarIconStyleCompact: {
+    marginTop: 0,
   },
 });
 
