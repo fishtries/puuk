@@ -35,6 +35,11 @@ import { getSettings, addSettingsListener } from '../shared/storage/settings';
 // One router keeps the selected route and navigation events across style changes.
 function TabNavigator({ native, nativePan, tabBar, safeAreaInsets, ...options }) {
   const { NavigationContent, ...navigationProps } = useNavigationBuilder(TabRouter, options);
+  const nativeGesture = React.useMemo(() => Gesture.Native(), []);
+  const coordinatedPan = React.useMemo(() => {
+    if (!native || !nativePan) return nativePan;
+    return nativePan.simultaneousWithExternalGesture(nativeGesture);
+  }, [native, nativePan, nativeGesture]);
   if (native) {
     // UITabBar lives inside the controller, outside the individual tab scenes.
     // Keep its recognizer on a stable parent so touches still reach UIKit.
@@ -42,9 +47,13 @@ function TabNavigator({ native, nativePan, tabBar, safeAreaInsets, ...options })
     return (
       <NavigationContent>
         <ThemeProvider value={DarkTheme}>
-          {nativePan ? (
-            <GestureDetector gesture={nativePan}>
-              <View style={styles.layoutRoot} collapsable={false}>{host}</View>
+          {coordinatedPan ? (
+            <GestureDetector gesture={coordinatedPan}>
+              <View style={styles.layoutRoot} collapsable={false}>
+                <GestureDetector gesture={nativeGesture}>
+                  {host}
+                </GestureDetector>
+              </View>
             </GestureDetector>
           ) : host}
         </ThemeProvider>
