@@ -104,6 +104,7 @@ class TestHomeSectionsEndpoints(unittest.TestCase):
         self.assertNotIn("imp-admin-blocked", admin_ids)
         self.assertNotIn("imp-user-1", admin_ids)
         self.assertEqual(set(admin_ids), {"imp-admin-1", "imp-admin-2", "imp-admin-3"})
+        self.assertEqual([t["id"] for t in payload["tracks"] if t["is_liked"]], ["imp-admin-2"])
 
         # Regular user sees their own bot-added track
         resp_user = self.client.get("/api/bot-imports", headers=self.user_headers)
@@ -159,6 +160,7 @@ class TestHomeSectionsEndpoints(unittest.TestCase):
         self.assertIn("v-old-fav-3", ids)
         self.assertIn("v-unplayed-fav", ids)
         self.assertIn("v-old-play", ids)
+        self.assertEqual([t["id"] for t in tracks if not t["is_liked"]], ["v-old-play"])
         # Adjacent slots should not repeat Aphex Twin back-to-back when another artist is available
         artists = [t["artist"] for t in tracks]
         for idx in range(len(artists) - 1):

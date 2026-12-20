@@ -399,10 +399,11 @@ class ArtworkEndpointTest(_ArtistFixture):
         self._put()
         first = self.client.get(f"/api/artists/{self.artist_id}/artwork", headers=self.admin)
         etag = first.headers["etag"]
-        second = self.client.get(
-            f"/api/artists/{self.artist_id}/artwork",
-            headers={**self.admin, "If-None-Match": etag},
-        )
+        with mock.patch.object(artists, "get_artist_catalog", side_effect=AssertionError("full catalog")):
+            second = self.client.get(
+                f"/api/artists/{self.artist_id}/artwork",
+                headers={**self.admin, "If-None-Match": etag},
+            )
         self.assertEqual(second.status_code, 304)
         self.assertEqual(second.content, b"")
 
@@ -424,6 +425,7 @@ class ArtworkEndpointTest(_ArtistFixture):
     def test_unknown_artist_404(self):
         resp = self.client.get("/api/artists/art_unknown/artwork", headers=self.admin)
         self.assertEqual(resp.status_code, 404)
+        self.assertEqual(resp.json()["detail"], "Артист не найден")
 
     def test_put_non_admin_403(self):
         resp = self._put(headers=self.user)
@@ -473,6 +475,7 @@ class ArtworkEndpointTest(_ArtistFixture):
         self.assertEqual(again.status_code, 200)
         after = self.client.get(f"/api/artists/{self.artist_id}/artwork", headers=self.admin)
         self.assertEqual(after.status_code, 404)
+        self.assertEqual(after.json()["detail"], "Изображение артиста отсутствует")
 
     def test_failed_replace_restores_previous_file(self):
         """EV-11 / B15: a failing replace must keep the previous artwork."""

@@ -11,7 +11,7 @@ from typing import Annotated
 import db
 from auth import get_current_user
 from config import get_base_url
-from serializers import serialize_track
+from serializers import serialize_track, serialize_tracks
 from services.lyrics_service import get_track_lyrics_payload
 
 router = APIRouter(prefix="/api", tags=["tracks"])
@@ -140,9 +140,7 @@ def get_all_tracks(
             return Response(status_code=304, headers=cache_headers)
 
         records = db.get_tracks_page(limit=limit, offset=offset)
-        fav_ids = db.get_favorite_track_ids(current_user["id"])
-        base_url = get_base_url(request)
-        payload = [serialize_track(r, base_url, fav_ids, include_lyrics=False) for r in records]
+        payload = serialize_tracks(records, get_base_url(request), user_id=current_user["id"])
         return JSONResponse(content=payload, headers=cache_headers)
     except HTTPException:
         raise
@@ -158,7 +156,7 @@ def get_track_info(track_id: str, request: Request, current_user: dict = Depends
         row = db.get_tracks_by_ids([track_id]).get(track_id)
         if not row:
             raise HTTPException(status_code=404, detail="Track not found")
-        return serialize_track(row, base_url, db.get_favorite_track_ids(current_user["id"]), include_lyrics=False)
+        return serialize_track(row, base_url, user_id=current_user["id"], include_lyrics=False)
     from services.track_metadata_service import get_track_metadata_details
     return get_track_metadata_details(track_id, current_user, base_url)
 

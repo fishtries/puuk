@@ -7,8 +7,10 @@ contacted: the client is always injected or patched, and every "audio file" is a
 real temporary file inside a patched music root.
 """
 import asyncio
+from contextlib import closing, contextmanager
 import os
 import shutil
+import sqlite3
 import sys
 import tempfile
 import unittest
@@ -28,6 +30,7 @@ from services.loudness_sync_service import (
     run_loudness_sync,
     sync_loudness_from_qdrant,
 )
+from repositories.delivery import transaction
 
 NS = 1_000_000_000
 
@@ -159,7 +162,11 @@ class TestLoudnessSyncService(LoudnessSyncTestBase):
         stat = outside.stat()
 
         track_id = "lsync-escape-1"
-        self._add_track(track_id, "../outside_lsync.mp3", stat.st_size, stat.st_mtime_ns)
+        # Simulate an unsafe legacy row. The current path registry already
+        # rejects ".." on insertion, before the sync service can be tested.
+        with closing(db.get_connection()) as conn, conn:
+            conn.execute("INSERT INTO tracks(id, file_path, title) VALUES (?, ?, ?)",
+                         (track_id, "../outside_lsync.mp3", "Legacy"))
 
         counters = sync_loudness_from_qdrant(
             _client([_record(track_id, _analyzed_payload(stat.st_size, stat.st_mtime_ns))])
@@ -272,6 +279,131 @@ class TestLoudnessSyncService(LoudnessSyncTestBase):
         self.assertEqual(db.get_track(first_id)["loudness_status"], "analyzed")
         self.assertEqual(db.get_track(second_id)["loudness_status"], "analyzed")
 
+    def test_one_narrow_read_per_valid_page_including_dry_run_limit(self):
+        # A rejected page needs no SQLite access. The last valid page must not
+        # be fetched once the first applicable result reaches the limit.
+        records = []
+        rows = []
+        for n in range(250):
+            track_id = f"lsync-batch-{n}"
+            rel, size, mtime = self._make_file(f"page/{n}.mp3")
+            rows.append((track_id, rel, size, mtime))
+            records.append(_record(track_id, _analyzed_payload(size, mtime)))
+        with closing(db.get_connection()) as conn, conn:
+            conn.executemany("""
+                INSERT INTO tracks(id, file_path, title, loudness_file_size, loudness_file_mtime_ns,
+                    loudness_status, loudness_lufs, true_peak_db, normalization_gain_db, loudness_analysis_version)
+                VALUES (?, ?, 'title', ?, ?, 'analyzed', -16.0, -1.2, 2.5, 'r128-v1')
+            """, rows)
+        pending = _record("lsync-page-new", _analyzed_payload(size, mtime, file_path=rel))
+        scroll = Mock(side_effect=[
+            ([_record("pending", {}), _record("invalid", _analyzed_payload(1, 2, gain=True))], 0),
+            (records, 1),
+            ([pending, pending], 2),
+        ])
+        queries = []
+        connect = sqlite3.connect
+
+        def trace(*args, **kwargs):
+            conn = connect(*args, **kwargs)
+            conn.set_trace_callback(queries.append)
+            return conn
+
+        with patch.object(sqlite3, "connect", side_effect=trace) as opened:
+            result = sync_loudness_from_qdrant(SimpleNamespace(scroll=scroll), dry_run=True, limit=1)
+        self.assertEqual(result["skipped_unchanged"], 250)
+        self.assertEqual(result["skipped_not_analyzed"], 1)
+        self.assertEqual(result["skipped_invalid"], 1)
+        self.assertEqual(result["examined"], 253)
+        self.assertEqual(result["would_sync"], 1)
+        self.assertEqual(result["synced"], 0)
+        self.assertEqual(opened.call_count, 2)
+        reads = [sql.lower() for sql in queries if sql.lstrip().upper().startswith("SELECT")]
+        self.assertEqual(len(reads), 2)
+        for sql in reads:
+            self.assertIn("loudness_analysis_version", sql)
+            self.assertNotIn("*", sql)
+            self.assertNotIn("lyrics", sql)
+
+    def test_duplicate_point_sees_an_earlier_write_in_the_same_page(self):
+        rel, size, mtime = self._make_file("duplicate.mp3")
+        payload = _analyzed_payload(size, mtime, file_path=rel)
+        result = sync_loudness_from_qdrant(_client([
+            _record(24001, payload), _record("24001", dict(payload, normalization_gain_db=7.0)),
+        ]))
+        self.assertEqual((result["created"], result["synced"], result["skipped_unchanged"]), (1, 1, 1))
+        self.assertEqual(db.get_track("24001")["normalization_gain_db"], 2.5)
+
+    def test_concurrent_result_is_not_lost_after_page_lookup(self):
+        track_id = "lsync-concurrent"
+        rel, size, mtime = self._make_file("concurrent.mp3")
+        self._add_track(track_id, rel, size, mtime)
+        version = db.get_catalog_version()
+
+        def finish_analysis(*args):
+            self._force_analysis(track_id, version="r128-v1", size=size, mtime_ns=mtime, gain=0.75)
+            return _resolve_audio_file(*args)
+
+        with patch("services.loudness_sync_service._resolve_audio_file", side_effect=finish_analysis):
+            result = sync_loudness_from_qdrant(
+                _client([_record(track_id, _analyzed_payload(size, mtime))]), create_missing=False
+            )
+        self.assertEqual(result["synced"], 0)
+        self.assertEqual(result["skipped_stale"], 1)
+        self.assertEqual(db.get_track(track_id)["normalization_gain_db"], 0.75)
+        self.assertEqual(db.get_catalog_version(), version)
+
+    def test_same_size_replacement_while_waiting_for_writer_is_not_analyzed(self):
+        track_id = "lsync-replace-while-waiting"
+        rel, size, mtime = self._make_file("replace.mp3", b"original")
+        self._add_track(track_id, rel, size, mtime)
+        other, _, _ = self._make_file("new.mp3", b"replaced", mtime_ns=mtime)
+
+        @contextmanager
+        def replace(**kwargs):
+            (Path(self.root) / other).replace(Path(self.root) / rel)
+            with transaction(**kwargs) as conn:
+                yield conn
+
+        with patch("services.loudness_sync_service.transaction", replace):
+            result = sync_loudness_from_qdrant(
+                _client([_record(track_id, _analyzed_payload(size, mtime))]), create_missing=False
+            )
+        self.assertEqual((result["synced"], result["skipped_stale"]), (0, 1))
+        self.assertEqual(db.get_track(track_id)["loudness_status"], "pending")
+
+    def test_cli_does_not_replace_a_track_created_after_page_lookup(self):
+        track_id = "lsync-concurrent-create"
+        rel, size, mtime = self._make_file("concurrent-create.mp3")
+        payload = _analyzed_payload(size, mtime, file_path=rel, title="Old")
+
+        def register_track(*args):
+            self._add_track(track_id, rel, size, mtime)
+            return _resolve_audio_file(*args)
+
+        with patch("services.loudness_sync_service._resolve_audio_file", side_effect=register_track):
+            result = sync_loudness_from_qdrant(_client([_record(track_id, payload)]))
+        self.assertEqual((result["created"], result["synced"], result["skipped_stale"]), (0, 0, 1))
+        self.assertEqual(db.get_track(track_id)["title"], "Title")
+
+    def test_failed_create_and_analysis_roll_back_together_and_next_item_runs(self):
+        rel, size, mtime = self._make_file("retry.mp3")
+        payload = _analyzed_payload(size, mtime, file_path=rel)
+        update = db.update_track_loudness
+
+        def fail_once(**kwargs):
+            update(**kwargs)
+            if kwargs["track_id"] == "lsync-failed":
+                raise sqlite3.OperationalError("disk full")
+
+        with patch.object(db, "update_track_loudness", side_effect=fail_once):
+            result = sync_loudness_from_qdrant(_client([
+                _record("lsync-failed", payload), _record("lsync-retry", payload),
+            ]))
+        self.assertEqual((result["created"], result["synced"], result["failed"]), (1, 1, 1))
+        self.assertIsNone(db.get_track("lsync-failed"))
+        self.assertEqual(db.get_track("lsync-retry")["loudness_status"], "analyzed")
+
     def test_qdrant_read_error_is_isolated(self):
         def boom(**kwargs):
             raise RuntimeError("qdrant unavailable")
@@ -292,6 +424,11 @@ class TestLoudnessSyncService(LoudnessSyncTestBase):
         condition = scroll_filter.must[0]
         self.assertEqual(condition.key, "loudness_status")
         self.assertEqual(condition.match.value, "analyzed")
+        self.assertFalse(captured["with_vectors"])
+        fields = set(captured["with_payload"])
+        self.assertTrue({"title", "artist", "duration", "file_path"} <= fields)
+        sync_loudness_from_qdrant(SimpleNamespace(scroll=scroll), create_missing=False)
+        self.assertEqual(set(captured["with_payload"]), fields - {"title", "artist", "duration"})
 
     def test_dry_run_does_not_write(self):
         track_id = "lsync-dryrun-1"

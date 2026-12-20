@@ -34,12 +34,19 @@ class ArtistByName(TypedDict):
 CreditSelector = ArtistById | ArtistByName
 
 
-class CreditState(TypedDict):
+class EffectiveCredits(TypedDict):
     artists: list[dict[str, str]]
     revision: int
+
+
+class CreditState(EffectiveCredits):
     manual: bool
     source_kind: str
     source_names: list[str]
+
+
+class BulkCreditState(CreditState):
+    manual_names_json: str | None
 
 
 @dataclass(frozen=True)
@@ -158,6 +165,19 @@ def _state_row(conn, entity_type, key):
 
 
 def get_credit_states(entity_type: EntityType, entity_ids: Sequence[str | int], *, conn=None) -> dict[str, CreditState]:
+    return _load_credit_states(entity_type, entity_ids, conn=conn, projection='state')
+
+
+def get_bulk_credit_states(entity_type: EntityType, entity_ids: Sequence[str | int], *, conn) -> dict[str, BulkCreditState]:
+    """Keep the exact manual JSON for undo, including SQL NULL and an explicit empty list."""
+    return _load_credit_states(entity_type, entity_ids, conn=conn, projection='bulk')
+
+
+def _effective_credits(entity_type, entity_ids, *, conn) -> dict[str, EffectiveCredits]:
+    return _load_credit_states(entity_type, entity_ids, conn=conn, projection='display')
+
+
+def _load_credit_states(entity_type, entity_ids, *, conn, projection: Literal['state', 'bulk', 'display']):
     table, links, column, _ = _entity(entity_type, 0)
     ids = list(dict.fromkeys(_entity(entity_type, entity_id)[3] for entity_id in entity_ids))
     if not ids:
@@ -166,19 +186,25 @@ def get_credit_states(entity_type: EntityType, entity_ids: Sequence[str | int], 
     conn = get_connection() if own else conn
     try:
         result = {}
+        state_columns = (
+            's.revision,s.manual_names_json,s.source_kind,s.source_names_json'
+            if projection != 'display' else 's.revision'
+        )
         for offset in range(0, len(ids), BATCH_SIZE):
             chunk = ids[offset:offset+BATCH_SIZE]
             bind = ','.join('?' for _ in chunk)
-            for row in conn.execute(f'''SELECT e.id,s.revision,s.manual_names_json,s.source_kind,s.source_names_json
+            for row in conn.execute(f'''SELECT e.id,{state_columns}
                     FROM {table} e LEFT JOIN artist_credit_state s
                       ON s.entity_type=? AND s.entity_id=CAST(e.id AS TEXT)
                     WHERE e.id IN ({bind})''', (entity_type, *chunk)):
-                result[str(row['id'])] = {
-                    'artists': [], 'revision': row['revision'] or 0,
-                    'manual': row['manual_names_json'] is not None,
-                    'source_kind': row['source_kind'] or 'unknown',
-                    'source_names': json.loads(row['source_names_json'] or '[]'),
-                }
+                state = {'artists': [], 'revision': row['revision'] or 0}
+                if projection != 'display':
+                    state['manual'] = row['manual_names_json'] is not None
+                    state['source_kind'] = row['source_kind'] or 'unknown'
+                    state['source_names'] = json.loads(row['source_names_json'] or '[]')
+                    if projection == 'bulk':
+                        state['manual_names_json'] = row['manual_names_json']
+                result[str(row['id'])] = state
             for row in conn.execute(f'''SELECT l.{column} AS entity_id,a.id,a.name
                     FROM {links} l JOIN artists a ON a.id=l.artist_id
                     WHERE l.{column} IN ({bind}) ORDER BY l.{column},l.position''', chunk):
@@ -352,9 +378,10 @@ def _fields(state, *, album=False):
     return result
 
 
-def hydrate_album_credits(rows, *, conn=None):
+def hydrate_album_credits(rows, *, conn=None, read_only=False):
     rows = [dict(row) for row in rows]
-    states = get_credit_states('album', [row['id'] for row in rows], conn=conn)
+    load = _effective_credits if read_only else get_credit_states
+    states = load('album', [row['id'] for row in rows], conn=conn)
     for row in rows:
         row.setdefault('_source_album_artist', row.get('album_artist'))
         state = states.get(str(row['id']))
@@ -363,13 +390,24 @@ def hydrate_album_credits(rows, *, conn=None):
     return rows
 
 
-def hydrate_track_credits(rows, *, conn=None):
+def hydrate_track_credits(rows, *, conn=None, read_only=False, hydrated_album=None):
+    """Only display lists may skip source JSON checks used by editors and recovery."""
     rows = [dict(row) for row in rows]
     own = conn is None
     conn = get_connection() if own else conn
     try:
-        states = get_credit_states('track', [row.get('id') or row['track_id'] for row in rows], conn=conn)
-        albums = get_credit_states('album', [row['album_id'] for row in rows if row.get('album_id') is not None], conn=conn)
+        load = _effective_credits if read_only else get_credit_states
+        states = load('track', [row.get('id') or row['track_id'] for row in rows], conn=conn)
+        # Shared album pages already have these credits in the current snapshot.
+        # Only reuse them for display batches belonging entirely to that album.
+        if read_only and hydrated_album is not None and all(
+            row.get('album_id') == hydrated_album['id'] for row in rows
+        ):
+            albums = {str(hydrated_album['id']): {
+                'artists': hydrated_album['artists'], 'revision': hydrated_album['artists_revision'],
+            }}
+        else:
+            albums = load('album', [row['album_id'] for row in rows if row.get('album_id') is not None], conn=conn)
         for row in rows:
             row.setdefault('_source_artist', row.get('artist'))
             row.setdefault('_source_album_artist', row.get('album_artist'))

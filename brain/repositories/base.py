@@ -2,7 +2,7 @@
 import os
 import sqlite3
 import time
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from contextvars import ContextVar
 
 _delivery_context = ContextVar("delivery_deadline", default=(None, None))
@@ -14,6 +14,16 @@ def check_deadline(deadline=None, cancel=None):
     cancel = cancel if cancel is not None else inherited_cancel
     if (cancel is not None and cancel.is_set()) or (deadline is not None and time.monotonic() >= deadline):
         raise TimeoutError("delivery_busy")
+
+
+def deadline_wait_timeout():
+    """Time left for a blocking wait. Poll only if cancellation is possible."""
+    deadline, cancel = _delivery_context.get()
+    check_deadline(deadline, cancel)
+    remaining = max(0.0, deadline - time.monotonic()) if deadline is not None else None
+    if cancel is not None:
+        return min(remaining, 0.01) if remaining is not None else 0.01
+    return remaining
 
 
 @contextmanager
@@ -79,6 +89,25 @@ def get_connection(deadline=None, cancel=None) -> sqlite3.Connection:
     except BaseException:
         conn.close()
         raise
+
+
+@contextmanager
+def read_connection(conn=None):
+    """Use the caller's transaction or take a short snapshot for a batch of reads."""
+    if conn is not None:
+        yield conn
+        return
+    with closing(get_connection()) as owned:
+        owned.execute("BEGIN")
+        yield owned
+
+
+def sqlite_batches(values):
+    """Keep IN lists well below SQLite's variable limit, including other binds."""
+    batch_size = 400
+    for start in range(0, len(values), batch_size):
+        check_deadline()
+        yield values[start:start + batch_size]
 
 
 def bump_catalog_version(conn: sqlite3.Connection) -> None:

@@ -16,7 +16,7 @@ def _add_track(track_id, title, artist, album_id=None):
     """Helper to add a track."""
     db.add_or_update_track(
         track_id=track_id,
-        file_path=f"/nonexistent/{track_id}.mp3",
+        file_path=f"nonexistent/{track_id}.mp3",
         title=title,
         album_id=album_id,
         artist=artist,
@@ -124,7 +124,7 @@ class H2AlbumCountConsistencyTest(unittest.TestCase):
         
         db.add_or_update_track(
             track_id=track_a_id,
-            file_path="/nonexistent/a.mp3",
+            file_path="nonexistent/a.mp3",
             title="Song A",
             album_id=album_a_id,
             artist="Real Artist",
@@ -135,7 +135,7 @@ class H2AlbumCountConsistencyTest(unittest.TestCase):
         
         db.add_or_update_track(
             track_id=track_b_id,
-            file_path="/nonexistent/b.mp3",
+            file_path="nonexistent/b.mp3",
             title="Song B",
             album_id=album_b_id,
             artist="Real Artist",
@@ -193,7 +193,7 @@ class H3NullAlbumArtistTest(unittest.TestCase):
         track_null_id = "track-null-1"
         db.add_or_update_track(
             track_id=track_null_id,
-            file_path="/nonexistent/solo.mp3",
+            file_path="nonexistent/solo.mp3",
             title="Solo Track",
             album_id=album_null_id,
             artist="Solo Performer",

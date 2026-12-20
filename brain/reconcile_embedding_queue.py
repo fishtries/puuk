@@ -43,14 +43,11 @@ def main() -> int:
 
     from services.embedding_queue_service import (
         EmbeddingQueueError,
-        get_qdrant_client,
-        reconcile_embedding_queue,
+        run_embedding_reconcile,
     )
 
     try:
-        counters = reconcile_embedding_queue(
-            get_qdrant_client(), dry_run=args.dry_run, limit=args.limit
-        )
+        counters = run_embedding_reconcile(dry_run=args.dry_run, limit=args.limit)
     except EmbeddingQueueError as e:
         print(f"[reconcile] Ошибка Qdrant: {e}", file=sys.stderr)
         return 1

@@ -62,9 +62,11 @@ def test_credit_refresh_does_not_read_missing_audio(tmp_path, monkeypatch):
     monkeypatch.setenv('MUSIC_DIR', str(tmp_path))
     schema.init_db()
     tracks.add_or_update_track('track', str(tmp_path / 'missing.mp3'), 'Song', None, 'A')
+    interactions.add_favorite(1, 'track')
     revision = get_credit_states('track', ['track'])['track']['revision']
     dto = set_track_artists('track', [{'name': 'A'}, {'name': 'B'}], revision, {'id': 1, 'role': 'admin'}, '')
     monkeypatch.setattr('routers.tracks.get_base_url', lambda request: '')
     result = get_track_info('track', object(), {'id': 1}, credits_only=True)
+    assert dto['is_liked'] and result['is_liked']
     assert result['artists'] == dto['artists']
     assert result['artists_revision'] == dto['artists_revision']

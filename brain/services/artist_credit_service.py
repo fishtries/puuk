@@ -64,7 +64,7 @@ def set_track_artists(track_id, artists, expected_revision, current_user, base_u
     _replace('track', track_id, artists, expected_revision, current_user)
     import db
     row = hydrate_track_credits([db.get_track(track_id)])[0]
-    return serialize_track(row, base_url, db.get_favorite_track_ids(current_user['id']))
+    return serialize_track(row, base_url, user_id=current_user['id'])
 
 
 def set_album_artists(album_id, artists, expected_revision, current_user, base_url):

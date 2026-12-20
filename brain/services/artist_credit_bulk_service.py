@@ -48,10 +48,9 @@ def _store(conn, plan, user):
             'unresolved': [], 'catalog_version': _version(conn)}
 
 
-def _entry(conn, kind, key, state, after):
-    row = conn.execute('SELECT manual_names_json FROM artist_credit_state WHERE entity_type=? AND entity_id=?', (kind, key)).fetchone()
+def _entry(kind, key, state: credits.BulkCreditState, after):
     return {'entity_type': kind, 'entity_id': key, 'expected_revision': state['revision'],
-            'before': state['artists'], 'after': after, 'before_manual': row[0] if row else None}
+            'before': state['artists'], 'after': after, 'before_manual': state['manual_names_json']}
 
 
 def _busy_as_503(fn):
@@ -144,10 +143,11 @@ def preview_artist_replacement(source_artist_id, scope, artists, current_user):
         if len(ids) > 5000:
             _error(422, 'bulk_scope_too_large')
         kind = 'track' if scope == 'tracks' else 'album'
-        states = credits.get_credit_states(kind, ids, conn=conn)
+        states = credits.get_bulk_credit_states(kind, ids, conn=conn)
         entries = []
         for key in ids:
-            state = states[key]
+            # Each membership is unique. Release source metadata before serializing the plan.
+            state = states.pop(key)
             expanded = []
             for item in state['artists']:
                 expanded.extend(replacement if item['id'] == source_artist_id else [item])
@@ -155,7 +155,7 @@ def preview_artist_replacement(source_artist_id, scope, artists, current_user):
             after = [item for item in expanded if not (item['id'] in seen or seen.add(item['id']))]
             if len(after) > 100:
                 _error(422, 'bulk_result_too_large', entity_id=key)
-            entries.append(_entry(conn, kind, key, state, after))
+            entries.append(_entry(kind, key, state, after))
         return _store(conn, {'kind': 'replacement', 'source': source_artist_id, 'scope': scope,
                              'replacement': replacement, 'entries': entries}, current_user)
     finally:
@@ -186,7 +186,7 @@ def preview_artist_report(report, proposal_ids, current_user):
             if kind not in ('track','album') or (kind,key) in seen:
                 _error(422, 'invalid_report')
             seen.add((kind,key))
-            state = credits.get_credit_states(kind, [key], conn=conn).get(key)
+            state = credits.get_bulk_credit_states(kind, [key], conn=conn).get(key)
             if not state or state['revision'] != p.get('expected_revision') or state['artists'] != p.get('before'):
                 _error(409, 'bulk_revision_conflict')
             try:
@@ -196,7 +196,7 @@ def preview_artist_report(report, proposal_ids, current_user):
             after = [{'id': credits.resolve_artist_id(conn, n), 'name': n} for n in names]
             if [a['id'] for a in after] != [a.get('id') for a in p['after']]:
                 _error(422, 'invalid_report')
-            entries.append(_entry(conn, kind, key, state, after))
+            entries.append(_entry(kind, key, state, after))
         if len(entries) > 5000:
             _error(422, 'bulk_scope_too_large')
         return _store(conn, {'kind':'report','source':None,'scope':'report','entries':entries}, current_user)
@@ -282,9 +282,13 @@ def undo_artist_replacement(source_artist_id, operation_id, current_user):
         if row['state'] == 'undone': return json.loads(row['undo_result_json'])
         changed = [e for e in plan['entries'] if e['before'] != e['after']]
         for e in changed:
-            state = credits.get_credit_states(e['entity_type'], [e['entity_id']], conn=conn).get(e['entity_id'])
-            manual = conn.execute('SELECT manual_names_json FROM artist_credit_state WHERE entity_type=? AND entity_id=?', (e['entity_type'], e['entity_id'])).fetchone()
-            if not state or state['revision'] != e['after_revision'] or [a['id'] for a in state['artists']] != [a['id'] for a in e['after']] or not manual or manual[0] is None or [credits.resolve_artist_id(conn, n) for n in json.loads(manual[0])] != [a['id'] for a in e['after']]:
+            state = credits.get_bulk_credit_states(e['entity_type'], [e['entity_id']], conn=conn).get(e['entity_id'])
+            if not state or state['revision'] != e['after_revision']:
+                _error(409, 'bulk_undo_conflict')
+            manual = state['manual_names_json']
+            expected = [a['id'] for a in e['after']]
+            if ([a['id'] for a in state['artists']] != expected or manual is None
+                    or [credits.resolve_artist_id(conn, n) for n in json.loads(manual)] != expected):
                 _error(409, 'bulk_undo_conflict')
         for e in changed:
             conn.execute('UPDATE artist_credit_state SET manual_names_json=?, revision=revision+1 WHERE entity_type=? AND entity_id=?', (e['before_manual'], e['entity_type'], e['entity_id']))

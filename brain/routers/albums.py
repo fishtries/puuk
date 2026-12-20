@@ -6,7 +6,7 @@ from pydantic import BaseModel, ConfigDict, model_validator
 
 from auth import get_current_user
 from config import get_base_url
-from repositories.albums import remove_album_from_library, save_album_to_library
+from repositories.albums import get_albums_catalog_rows, remove_album_from_library, save_album_to_library
 from services import album_service
 from routers.tracks import ArtistCreditsPayload
 
@@ -59,13 +59,10 @@ def get_all_albums(request: Request, current_user: dict = Depends(get_current_us
 
 @router.get("/saved")
 def get_saved_albums(request: Request, current_user: dict = Depends(get_current_user)):
-    from services.telegram_import_service import saved_album_dates
-
-    saved = saved_album_dates(current_user["id"])
+    base_url = get_base_url(request)
     return [
-        {**album, "is_saved": True, "saved_at": saved[album["id"]]}
-        for album in album_service.get_albums_catalog(get_base_url(request))
-        if album["id"] in saved
+        {**album_service.serialize_album(row, base_url), "is_saved": True, "saved_at": row["saved_at"]}
+        for row in get_albums_catalog_rows(saved_by_user_id=current_user["id"])
     ]
 
 

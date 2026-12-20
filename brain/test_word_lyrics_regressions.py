@@ -13,8 +13,10 @@ from export_word_lyrics import build_word_lyrics_snapshot
 from import_word_lyrics import import_word_lyrics_file
 
 @pytest.fixture
-def snapshot(tmp_path):
+def snapshot(tmp_path, monkeypatch):
     import hashlib
+    monkeypatch.setenv("PUUK_DB_PATH", str(tmp_path / "lyrics.db"))
+    monkeypatch.setenv("MUSIC_DIR", str(tmp_path))
     db.init_db()
     audio = tmp_path / 'audio.mp3'
     audio.write_bytes(b'audio fixture')

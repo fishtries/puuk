@@ -44,7 +44,7 @@ class CaseInsensitiveNonASCIISearchTest(unittest.TestCase):
             track_id = f"h1-test-{idx:04d}"
             tracks.add_or_update_track(
                 track_id=track_id,
-                file_path=f"/test/h1_{idx}.mp3",
+                file_path=f"test/h1_{idx}.mp3",
                 title=title,
                 album_id=album_id,
                 artist=artist,
@@ -132,7 +132,7 @@ class AlbumCountConsistencyTest(unittest.TestCase):
         t1 = "h2-track-001"
         tracks.add_or_update_track(
             track_id=t1,
-            file_path="/test/h2_1.mp3",
+            file_path="test/h2_1.mp3",
             title="Track 1",
             album_id=album_a_id,
             artist=cls.artist_name,
@@ -144,7 +144,7 @@ class AlbumCountConsistencyTest(unittest.TestCase):
         t2 = "h2-track-002"
         tracks.add_or_update_track(
             track_id=t2,
-            file_path="/test/h2_2.mp3",
+            file_path="test/h2_2.mp3",
             title="Track 2",
             album_id=album_b_id,
             artist=cls.artist_name,
@@ -208,7 +208,7 @@ class NullAlbumArtistTest(unittest.TestCase):
         track_id = "h3-track-001"
         tracks.add_or_update_track(
             track_id=track_id,
-            file_path="/test/h3_1.mp3",
+            file_path="test/h3_1.mp3",
             title="Track 1",
             album_id=album_id,
             artist=cls.artist_name,
@@ -267,7 +267,7 @@ class WhitespaceOnlyQueryTest(unittest.TestCase):
         track_id = "l3-test-001"
         tracks.add_or_update_track(
             track_id=track_id,
-            file_path="/test/l3_1.mp3",
+            file_path="test/l3_1.mp3",
             title="Test Track",
             album_id=album_id,
             artist="L3 Test Artist",

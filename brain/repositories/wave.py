@@ -6,7 +6,7 @@ try:
 except ImportError:
     np = None
 
-from repositories.base import get_connection
+from repositories.base import CATALOG_VERSION_KEY, get_connection, read_connection
 
 
 def get_user_embedding(user_id: int) -> Optional[Any]:
@@ -121,10 +121,30 @@ def reset_taste(user_id):
         conn.close()
 
 
-def recent_wave_exposure(user_id):
+def wave_input_versions(user_id, *, conn=None):
+    """Feedback changes the listening window. Credit edits also change artist penalties."""
+    with read_connection(conn) as conn:
+        row = conn.execute("""
+            SELECT (SELECT revision FROM user_taste_revisions WHERE user_id=?),
+                   (SELECT value FROM catalog_meta WHERE key=?)
+        """, (user_id, CATALOG_VERSION_KEY)).fetchone()
+        return row[0] or 0, row[1]
+
+
+def wave_profile_metadata(user_id, revision, vector):
+    """Check both the listener revision and the stored vector in one SQLite snapshot."""
+    with read_connection() as conn:
+        row = conn.execute("""
+            SELECT source_revision, updated_at FROM user_embeddings
+            WHERE user_id=? AND embedding_vector=?
+              AND COALESCE((SELECT revision FROM user_taste_revisions WHERE user_id=?), 0)=?
+        """, (user_id, vector.tobytes(), user_id, revision)).fetchone()
+        return dict(row) if row else None
+
+
+def recent_wave_exposure(user_id, *, conn=None):
     """Per-track recent playback volume and early skips on suggested music."""
-    conn = get_connection()
-    try:
+    with read_connection(conn) as conn:
         rows = conn.execute(f"""
             WITH plays AS (
                 SELECT h.track_id, julianday(h.played_at) AS ts, 0 AS skipped
@@ -136,7 +156,7 @@ def recent_wave_exposure(user_id):
                     AND abs(julianday(COALESCE(f.occurred_at,f.created_at))-julianday(h.played_at))<10.0/1440))
                 UNION ALL
                 SELECT track_id, julianday(COALESCE(occurred_at,created_at)),
-                    event_type='skip' AND COALESCE(context,'unknown')!='manual'
+                    event_type='skip' AND COALESCE(context,'unknown') NOT IN ('manual','genre')
                     AND listen_duration_ms < 30000 AND listen_duration_ms*2 < track_duration_ms
                 FROM user_wave_feedback WHERE user_id=? AND event_type IN ('finish','skip') AND NOT wave_restarted
                     AND provenance NOT IN ('qa','import')
@@ -146,8 +166,6 @@ def recent_wave_exposure(user_id):
             FROM plays WHERE ts BETWEEN julianday('now','-30 days') AND julianday('now')
             GROUP BY track_id""", (user_id, user_id))
         return {r['track_id']: (r['exposure'], bool(r['skipped'])) for r in rows}
-    finally:
-        conn.close()
 
 
 def get_user_listening_history(user_id: int, limit: int = 100) -> list[str]:

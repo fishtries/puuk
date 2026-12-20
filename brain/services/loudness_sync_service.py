@@ -27,6 +27,7 @@ Design constraints:
 """
 from __future__ import annotations
 
+from contextlib import closing, nullcontext
 import logging
 import math
 import os
@@ -36,6 +37,9 @@ from typing import Any, Dict, Optional
 from qdrant_client.models import FieldCondition, Filter, MatchValue
 
 import db
+from repositories.base import get_connection
+from repositories.delivery import fingerprint, transaction
+from repositories.tracks import get_loudness_tracks
 from config import (
     COLLECTION_NAME,
     LOUDNESS_SYNC_QDRANT_TIMEOUT_SEC,
@@ -48,6 +52,10 @@ logger = logging.getLogger(__name__)
 SCROLL_PAGE_SIZE = 250
 MAX_SCROLL_PAGES = 10_000
 _NS_PER_SECOND = 1_000_000_000
+_RESULT_FIELDS = [
+    "file_path", "loudness_status", "loudness_lufs", "true_peak_db", "normalization_gain_db",
+    "loudness_analysis_version", "loudness_file_size", "loudness_file_mtime_ns",
+]
 
 
 class LoudnessSyncError(RuntimeError):
@@ -89,7 +97,10 @@ def _finite_metric(value: Any) -> Optional[float]:
     """
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    number = float(value)
+    try:
+        number = float(value)
+    except OverflowError:
+        return None
     if math.isnan(number) or math.isinf(number):
         return None
     return number
@@ -114,7 +125,7 @@ def _as_int(value: Any) -> Optional[int]:
         return None
     try:
         return int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
@@ -188,12 +199,32 @@ def _server_result_is_current(
     return stored_size == disk_size and stored_mtime == disk_mtime_ns
 
 
+def has_current_analysis(payload, stat):
+    """A worker may have finished before the scanner refreshed the file stamps."""
+    if (payload.get("loudness_status") != "analyzed" or not payload.get("loudness_analysis_version")
+            or _validated_metrics(payload) is None):
+        return False
+    size = _as_int(payload.get("loudness_file_size"))
+    mtime = _as_int(payload.get("loudness_file_mtime_ns"))
+    if size is None or mtime is None or not _identity_matches(size, mtime, stat.st_size, stat.st_mtime_ns):
+        return False
+    # If both recordings have the same coarse SFTP stamp, keep the normal reset.
+    if mtime == stat.st_mtime_ns:
+        return True
+    previous_size = _as_int(payload.get("file_size"))
+    previous_mtime = _as_int(payload.get("file_mtime_ns"))
+    return (previous_size is not None and previous_mtime is not None
+            and not _identity_matches(size, mtime, previous_size, previous_mtime))
+
+
 def _create_track_from_payload(
     track_id: str,
     payload: Dict[str, Any],
     rel_path: str,
     file_size: int,
     file_mtime_ns: int,
+    *,
+    conn,
 ) -> None:
     """Creates a minimal catalog row for a Qdrant point with a verified file.
 
@@ -211,11 +242,12 @@ def _create_track_from_payload(
         duration=payload.get("duration"),
         file_size=file_size,
         file_mtime_ns=file_mtime_ns,
+        conn=conn,
     )
 
 
-def _iter_qdrant_records(client):
-    """Yields analyzed records page by page, raising on any Qdrant failure.
+def _iter_qdrant_pages(client, create_missing):
+    """Yields analyzed pages, raising on any Qdrant failure.
 
     Treating a read error as "no records" would silently report a successful
     pass while nothing was delivered; instead the whole pass is aborted and
@@ -223,6 +255,7 @@ def _iter_qdrant_records(client):
     """
     offset = None
     seen_offsets = set()
+    fields = _RESULT_FIELDS + (["title", "artist", "duration"] if create_missing else [])
     scroll_filter = Filter(
         must=[FieldCondition(key="loudness_status", match=MatchValue(value="analyzed"))]
     )
@@ -233,14 +266,13 @@ def _iter_qdrant_records(client):
                 scroll_filter=scroll_filter,
                 limit=SCROLL_PAGE_SIZE,
                 offset=offset,
-                with_payload=True,
+                with_payload=fields,
                 with_vectors=False,
             )
         except Exception as exc:  # noqa: BLE001 - boundary: normalize client errors
             raise LoudnessSyncError(f"Не удалось прочитать Qdrant: {exc}") from exc
 
-        for record in records:
-            yield record
+        yield records
 
         if next_page is None:
             return
@@ -252,6 +284,118 @@ def _iter_qdrant_records(client):
         offset = next_page
 
     logger.warning("Qdrant scroll превысил %d страниц, останавливаюсь", MAX_SCROLL_PAGES)
+
+
+def _same_file(file_path, root, resolved, stat):
+    try:
+        return (_resolve_audio_file(file_path, root) == resolved
+                and fingerprint(os.stat(resolved)) == fingerprint(stat))
+    except OSError:
+        return False
+
+
+def _sync_result(conn, track_id, track, payload, metrics, root, create_missing, counters):
+    """Check the real file on every pass, and recheck the catalog only for writes."""
+    if track is None and not create_missing:
+        counters["skipped_missing_track"] += 1
+        return
+
+    file_path = (track.get("file_path") if track else None) or payload.get("file_path")
+    resolved = _resolve_audio_file(file_path, root)
+    if resolved is None:
+        counters["skipped_missing_file"] += 1
+        return
+    try:
+        stat = os.stat(resolved)
+    except OSError:
+        counters["skipped_missing_file"] += 1
+        return
+
+    payload_size = _as_int(payload.get("loudness_file_size"))
+    payload_mtime = _as_int(payload.get("loudness_file_mtime_ns"))
+    if payload_size is None or payload_mtime is None:
+        counters["skipped_unverifiable"] += 1
+        return
+    if not _identity_matches(payload_size, payload_mtime, stat.st_size, stat.st_mtime_ns):
+        counters["skipped_stale"] += 1
+        return
+
+    analysis_version = payload.get("loudness_analysis_version")
+    if track is not None and _server_result_is_current(
+        track, analysis_version, stat.st_size, stat.st_mtime_ns
+    ):
+        counters["skipped_unchanged"] += 1
+        return
+
+    if not counters["dry_run"]:
+        try:
+            # The page may predate a move, deletion, or newer analysis.
+            # Only writes need to recheck the row under the writer lock.
+            with transaction(conn=conn):
+                if (get_loudness_tracks([track_id], conn=conn).get(track_id) != track
+                        or not _same_file(file_path, root, resolved, stat)):
+                    counters["skipped_stale"] += 1
+                    return
+                if track is None:
+                    rel_path = os.path.relpath(resolved, os.path.realpath(root))
+                    _create_track_from_payload(
+                        track_id, payload, rel_path, stat.st_size, stat.st_mtime_ns, conn=conn
+                    )
+                db.update_track_loudness(
+                    track_id=track_id,
+                    **metrics,
+                    status="analyzed",
+                    analysis_version=analysis_version,
+                    file_size=stat.st_size,
+                    file_mtime_ns=stat.st_mtime_ns,
+                    conn=conn,
+                )
+            if track is None:
+                counters["created"] += 1
+            counters["synced"] += 1
+        except Exception as exc:  # noqa: BLE001 - boundary: keep other tracks flowing
+            counters["failed"] += 1
+            logger.warning("Не удалось применить loudness для %s: %s", track_id, exc)
+
+    counters["would_sync"] += 1
+
+
+def _sync_page(page, root, create_missing, limit, counters):
+    """Look up a page at once, but count only records reached before the limit."""
+    records = []
+    ids = []
+    for record in page:
+        payload = record.payload or {}
+        analyzed = payload.get("loudness_status") == "analyzed"
+        metrics = _validated_metrics(payload) if analyzed else None
+        track_id = str(record.id)
+        if metrics is not None:
+            ids.append(track_id)
+        records.append((track_id, payload, metrics))
+
+    # Reuse the connection, never a write transaction, between results.
+    with (closing(get_connection()) if ids else nullcontext()) as conn:
+        tracks = get_loudness_tracks(ids, conn=conn) if ids else {}
+        seen = set()
+        for track_id, payload, metrics in records:
+            counters["examined"] += 1
+            if payload.get("loudness_status") != "analyzed":
+                counters["skipped_not_analyzed"] += 1
+                continue
+            counters["analyzed"] += 1
+            if metrics is None:
+                counters["skipped_invalid"] += 1
+                continue
+            if track_id in seen and not counters["dry_run"]:
+                # A duplicate point may follow a successful write on this page.
+                track = get_loudness_tracks([track_id], conn=conn).get(track_id)
+            else:
+                track = tracks.get(track_id)
+            seen.add(track_id)
+            _sync_result(conn, track_id, track, payload, metrics, root, create_missing, counters)
+            if limit is not None and counters["would_sync"] and counters["would_sync"] >= limit:
+                return True
+    return False
 
 
 def sync_loudness_from_qdrant(
@@ -272,77 +416,8 @@ def sync_loudness_from_qdrant(
     counters["dry_run"] = bool(dry_run)
     root = music_root or get_effective_music_dir()
 
-    for record in _iter_qdrant_records(client):
-        counters["examined"] += 1
-        payload = record.payload or {}
-        if payload.get("loudness_status") != "analyzed":
-            counters["skipped_not_analyzed"] += 1
-            continue
-        counters["analyzed"] += 1
-
-        metrics = _validated_metrics(payload)
-        if metrics is None:
-            counters["skipped_invalid"] += 1
-            continue
-
-        track_id = str(record.id)
-        track = db.get_track(track_id)
-        if track is None and not create_missing:
-            counters["skipped_missing_track"] += 1
-            continue
-
-        file_path = (track.get("file_path") if track else None) or payload.get("file_path")
-        resolved = _resolve_audio_file(file_path, root)
-        if resolved is None:
-            counters["skipped_missing_file"] += 1
-            continue
-        try:
-            stat = os.stat(resolved)
-        except OSError:
-            counters["skipped_missing_file"] += 1
-            continue
-
-        payload_size = _as_int(payload.get("loudness_file_size"))
-        payload_mtime = _as_int(payload.get("loudness_file_mtime_ns"))
-        if payload_size is None or payload_mtime is None:
-            counters["skipped_unverifiable"] += 1
-            continue
-        if not _identity_matches(payload_size, payload_mtime, stat.st_size, stat.st_mtime_ns):
-            counters["skipped_stale"] += 1
-            continue
-
-        analysis_version = payload.get("loudness_analysis_version")
-        if track is not None and _server_result_is_current(
-            track, analysis_version, stat.st_size, stat.st_mtime_ns
-        ):
-            counters["skipped_unchanged"] += 1
-            continue
-
-        counters["would_sync"] += 1
-        if not dry_run:
-            try:
-                if track is None:
-                    rel_path = os.path.relpath(resolved, os.path.realpath(root))
-                    _create_track_from_payload(
-                        track_id, payload, rel_path, stat.st_size, stat.st_mtime_ns
-                    )
-                    counters["created"] += 1
-                db.update_track_loudness(
-                    track_id=track_id,
-                    loudness_lufs=metrics["loudness_lufs"],
-                    true_peak_db=metrics["true_peak_db"],
-                    normalization_gain_db=metrics["normalization_gain_db"],
-                    status="analyzed",
-                    analysis_version=analysis_version,
-                    file_size=stat.st_size,
-                    file_mtime_ns=stat.st_mtime_ns,
-                )
-                counters["synced"] += 1
-            except Exception as exc:  # noqa: BLE001 - boundary: keep other tracks flowing
-                counters["failed"] += 1
-                logger.warning("Не удалось применить loudness для %s: %s", track_id, exc)
-
-        if limit is not None and counters["would_sync"] >= limit:
+    for page in _iter_qdrant_pages(client, create_missing):
+        if _sync_page(page, root, create_missing, limit, counters):
             break
 
     if counters["synced"] or counters["created"] or counters["failed"]:

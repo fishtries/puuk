@@ -16,6 +16,9 @@ MEDIA_TYPES = {
     ".aac": "audio/aac",
 }
 
+PREVIEW_JPEG_QUALITY = 82
+_MAX_CACHED_SOURCE = 1536 * 1024
+
 
 def extract_cover_preview(file_path: str, size: int, version=0):
     """Bounded preview cache; file identity and metadata revision invalidate it.
@@ -33,11 +36,11 @@ def _cover_preview(file_path, device, inode, length, mtime, ctime, size, version
     data, mime = extract_cover_bytes(file_path)
     if not data:
         return None, None
-    return resize_cover_image(data, size)
+    return _render_preview(data, size, PREVIEW_JPEG_QUALITY)
 
 
-def resize_cover_image(data, size):
-    """Render the same bounded JPEG representation for embedded/default artwork."""
+def _render_preview(data, size, quality):
+    """Render the same bounded JPEG representation for artwork bytes."""
     from PIL import Image, ImageOps
     with Image.open(io.BytesIO(data)) as source:
         if source.width * source.height > 16_000_000:
@@ -47,11 +50,23 @@ def resize_cover_image(data, size):
         if image.mode != 'RGB':
             image = image.convert('RGB')
         output = io.BytesIO()
-        image.save(output, format='JPEG', quality=82, optimize=True)
+        image.save(output, format='JPEG', quality=quality, optimize=True)
     result = output.getvalue()
     if len(result) > 512 * 1024:
         raise ValueError('Artwork exceeds preview output budget')
     return result, 'image/jpeg'
+
+
+# Process-local to this exact EXIF/LANCZOS/RGB conversion. At most 8 ×
+# (1.5 MiB input + 512 KiB JPEG) = 16 MiB of retained artwork per worker.
+_cached_preview = lru_cache(maxsize=8)(_render_preview)
+
+
+def resize_cover_image(data: bytes, size: int):
+    """Only cache Telegram/default previews by exact bytes, size and quality."""
+    if len(data) > _MAX_CACHED_SOURCE:
+        return _render_preview(data, size, PREVIEW_JPEG_QUALITY)
+    return _cached_preview(bytes(data), size, PREVIEW_JPEG_QUALITY)
 
 
 def get_media_type(file_path: str) -> str:

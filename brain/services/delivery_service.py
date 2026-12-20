@@ -16,6 +16,7 @@ import threading
 import time
 import uuid
 from collections import Counter
+from contextlib import closing
 from email.utils import parsedate_to_datetime
 from secrets import token_hex
 
@@ -25,6 +26,7 @@ from starlette.responses import MalformedRangeHeader, RangeNotSatisfiable
 import config
 from repositories import delivery, share_entities
 from repositories.base import deadline_context, check_deadline, get_connection
+from repositories.tracks import get_delivery_track
 from services.content_version_service import open_safe
 
 logger=logging.getLogger('puuk.delivery')
@@ -379,10 +381,12 @@ def authenticate(request,track_id=None):
 
 
 def _track(track_id,deadline,cancel,*,recover=True):
-    import db
-    if not share_entities.recovery_allowed(track_id):
-        raise unavailable()
-    row=db.get_track(track_id)
+    # Each phase gets a new snapshot. Release it before recovery or file I/O.
+    with closing(get_connection(deadline=deadline, cancel=cancel)) as conn:
+        conn.execute("BEGIN")
+        if not share_entities.recovery_allowed(track_id, conn=conn):
+            raise unavailable()
+        row = get_delivery_track(track_id, conn=conn)
     if row is None and recover:
         from services.media_locations import ensure_track_in_db
         row=ensure_track_in_db(track_id,deadline=deadline,cancel=cancel)

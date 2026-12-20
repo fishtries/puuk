@@ -9,6 +9,7 @@ import sys
 import time
 import unittest
 import uuid
+from contextlib import contextmanager
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(__file__))
@@ -28,6 +29,18 @@ from auth import (
 from security import hash_password
 
 SAMPLE_MP3 = os.path.join(os.path.dirname(__file__), "temp_audio", "Daft Punk - Around the World.mp3")
+
+
+@contextmanager
+def _recovery_lookup(points=()):
+    """Delivery uses a dedicated deadline-bound client for each recovery."""
+    with mock.patch("qdrant_client.QdrantClient") as create, \
+         mock.patch("services.media_locations.client.retrieve") as shared:
+        client = create.return_value
+        client.retrieve.return_value = points
+        yield client.retrieve
+        shared.assert_not_called()
+        assert create.call_count == client.retrieve.call_count == client.close.call_count
 
 
 class TestMediaTicket(unittest.TestCase):
@@ -134,8 +147,8 @@ class TestMediaTicket(unittest.TestCase):
     def test_10_unknown_track_is_404_no_ticket(self):
         """Неизвестный Qdrant/SQLite трек -> 404, тикет не выдаётся."""
         ghost_id = str(uuid.uuid4())
-        with mock.patch("services.media_locations.client.retrieve", return_value=[]), \
-             mock.patch("routers.streaming.create_media_ticket_with_expiry") as create_ticket:
+        with _recovery_lookup([]), \
+             mock.patch("auth.create_media_ticket_with_expiry") as create_ticket:
             resp = self.client.post("/api/media-ticket", json={"track_id": ghost_id}, headers=self.headers)
         self.assertEqual(resp.status_code, 404)
         create_ticket.assert_not_called()
@@ -230,7 +243,7 @@ class TestStreamContract(unittest.TestCase):
         return self.client.get(f"/api/stream/{track_id}", headers=headers or self.headers)
 
     def test_01_full_response_headers_and_sqlite_only_path(self):
-        with mock.patch("routers.streaming.client.retrieve") as retrieve:
+        with _recovery_lookup() as retrieve:
             with self.assertLogs("puuk.delivery", level="INFO") as captured:
                 resp = self._get(self.track_id)
         self.assertEqual(resp.status_code, 200)
@@ -285,8 +298,8 @@ class TestStreamContract(unittest.TestCase):
         self.assertEqual(resp.status_code, 404)
 
     def test_07b_missing_file_ticket_is_404_without_qdrant(self):
-        with mock.patch("routers.streaming.client.retrieve") as retrieve, \
-             mock.patch("routers.streaming.create_media_ticket_with_expiry") as create_ticket:
+        with _recovery_lookup() as retrieve, \
+             mock.patch("auth.create_media_ticket_with_expiry") as create_ticket:
             resp = self.client.post(
                 "/api/media-ticket",
                 json={"track_id": self.missing_file_track_id},
@@ -302,7 +315,7 @@ class TestStreamContract(unittest.TestCase):
         missing_id = str(uuid.uuid4())
         db.add_or_update_track(missing_id, str(self.audio_root / (missing_id + '.mp3')),
                                'Missing fixture', None, 'Contract Artist')
-        with mock.patch("routers.streaming.client.retrieve") as retrieve:
+        with _recovery_lookup() as retrieve:
             with self.assertLogs("puuk.delivery", level="WARNING") as captured:
                 resp = self._get(missing_id)
         self.assertEqual(resp.status_code, 404)
@@ -310,7 +323,7 @@ class TestStreamContract(unittest.TestCase):
         self.assertTrue(any("reason=file_missing" in line for line in captured.output))
 
     def test_09_unknown_track_id_is_404(self):
-        with mock.patch("services.media_locations.client.retrieve", return_value=[]):
+        with _recovery_lookup([]):
             resp = self._get(self.ghost_track_id)
         self.assertEqual(resp.status_code, 404)
         self.assertIsNone(db.get_track(self.ghost_track_id))
@@ -319,7 +332,7 @@ class TestStreamContract(unittest.TestCase):
         point = mock.MagicMock()
         point.id = self.ghost_track_id
         point.payload = {"file_path": "/etc/passwd", "title": "Outside", "artist": "Unknown"}
-        with mock.patch("services.media_locations.client.retrieve", return_value=[point]) as retrieve:
+        with _recovery_lookup([point]) as retrieve:
             resp = self._get(self.ghost_track_id)
         self.assertEqual(resp.status_code, 404)
         self.assertIsNone(db.get_track(self.ghost_track_id))
@@ -336,7 +349,7 @@ class TestStreamContract(unittest.TestCase):
             "artist": "Recovered Artist",
             "duration": 120.0,
         }
-        with mock.patch("services.media_locations.client.retrieve", return_value=[mock_point]) as retrieve:
+        with _recovery_lookup([mock_point]) as retrieve:
             with self.assertLogs("puuk.delivery", level="INFO") as captured:
                 resp = self._get(self.qdrant_only_track_id)
             self.assertEqual(resp.status_code, 200)
@@ -348,7 +361,7 @@ class TestStreamContract(unittest.TestCase):
 
         # Восстановленная запись становится обычным SQLite-hit: повторный stream
         # и выдача media-ticket уже не обращаются к Qdrant.
-        with mock.patch("services.media_locations.client.retrieve") as retrieve_again:
+        with _recovery_lookup() as retrieve_again:
             ticket_resp = self.client.post(
                 "/api/media-ticket", json={"track_id": self.qdrant_only_track_id}, headers=self.headers
             )
@@ -377,7 +390,7 @@ class TestStreamContract(unittest.TestCase):
             "artist": "Recovered Artist",
             "duration": 120.0,
         }
-        with mock.patch("services.media_locations.client.retrieve", return_value=[mock_point]) as retrieve:
+        with _recovery_lookup([mock_point]) as retrieve:
             resp = self.client.post(
                 "/api/media-ticket", json={"track_id": self.ticket_recovery_track_id}, headers=self.headers
             )
@@ -387,7 +400,7 @@ class TestStreamContract(unittest.TestCase):
         self.assertIsNotNone(db.get_track(self.ticket_recovery_track_id))
 
         # Восстановленный трек: воспроизведение по тикету и повторная выдача — без Qdrant.
-        with mock.patch("services.media_locations.client.retrieve") as retrieve_again:
+        with _recovery_lookup() as retrieve_again:
             stream_resp = self.client.get(resp.json()["url"])
             self.assertEqual(stream_resp.status_code, 200)
             self.assertEqual(int(stream_resp.headers["content-length"]), os.path.getsize(SAMPLE_MP3))
@@ -420,7 +433,7 @@ class TestStreamContract(unittest.TestCase):
         conn.close()
 
         # Трек удалён и в Qdrant отсутствует: recovery невозможен.
-        with mock.patch("services.media_locations.client.retrieve", return_value=[]) as retrieve:
+        with _recovery_lookup([]) as retrieve:
             resp = self.client.post(
                 "/api/media-ticket", json={"track_id": doomed_id}, headers=self.headers
             )

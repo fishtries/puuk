@@ -13,7 +13,7 @@ from metadata import AudioMetadata, clean_cover_bytes, read_audio_metadata
 from repositories import delivery
 from repositories.albums import normalize_text
 from repositories.artist_credits import CreditSource
-from repositories.base import bump_catalog_version, get_connection
+from repositories.base import bump_catalog_version, get_connection, read_connection
 from repositories.share_entities import claim_track_identity
 from services.media_locations import resolve_import_album
 
@@ -51,7 +51,7 @@ def save_result(owner_id, kind, result_id):
 
 def is_saved(owner_id, kind, result_id):
     if kind == 'track':
-        return result_id in db.get_favorite_track_ids(owner_id)
+        return db.is_favorite(owner_id, result_id)
     if kind == 'album':
         return int(result_id) in saved_album_ids(owner_id)
     if kind == 'playlist':
@@ -67,27 +67,36 @@ def saved_album_ids(owner_id):
                                              (owner_id,))}
 
 
-def saved_album_dates(owner_id):
-    with closing(get_connection()) as conn:
-        return dict(conn.execute(
-            'SELECT album_id, saved_at FROM user_saved_albums WHERE user_id=?',
-            (owner_id,),
-        ))
-
-
-def album_cover(album_id):
-    with closing(get_connection()) as conn:
+def album_cover(album_id, *, conn=None):
+    with read_connection(conn) as conn:
         row = conn.execute('SELECT image,mime FROM telegram_album_covers WHERE album_id=?', (album_id,)).fetchone()
         return tuple(row) if row else (None, None)
 
 
-def track_cover(track_id, *, preferred=False):
-    with closing(get_connection()) as conn:
+def track_cover(track_id, *, preferred=False, conn=None):
+    with read_connection(conn) as conn:
         row = conn.execute('SELECT image,mime FROM telegram_track_covers WHERE track_id=?',
                            (track_id,)).fetchone()
         if row and preferred and not _catalog_metadata_exists(conn, track_id):
             return None, None
         return tuple(row) if row else (None, None)
+
+
+def resolve_import_cover(track_id, album_id, *, conn=None):
+    """Choose preferred track, album or regular track art in one snapshot."""
+    if not album_id:
+        return track_cover(track_id, conn=conn)
+    with read_connection(conn) as conn:
+        # SQLite can get the BLOB length without loading the image. Only read
+        # the track bytes when they win, even if both covers are available.
+        track = conn.execute('SELECT length(image) FROM telegram_track_covers WHERE track_id=?',
+                             (track_id,)).fetchone()
+        if track and _catalog_metadata_exists(conn, track_id) and track[0]:
+            return track_cover(track_id, conn=conn)
+        album = album_cover(album_id, conn=conn)
+        if album[0] or not track:
+            return album
+        return track_cover(track_id, conn=conn)
 
 
 def store_track_cover(conn, track_id, image, mime):

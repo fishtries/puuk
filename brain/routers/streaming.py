@@ -18,8 +18,11 @@ from config import get_effective_music_dir, DEFAULT_COVER_PATH, DEFAULT_COVER_CO
 from fastapi import APIRouter, Depends, HTTPException, Request, Query
 from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel
+from repositories.base import read_connection
 from services.recommendation_service import client
-from services.cover_extractor import extract_cover_bytes, extract_cover_preview, resize_cover_image, extract_dominant_hex
+from services.cover_extractor import (
+    PREVIEW_JPEG_QUALITY, extract_cover_bytes, extract_cover_preview, resize_cover_image, extract_dominant_hex,
+)
 from config import COLLECTION_NAME
 
 logger = logging.getLogger("puuk.streaming")
@@ -88,16 +91,15 @@ def _recover_missing_track(track_id: str, source: str) -> Optional[dict]:
 
 def _resolve_stream_file_path(
     track_id: str,
+    *,
+    db_track: Optional[dict],
     raise_on_qdrant_error: bool = False,
-    db_track: Optional[dict] = None,
 ) -> str | None:
     """
     SQLite-first file resolution with safe path check and Qdrant fallback.
     """
     from services.media_locations import resolve_safe_music_file
     file_path = None
-    if db_track is None:
-        db_track = db.get_track(track_id)
     if db_track:
         cand_path = _resolve_db_file_path(db_track)
         if cand_path:
@@ -185,28 +187,30 @@ def get_cover_art(
     except ValueError:
         raise HTTPException(status_code=400, detail="Невалидный track_id")
 
-    db_track = db.get_track(track_id)
-    etag = _cover_etag(track_id, db_track)
-    if size is not None:
-        etag = etag[:-1] + f'-preview-{size}-jpeg82"'
-    cache_headers = {"ETag": etag, "Cache-Control": _COVER_CACHE_CONTROL}
+    # Pair the ETag with imported artwork from the same snapshot. Close it
+    # before resolving files, contacting Qdrant or decoding the image.
+    with read_connection() as conn:
+        db_track = db.get_track_cover_identity(track_id, conn=conn)
+        etag = _cover_etag(track_id, db_track)
+        if size is not None:
+            etag = etag[:-1] + f'-preview-{size}-jpeg{PREVIEW_JPEG_QUALITY}"'
+        cache_headers = {"ETag": etag, "Cache-Control": _COVER_CACHE_CONTROL}
 
-    if _etag_matches(request.headers.get("if-none-match"), etag):
-        return Response(status_code=304, headers=cache_headers)
+        if _etag_matches(request.headers.get("if-none-match"), etag):
+            return Response(status_code=304, headers=cache_headers)
+
+        try:
+            from services.telegram_import_service import resolve_import_cover
+
+            imported = resolve_import_cover(track_id, db_track.get("album_id"), conn=conn) if db_track else (None, None)
+        except Exception:
+            # Lookup errors fall back to the default, absent imports to embedded art.
+            imported = None
 
     file_path = _resolve_stream_file_path(track_id, db_track=db_track)
-
-    if file_path and os.path.isfile(file_path):
+    if file_path and os.path.isfile(file_path) and imported is not None:
         try:
-            from services.telegram_import_service import album_cover, track_cover
-
-            image_data, mime = None, None
-            if db_track and db_track.get('album_id'):
-                image_data, mime = track_cover(track_id, preferred=True)
-                if not image_data:
-                    image_data, mime = album_cover(db_track['album_id'])
-            if not image_data:
-                image_data, mime = track_cover(track_id)
+            image_data, mime = imported
             if image_data and size is not None:
                 image_data, mime = resize_cover_image(image_data, size)
             if not image_data:

@@ -53,30 +53,37 @@ def album_attribution_clause(album_alias: str = "al") -> str:
     )
 
 
+_VISIBLE_ARTISTS_SQL = """
+    SELECT ar.id, ar.name, ar.normalized_name,
+        (SELECT COUNT(*) FROM track_artists ta WHERE ta.artist_id=ar.id) AS track_count,
+        (SELECT COUNT(*) FROM album_artists aa WHERE aa.artist_id=ar.id
+            AND EXISTS (SELECT 1 FROM tracks t WHERE t.album_id=aa.album_id)) AS album_count,
+        COALESCE(
+            (SELECT MIN(track_id) FROM track_artists ta WHERE ta.artist_id=ar.id),
+            (SELECT MIN(t.id) FROM album_artists aa JOIN tracks t ON t.album_id=aa.album_id
+                WHERE aa.artist_id=ar.id)
+        ) AS cover_track_id,
+        COALESCE((SELECT CASE WHEN has_artwork THEN version ELSE 0 END
+            FROM artist_artwork aw WHERE aw.artist_id=ar.id), 0) AS artwork_version
+    FROM artists ar
+    WHERE (
+        EXISTS (SELECT 1 FROM track_artists ta WHERE ta.artist_id=ar.id)
+        OR EXISTS (SELECT 1 FROM album_artists aa JOIN tracks t ON t.album_id=aa.album_id WHERE aa.artist_id=ar.id)
+    )
+"""
+
+
 def get_artist_catalog(query: str | None = None) -> list[dict]:
-    conn = get_connection()
-    try:
-        rows = conn.execute("""
-            SELECT ar.id, ar.name, ar.normalized_name,
-                (SELECT COUNT(*) FROM track_artists ta WHERE ta.artist_id=ar.id) AS track_count,
-                (SELECT COUNT(*) FROM album_artists aa WHERE aa.artist_id=ar.id
-                    AND EXISTS (SELECT 1 FROM tracks t WHERE t.album_id=aa.album_id)) AS album_count,
-                COALESCE((SELECT MIN(track_id) FROM track_artists ta WHERE ta.artist_id=ar.id),
-                    (SELECT MIN(t.id) FROM album_artists aa JOIN tracks t ON t.album_id=aa.album_id WHERE aa.artist_id=ar.id)) AS cover_track_id,
-                COALESCE((SELECT CASE WHEN has_artwork THEN version ELSE 0 END FROM artist_artwork aw WHERE aw.artist_id=ar.id), 0) AS artwork_version
-            FROM artists ar
-            WHERE EXISTS (SELECT 1 FROM track_artists ta WHERE ta.artist_id=ar.id)
-               OR EXISTS (SELECT 1 FROM album_artists aa JOIN tracks t ON t.album_id=aa.album_id WHERE aa.artist_id=ar.id)
-            ORDER BY ar.name COLLATE NOCASE, ar.name, ar.id
-        """).fetchall()
+    with closing(get_connection()) as conn:
+        rows = conn.execute(_VISIBLE_ARTISTS_SQL + " ORDER BY ar.name COLLATE NOCASE, ar.name, ar.id").fetchall()
         needle = normalize_artist_name(query).casefold() if query else ''
         return [dict(row) for row in rows if needle in row['normalized_name'].casefold() or needle in row['name'].casefold()]
-    finally:
-        conn.close()
 
 
 def find_artist_by_id(artist_id: str) -> dict | None:
-    return next((item for item in get_artist_catalog() if item['id'] == artist_id), None)
+    with closing(get_connection()) as conn:
+        row = conn.execute(_VISIBLE_ARTISTS_SQL + " AND ar.id = ?", (artist_id,)).fetchone()
+        return dict(row) if row else None
 
 
 def get_artist_summary(artist_id: str) -> dict | None:
@@ -109,10 +116,10 @@ def get_artist_detail(artist_id: str, base_url: str, user_id: int | None = None)
     conn = get_connection()
     try:
         tracks = conn.execute("""
-            SELECT t.*, a.title AS album, COALESCE(s.play_count, 0) AS play_count
+            SELECT t.*, a.title AS album,
+                   (SELECT COUNT(*) FROM artist_play_starts p WHERE p.track_id=t.id) AS play_count
             FROM tracks t JOIN track_artists ta ON ta.track_id=t.id
             LEFT JOIN albums a ON a.id=t.album_id
-            LEFT JOIN (SELECT track_id, COUNT(*) AS play_count FROM artist_play_starts GROUP BY track_id) s ON s.track_id=t.id
             WHERE ta.artist_id=? ORDER BY play_count DESC, t.title COLLATE NOCASE, t.id LIMIT ?
         """, (artist_id, POPULAR_TRACK_LIMIT)).fetchall()
         albums = conn.execute(f"""
@@ -122,7 +129,7 @@ def get_artist_detail(artist_id: str, base_url: str, user_id: int | None = None)
             FROM albums a JOIN album_artists aa ON aa.album_id=a.id
             WHERE aa.artist_id=? AND EXISTS (SELECT 1 FROM tracks t WHERE t.album_id=a.id)
         """, (artist_id,)).fetchall()
-        albums = hydrate_album_credits(albums, conn=conn)
+        albums = hydrate_album_credits(albums, conn=conn, read_only=True)
         albums.sort(key=lambda album: (*_year_sort_value(album.get('year')), (album.get('title') or '').casefold(), album['id']))
         artist = public_artist(artist_summary, base_url)
         if credit := artist_summary.get("portrait_credit"):
@@ -139,7 +146,7 @@ def get_artist_detail(artist_id: str, base_url: str, user_id: int | None = None)
         if profile:
             artist["profile"] = dict(profile)
         return {'artist': artist,
-                'popular_tracks': hydrate_track_credits(tracks, conn=conn),
+                'popular_tracks': hydrate_track_credits(tracks, conn=conn, read_only=True),
                 'albums': [serialize_album(album, base_url) for album in albums]}
     finally:
         conn.close()

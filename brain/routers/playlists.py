@@ -8,7 +8,7 @@ import db
 from auth import get_current_user
 from config import get_base_url
 from repositories.playlists import add_playlist_entry, remove_playlist_entry, save_playlist_to_library
-from serializers import serialize_track
+from serializers import serialize_tracks
 
 router = APIRouter(prefix="/api/playlists", tags=["playlists"])
 
@@ -106,10 +106,8 @@ def get_playlist_details(playlist_id: int, request: Request, current_user: dict 
     playlist["is_saved"] = owner or is_saved(current_user["id"], "playlist", playlist_id)
     playlist["can_save"] = owner or bool(playlist.get("is_public"))
     records = db.get_playlist_tracks(playlist_id)
-    fav_ids = db.get_favorite_track_ids(current_user["id"])
-    base_url = get_base_url(request)
-    tracks = [{**serialize_track(r, base_url, fav_ids, include_lyrics=False),
-               "playlist_entry_id": r["playlist_entry_id"]} for r in records]
+    tracks = serialize_tracks(records, get_base_url(request), user_id=current_user["id"],
+                              extra_field="playlist_entry_id")
     return {"playlist": playlist, "tracks": tracks}
 
 

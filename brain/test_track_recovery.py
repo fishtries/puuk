@@ -29,7 +29,13 @@ from routers.tracks import TrackEditPayload
 class TestPathResolutionAndRecovery(unittest.TestCase):
     def setUp(self):
         self.temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp_dir.cleanup)
         self.music_dir = os.path.realpath(self.temp_dir.name)
+        # Each case assigns its own ID to the same relative path.
+        env = patch.dict(os.environ, PUUK_DB_PATH=os.path.join(self.music_dir, "catalog.db"), MUSIC_DIR=self.music_dir)
+        env.start()
+        self.addCleanup(env.stop)
+        db.init_db()
 
         # Create a dummy audio file
         self.sub_dir = os.path.join(self.music_dir, "Artists", "Rock")
@@ -39,9 +45,6 @@ class TestPathResolutionAndRecovery(unittest.TestCase):
             f.write(b"ID3dummy content")
 
         self.user = {"id": 1, "username": "admin", "role": "admin"}
-
-    def tearDown(self):
-        self.temp_dir.cleanup()
 
     def test_placeholder_never_reaches_qdrant(self):
         from services.media_locations import locate_track_file

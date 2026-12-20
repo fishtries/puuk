@@ -1,15 +1,24 @@
 """Lyrics resolution: embedded/LRCLIB/syncedlyrics sources (line-level LRC)."""
+import os
 import re
-from typing import Optional
+from concurrent.futures import CancelledError, Future
+from threading import Lock
 
 import requests
 
 import db
+from config import get_effective_music_dir
+from metadata import validate_safe_path
+from repositories import delivery, tracks
+from repositories.base import check_deadline, deadline_wait_timeout
 from lyrics_normalizer import (
     is_synced_lrc,
     parse_reference_lrc,
     inspect_reference_anchors,
 )
+
+_lookup_lock = Lock()
+_lookups = {}
 
 _LIRC_META_PATTERN = re.compile(r'^\[(ar|ti|al|by|offset|length|re|ve):', re.IGNORECASE)
 _LIRC_TIME_PATTERN = re.compile(r'\[\d{2}:\d{2}\.\d{2,3}\]')
@@ -39,134 +48,213 @@ def _empty_lyrics_response(lyrics_source, lyrics_status, lyrics_language, word_l
     }
 
 
-def get_track_lyrics_payload(track_id: str, force: bool = False):
-    """Fetches lyrics from DB. If empty (or forced), queries LRCLIB/syncedlyrics."""
-    db_track = db.get_track(track_id)
-    if not db_track:
-        from services.media_locations import ensure_track_in_db
-        db_track = ensure_track_in_db(track_id)
-    if not db_track:
+def _verified_words(track_id):
+    try:
+        return db.get_track_word_lyrics(track_id, verify_file_stat=True)
+    except Exception as exc:
+        print(f"[WordLyrics] Diagnostic error reading word lyrics for {track_id}: {exc}")
         return None
 
-    # Load verified word-level lyrics snapshot if present
-    word_lyrics = None
-    try:
-        word_lyrics = db.get_track_word_lyrics(track_id, verify_file_stat=True)
-    except Exception as e:
-        print(f"[WordLyrics] Diagnostic error reading word lyrics for {track_id}: {e}")
-        word_lyrics = None
 
-    title = db_track.get('title') or ''
-    artist = db_track.get('artist') or ''
-    lyrics_content = None if force else db_track.get('lyrics')
-    lyrics_source = None if force else db_track.get('lyrics_source')
-    lyrics_status = None if force else db_track.get('lyrics_status')
-    lyrics_language = None if force else db_track.get('lyrics_language')
-    reference_search_status = None if force else db_track.get('reference_search_status')
+def get_track_lyrics_payload(track_id: str, force: bool = False):
+    """Fetches lyrics from DB. If empty (or forced), queries LRCLIB/syncedlyrics."""
+    track = tracks.get_lyrics_snapshot(track_id)
+    if not track:
+        from services.media_locations import ensure_track_in_db
+        if ensure_track_in_db(track_id):
+            track = tracks.get_lyrics_snapshot(track_id)
+    if not track:
+        return None
 
-    has_synced_in_db = bool(lyrics_content and is_synced_lrc(lyrics_content))
+    word_lyrics = _verified_words(track_id)
+    lookup = force or (
+        not word_lyrics
+        and track["reference_search_status"] is None
+        and track["lyrics_status"] != "failed"
+        and not (track["lyrics"] and is_synced_lrc(track["lyrics"]))
+    )
+    if lookup and (track["title"] or track["artist"]):
+        result = _shared_lookup(track, force, word_lyrics)
+        if result is not None:
+            return _lyrics_payload(*result, None if force else track["lyrics_language"], word_lyrics)
 
-    # Search LRCLIB only if forced OR if no synced LRC and search was never executed before
-    # (and not superseded by an existing verified wordLyrics snapshot)
-    should_search_external = bool(
-        force
-        or (
-            not has_synced_in_db
-            and not word_lyrics
-            and reference_search_status is None
-            and (lyrics_status != 'failed' or force)
-        )
+        # An edit, replacement or deletion won the race. Serve the latest
+        # snapshot without re-running a search for the previous revision.
+        track = tracks.get_lyrics_snapshot(track_id)
+        if not track:
+            return None
+        word_lyrics = _verified_words(track_id)
+    elif force:
+        return _empty_lyrics_response(None, None, None, word_lyrics)
+
+    return _lyrics_payload(
+        track["lyrics"], track["lyrics_source"], track["lyrics_status"],
+        track["lyrics_language"], word_lyrics,
     )
 
-    if should_search_external and (title or artist):
-        try:
-            res = requests.get(
-                "https://lrclib.net/api/search",
-                params={"track_name": title, "artist_name": artist},
-                timeout=5
-            )
-            if res.status_code == 200:
-                results = res.json()
-                found_synced = None
-                if results and isinstance(results, list) and len(results) > 0:
-                    for r in results:
-                        synced = r.get("syncedLyrics")
-                        if synced and is_synced_lrc(synced):
-                            found_synced = synced
-                            break
-                if found_synced:
-                    # Atomic upgrade to lrclib_synced_lrc
-                    lyrics_content = found_synced
-                    lyrics_source = "lrclib_synced_lrc"
-                    lyrics_status = "line_synced"
-                    has_synced_in_db = True
-                    db.set_track_synced_reference(
-                        track_id,
-                        found_synced,
-                        lyrics_source="lrclib_synced_lrc",
-                        lyrics_status="line_synced",
-                        reference_search_status="found",
-                    )
-                elif not lyrics_content:
-                    plain = results[0].get("plainLyrics") if (results and isinstance(results, list) and len(results) > 0) else None
-                    if plain:
-                        lyrics_content = plain
-                        lyrics_source = "lrclib_plain"
-                        lyrics_status = "plain"
-                        db.update_track_lyrics_data(
-                            track_id,
-                            lyrics=plain,
-                            lyrics_source="lrclib_plain",
-                            lyrics_status="plain",
-                            reference_search_status="found",
-                        )
-                    else:
-                        db.update_track_lyrics_data(track_id, reference_search_status="not_found")
-                else:
-                    # Had embedded plain, but LRCLIB had no synced LRC
-                    db.set_track_reference_search_status(track_id, "not_found")
-        except Exception as e:
-            print("LRCLIB fetch error:", e)
 
-        # 2. Fallback to syncedlyrics library if still no synced lyrics found
-        if not has_synced_in_db and (not lyrics_content or force) and (title or artist):
+def _audio_stat(track):
+    try:
+        return os.stat(validate_safe_path(track["file_path"], get_effective_music_dir()))
+    except (OSError, ValueError):
+        return None
+
+
+class _Searches:
+    """Overlapping forced and ordinary lookups of one track revision."""
+
+    def __init__(self):
+        self.pending = {}
+        self.write_lock = Lock()
+        self.saved = {}
+
+    def save(self, track, stat, changes):
+        # The two searches have independent provider results. Only allow one
+        # to supersede a known write by the other, never a manual edit.
+        with self.write_lock:
+            check_deadline()
+            quality = {"line_synced": 2, "plain": 1}
+            if quality.get(self.saved.get("lyrics_status"), 0) > quality.get(changes.get("lyrics_status"), 0):
+                return False
+            if _fingerprint(_audio_stat(track)) != _fingerprint(stat):
+                return False
+            expected = {**track, **self.saved}
+            if not db.update_track_lyrics_data(
+                track["id"], expected_snapshot=expected, observed_stat=stat, **changes,
+            ):
+                return False
+            self.saved.update(changes)
+            return True
+
+
+def _fingerprint(stat):
+    return tuple(delivery.fingerprint(stat)) if stat else None
+
+
+def _shared_lookup(track, force, word_lyrics):
+    # Every caller verifies its own word timings and gets a separate response.
+    stat = _audio_stat(track)
+    # The first hash may become available between requests for the same file.
+    # Coordinate their writes but keep different versions and force modes apart.
+    version = (track["content_version"], track["fingerprint"])
+    revision = tuple((k, v) for k, v in track.items() if k not in ("content_version", "fingerprint"))
+    key = (revision, _fingerprint(stat) or version, word_lyrics and word_lyrics["revision"])
+    request = (force, version)
+    while True:
+        check_deadline()
+        with _lookup_lock:
+            searches = _lookups.get(key)
+            if searches is None:
+                searches = _lookups[key] = _Searches()
+            pending = searches.pending.get(request)
+            if pending is None or pending.done():
+                pending = searches.pending[request] = Future()
+                break
+
+        # A caller can stop waiting independently of the provider timeouts.
+        while not pending.done():
+            timeout = deadline_wait_timeout()
             try:
-                import syncedlyrics
-                search_query = f"{title} {artist}".strip()
-                found = syncedlyrics.search(search_query, synced_only=False)
-                if found:
-                    is_found_synced = is_synced_lrc(found)
-                    if is_found_synced:
-                        lyrics_content = found
-                        lyrics_source = "lrclib_synced_lrc"
-                        lyrics_status = "line_synced"
-                        has_synced_in_db = True
-                        db.set_track_synced_reference(
-                            track_id,
-                            found,
-                            lyrics_source="lrclib_synced_lrc",
-                            lyrics_status="line_synced",
-                            reference_search_status="found",
-                        )
-                    elif not lyrics_content:
-                        lyrics_content = found
-                        lyrics_source = "lrclib_plain"
-                        lyrics_status = "plain"
-                        db.update_track_lyrics_data(
-                            track_id,
-                            lyrics=found,
-                            lyrics_source="lrclib_plain",
-                            lyrics_status="plain",
-                            reference_search_status="found",
-                        )
-            except Exception as e:
-                print("syncedlyrics fallback error:", e)
+                pending.exception(timeout=timeout)
+            except TimeoutError:
+                continue
+            except CancelledError:
+                break
+        if not pending.cancelled():
+            check_deadline()
+            return pending.result()
 
-        if not lyrics_content:
-            # Mark as failed to avoid repeating failed searches on every GET
-            db.update_track_lyrics_data(track_id, lyrics_status='failed', reference_search_status='not_found')
-            lyrics_status = 'failed'
+    try:
+        result = _lookup(track, force, searches, stat)
+        pending.set_result(result)
+        return result
+    except (CancelledError, TimeoutError):
+        raise
+    except Exception as exc:
+        pending.set_exception(exc)
+        raise
+    finally:
+        with _lookup_lock:
+            if searches.pending.get(request) is pending:
+                del searches.pending[request]
+                if not searches.pending:
+                    del _lookups[key]
+        if not pending.done():
+            pending.cancel()
 
+
+def _lookup(track, force, searches, stat):
+    """Resolve both sources before publishing the result or marking a miss."""
+    check_deadline()
+    title, artist = track["title"] or "", track["artist"] or ""
+    content = None if force else track["lyrics"]
+    source = None if force else track["lyrics_source"]
+    status = None if force else track["lyrics_status"]
+    synced = False
+    changes = {}
+
+    def accept(lyrics, is_synced):
+        nonlocal content, source, status, synced
+        content, synced = lyrics, is_synced
+        source = "lrclib_synced_lrc" if synced else "lrclib_plain"
+        status = "line_synced" if synced else "plain"
+        changes.update(lyrics=content, lyrics_source=source, lyrics_status=status, reference_search_status="found")
+
+    try:
+        res = requests.get(
+            "https://lrclib.net/api/search",
+            params={"track_name": title, "artist_name": artist},
+            timeout=5,
+        )
+        if res.status_code == 200:
+            results = res.json()
+            rows = results if isinstance(results, list) else []
+            found = next((
+                text for row in rows if (text := row.get("syncedLyrics")) and is_synced_lrc(text)
+            ), None)
+            if found:
+                accept(found, True)
+            elif not content and rows and (plain := rows[0].get("plainLyrics")):
+                accept(plain, False)
+            else:
+                changes["reference_search_status"] = "not_found"
+    except CancelledError:
+        raise
+    except Exception as exc:
+        print("LRCLIB fetch error:", exc)
+
+    check_deadline()
+    if not synced and (not content or force):
+        try:
+            import syncedlyrics
+            found = syncedlyrics.search(f"{title} {artist}".strip(), synced_only=False)
+            if found:
+                is_synced = is_synced_lrc(found)
+                if is_synced or not content:
+                    accept(found, is_synced)
+        except CancelledError:
+            raise
+        except Exception as exc:
+            print("syncedlyrics fallback error:", exc)
+
+    if not content:
+        status = "failed"
+        changes.update(lyrics_status=status, reference_search_status="not_found")
+
+    check_deadline()
+    try:
+        if changes and not searches.save(track, stat, changes):
+            return None
+    except (CancelledError, TimeoutError):
+        raise
+    except Exception as exc:
+        if not content:
+            raise
+        print("Lyrics update error:", exc)
+    return content, source, status
+
+
+def _lyrics_payload(lyrics_content, lyrics_source, lyrics_status, lyrics_language, word_lyrics):
     if not lyrics_source and lyrics_content:
         lyrics_source = "embedded_synced_lrc" if is_synced_lrc(lyrics_content) else "embedded_plain"
 

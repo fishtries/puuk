@@ -6,8 +6,9 @@
 """
 import os
 import sys
+import tempfile
 import unittest
-import uuid
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(__file__))
 
@@ -25,8 +26,14 @@ def _track_id(n: int) -> str:
 class TestTracksEtag(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        tmp = tempfile.TemporaryDirectory(prefix="puuk_etag_")
+        cls.addClassCleanup(tmp.cleanup)
+        env = patch.dict(os.environ, PUUK_DB_PATH=os.path.join(tmp.name, "catalog.db"))
+        env.start()
+        cls.addClassCleanup(env.stop)
         db.init_db()
         cls.client = TestClient(app)
+        cls.addClassCleanup(cls.client.close)
         login = cls.client.post("/api/auth/login", json={"username": "admin", "password": "admin"})
         cls.token = login.json()["access_token"]
         cls.auth = {"Authorization": f"Bearer {cls.token}"}
@@ -34,20 +41,13 @@ class TestTracksEtag(unittest.TestCase):
         cls.track_id = _track_id(1)
         db.add_or_update_track(
             track_id=cls.track_id,
-            file_path="/nonexistent/etag_track.mp3",
+            file_path="nonexistent/etag_track.mp3",
             title="Etag Track",
             album_id=None,
             artist="Etag Artist",
             duration=1.0,
             file_mtime_ns=1111111111,
         )
-
-    @classmethod
-    def tearDownClass(cls):
-        conn = db.get_connection()
-        conn.execute("DELETE FROM tracks WHERE id = ?", (cls.track_id,))
-        conn.commit()
-        conn.close()
 
     def _get_window(self, limit, offset, headers=None):
         return self.client.get(
@@ -76,7 +76,7 @@ class TestTracksEtag(unittest.TestCase):
 
         db.add_or_update_track(
             track_id=_track_id(2),
-            file_path="/nonexistent/etag_track2.mp3",
+            file_path="nonexistent/etag_track2.mp3",
             title="Etag Track 2",
             album_id=None,
             artist="Etag Artist",
@@ -123,7 +123,7 @@ class TestTracksEtag(unittest.TestCase):
         temp_id = _track_id(999)
         db.add_or_update_track(
             track_id=temp_id,
-            file_path="/nonexistent/etag_del.mp3",
+            file_path="nonexistent/etag_del.mp3",
             title="Etag Delete",
             album_id=None,
             artist="Etag Artist",
@@ -131,19 +131,10 @@ class TestTracksEtag(unittest.TestCase):
         etag = self._get_window(50, 0).headers["etag"]
         self.assertEqual(self._get_window(50, 0, {"If-None-Match": etag}).status_code, 304)
 
-        db.delete_track(self.track_id)
+        db.delete_track(temp_id)
         resp = self._get_window(50, 0, {"If-None-Match": etag})
         self.assertEqual(resp.status_code, 200)
         self.assertNotEqual(resp.headers["etag"], etag)
-        # Восстанавливаем трек для tearDownClass
-        db.add_or_update_track(
-            track_id=self.track_id,
-            file_path="/nonexistent/etag_track.mp3",
-            title="Etag Track",
-            album_id=None,
-            artist="Etag Artist",
-            file_mtime_ns=1111111111,
-        )
 
     def test_07_lyrics_update_does_not_invalidate(self):
         # lyrics не входят в TRACK_SUMMARY_COLUMNS: страница каталога не меняется

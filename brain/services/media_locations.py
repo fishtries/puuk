@@ -1,4 +1,5 @@
 """Physical media location resolution: SQLite -> Qdrant fallback for track files."""
+from contextlib import ExitStack, closing
 import os
 import uuid
 from typing import Optional
@@ -151,24 +152,56 @@ def extract_full_metadata(file_path: str):
     return title, artist, album, lyrics, duration
 
 
-def ingest_music_file(file_path, *, source, expected_track_id=None, payload=None, deadline=None, cancel=None):
-    """Canonical creating ingest; parse outside SQL, claim before dependent writes."""
-    import hashlib
-    import sqlite3
-    import time
-    from metadata import read_audio_metadata, AudioMetadata, track_mutation_lock
-    from repositories import share_entities, delivery
-    from repositories.base import get_connection, check_deadline, deadline_context
-    from repositories.artist_credits import audio_artist_source
+def _ingest_stat(rel_path, root, expected=None):
+    from repositories.delivery import fingerprint
     from services.content_version_service import open_safe
-    check_deadline(deadline,cancel)
-    safe_path = _resolve_music_file_candidates(str(file_path)) if source == 'recovery' else resolve_safe_music_file(str(file_path))
-    if not safe_path:
+    try:
+        fd, stat, path = open_safe(rel_path, root)
+    except FileNotFoundError:
         return None
-    root=os.path.realpath(get_effective_music_dir())
-    rel_path=os.path.relpath(safe_path,root)
-    fd,initial,_=open_safe(rel_path,root)
     os.close(fd)
+    if path != os.path.join(root, rel_path):
+        return None
+    if expected is not None and fingerprint(expected) != fingerprint(stat):
+        return None
+    return stat
+
+
+def _ready_telegram_import(conn, rel_path, stat):
+    """Require an existing active owner, matching catalog stamps and the full file fingerprint."""
+    from repositories import delivery
+    owner = conn.execute("""
+        SELECT c.track_id FROM track_path_claims AS c
+        JOIN tracks AS t ON t.id = c.track_id AND t.file_path = c.rel_path
+        JOIN share_entities AS e ON e.entity_type = 'track' AND e.public_id = c.track_id
+        JOIN delivery_versions AS d ON d.track_id = c.track_id
+        WHERE c.rel_path = ? AND t.file_size = ? AND t.file_mtime_ns = ?
+          AND e.state = 'active' AND d.state = 'ready'
+          AND EXISTS (
+              SELECT 1 FROM telegram_track_imports
+              WHERE track_id = c.track_id AND sha256 = d.content_version
+          )
+    """, (rel_path, stat.st_size, stat.st_mtime_ns)).fetchone()
+    if owner and delivery.ready_version(owner[0], stat, conn=conn):
+        return owner[0]
+    return None
+
+
+def _planned_track_id(conn, rel_path, source, expected_track_id):
+    if source == 'recovery':
+        return str(expected_track_id)
+    claim = conn.execute('SELECT track_id FROM track_path_claims WHERE rel_path=?', (rel_path,)).fetchone()
+    if claim:
+        return claim[0]
+    historical = str(uuid.uuid5(uuid.NAMESPACE_URL, rel_path))
+    used = conn.execute(
+        "SELECT 1 FROM share_entities WHERE entity_type='track' AND public_id=?", (historical,),
+    ).fetchone()
+    return str(uuid.uuid4()) if used else historical
+
+
+def _read_ingest_metadata(safe_path, source, payload, deadline):
+    from metadata import read_audio_metadata, AudioMetadata
     if source == 'import' or deadline is None:
         meta=read_audio_metadata(safe_path)
         if payload:
@@ -187,26 +220,78 @@ def ingest_music_file(file_path, *, source, expected_track_id=None, payload=None
                 meta.duration=float(payload.get('duration') or 0)
             if not meta.genre:
                 meta.genre=payload.get('genre')
-    meta.file_size=initial.st_size; meta.file_mtime_ns=initial.st_mtime_ns
+    return meta
+
+
+def ingest_music_file(file_path, *, source, expected_track_id=None, payload=None, deadline=None, cancel=None):
+    """Read tags outside transactions and claim the path before dependent writes."""
+    import hashlib
+    import sqlite3
+    import time
+    from metadata import track_mutation_lock
+    from repositories import share_entities, delivery
+    from repositories.base import get_connection, check_deadline, deadline_context
+    from repositories.artist_credits import audio_artist_source
     check_deadline(deadline,cancel)
-    lock_end=min(deadline or float('inf'),time.monotonic()+.25)
-    with deadline_context(deadline,cancel), track_mutation_lock('ingest-path-'+hashlib.sha256(rel_path.encode()).hexdigest(),root,lock_end,cancel):
+    safe_path = _resolve_music_file_candidates(str(file_path)) if source == 'recovery' else resolve_safe_music_file(str(file_path))
+    if not safe_path:
+        return None
+    root=os.path.realpath(get_effective_music_dir())
+    rel_path=os.path.relpath(safe_path,root)
+    if '.tmp_mutations' in rel_path.split(os.sep):
+        return None
+    initial = _ingest_stat(rel_path, root)
+    if initial is None:
+        return None
+    path_lock = 'ingest-path-' + hashlib.sha256(rel_path.encode()).hexdigest()
+    with ExitStack() as stack:
+        lookup = None
+        if source == 'import' and rel_path.startswith('telegram/') and payload is None and deadline is None:
+            lookup = stack.enter_context(closing(get_connection(cancel=cancel)))
+            owner = _ready_telegram_import(lookup, rel_path, initial)
+            if owner is not None:
+                lock_end = time.monotonic() + .25
+                with (
+                    deadline_context(deadline, cancel),
+                    track_mutation_lock(path_lock, root, lock_end, cancel),
+                    track_mutation_lock(owner, root, lock_end, cancel),
+                    delivery.transaction(cancel=cancel, conn=lookup) as conn,
+                ):
+                    current = _ingest_stat(rel_path, root, initial)
+                    if current is None:
+                        return None
+                    if _ready_telegram_import(conn, rel_path, current) == owner:
+                        # Both owner and registry exist. The canonical check also
+                        # rejects retired paths and interrupted replacements.
+                        if share_entities.claim_track_identity(conn, rel_path, source, owner) != owner:
+                            return None
+                        return db.get_track(owner, conn=conn)
+            # The path may have been replaced while SQLite or a lock was busy.
+            # Never hand such a replacement to the tag reader on a probe miss.
+            if _ingest_stat(rel_path, root, initial) is None:
+                return None
+
+        # The probe is only a hint. Parse outside locks and transactions, and
+        # plan again from the current path owner even after a concurrent change.
+        meta = _read_ingest_metadata(safe_path, source, payload, deadline)
+        meta.file_size, meta.file_mtime_ns = initial.st_size, initial.st_mtime_ns
+        lock_end = min(deadline or float('inf'), time.monotonic() + .25)
+        stack.enter_context(deadline_context(deadline, cancel))
+        stack.enter_context(track_mutation_lock(path_lock, root, lock_end, cancel))
+        if lookup is None:
+            lookup = stack.enter_context(closing(get_connection(deadline=deadline, cancel=cancel)))
+        # A deadline-bound write needs a fresh busy_timeout after the lock wait.
+        reusable = lookup if deadline is None else None
         for attempt in range(2):
-            conn=get_connection(deadline=deadline,cancel=cancel)
-            try:
-                claim=conn.execute('SELECT track_id FROM track_path_claims WHERE rel_path=?',(rel_path,)).fetchone()
-                historical=str(uuid.uuid5(uuid.NAMESPACE_URL,rel_path))
-                used=conn.execute("SELECT 1 FROM share_entities WHERE entity_type='track' AND public_id=?",(historical,)).fetchone()
-                planned=(str(expected_track_id) if source=='recovery' else claim[0] if claim else str(uuid.uuid4()) if used else historical)
-            finally:
-                conn.close()
+            planned = _planned_track_id(lookup, rel_path, source, expected_track_id)
             with track_mutation_lock(planned,root,lock_end,cancel):
-                fd,current,_=open_safe(rel_path,root)
-                os.close(fd)
-                if delivery.fingerprint(initial)!=delivery.fingerprint(current):
-                    return None
                 try:
-                    with delivery.transaction(deadline,cancel) as conn:
+                    with delivery.transaction(deadline, cancel, conn=reusable) as conn:
+                        # An interrupted replacement can be cleaned up while we wait
+                        # for SQLite. Revalidate under the same lock as the claim.
+                        current = _ingest_stat(rel_path, root, initial)
+                        if current is None:
+                            return None
                         canonical=share_entities.claim_track_identity(conn,rel_path,source,planned)
                         if canonical is None:
                             return None
@@ -238,7 +323,8 @@ def ingest_music_file(file_path, *, source, expected_track_id=None, payload=None
                         result=db.get_track(canonical,conn=conn)
                     # Returned ID is the sole ID callers may publish downstream.
                     if previous and (previous.get('file_size')!=meta.file_size or previous.get('file_mtime_ns')!=meta.file_mtime_ns):
-                        db.reset_track_loudness_pending(canonical,file_size=meta.file_size,file_mtime_ns=meta.file_mtime_ns)
+                        db.reset_track_loudness_pending(canonical, file_size=meta.file_size,
+                                                        file_mtime_ns=meta.file_mtime_ns, expected_track=result)
                     if payload and payload.get('loudness_status')=='analyzed':
                         db.update_track_loudness(canonical,payload.get('loudness_lufs'),payload.get('true_peak_db'),
                             payload.get('normalization_gain_db'),status='analyzed',analysis_version=payload.get('loudness_analysis_version'),
@@ -291,7 +377,9 @@ def resolve_import_album(track_id, title, album_artist, year=None, artist_source
     return db.resolve_album(title,album_artist=album_artist or '',year=year,artist_source=artist_source,conn=conn)
 
 
-def ensure_track_in_db(track_id: str, payload: Optional[dict] = None, *, deadline=None, cancel=None) -> Optional[dict]:
+def ensure_track_in_db(
+    track_id: str, payload: Optional[dict] = None, *, deadline=None, cancel=None, return_existing: bool = True,
+) -> Optional[dict]:
     from repositories.share_entities import recovery_allowed
     from repositories.base import deadline_context, check_deadline
     import time
@@ -308,7 +396,8 @@ def ensure_track_in_db(track_id: str, payload: Optional[dict] = None, *, deadlin
                 raise
             return None
         if row:
-            return row
+            # A concurrent restore after the page lookup must not count as our recovery.
+            return row if return_existing else None
         point_id=qdrant_point_id(track_id)
         if payload is None and point_id is not None:
             dedicated=None

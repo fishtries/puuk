@@ -11,28 +11,35 @@ Design constraints:
     placeholders; the worker performs the actual analysis.
   * The Qdrant client is always injected so the logic is testable without a
     live instance.
-  * Re-running is idempotent: existing points (including their vectors and
-    processing state) are never touched, and a ready vector is never reset to a
-    zero placeholder.
+  * Reconciliation leaves existing points untouched. A replacement import
+    may refresh payload fields on an existing point, preserving the vector.
 
-Concurrency note: Qdrant offers no conditional "insert only if absent" upsert.
-Two server processes (API reconciliation, scan, bot) can race, so reconciles are
-serialized per process and point existence is re-checked immediately before
-writing placeholders. The remaining cross-process window is deliberately
-narrowed, not claimed to be atomic.
+Concurrency note: the minimum supported Qdrant client lacks conditional
+"insert only if absent" upserts. Full reconciles are serialized per process.
+Each write batch rechecks point existence, catalog identity and file identity.
+Another writer can still race between these checks and the write.
 """
 from __future__ import annotations
 
 import logging
 import os
+import re
 import threading
 import uuid
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from contextlib import closing, contextmanager
+from itertools import islice
+from stat import S_ISREG
+from typing import Any, Dict, Iterable, List, NamedTuple, Optional, Tuple
 
+from qdrant_client import models
 from qdrant_client.models import PointStruct
 
 import db
 from config import COLLECTION_NAME, QDRANT_CONNECTION, get_effective_music_dir
+from repositories.base import get_connection, read_connection, sqlite_batches
+from repositories.delivery import fingerprint
+from repositories.recording_reviews import revision
+from repositories.tracks import get_embedding_candidates
 
 logger = logging.getLogger(__name__)
 
@@ -40,6 +47,7 @@ VECTOR_SIZE = 400
 DEFAULT_LOUDNESS_ANALYSIS_VERSION = "r128-v1"
 RETRIEVE_BATCH_SIZE = 250
 UPSERT_BATCH_SIZE = 100
+_CANONICAL_UUID = re.compile(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}")
 
 # Serializes reconciles inside a single process (API periodic task, scan, bot).
 _RECONCILE_LOCK = threading.Lock()
@@ -78,6 +86,8 @@ def coerce_point_id(track_id: Any) -> Optional[Any]:
     if track_id is None:
         return None
     raw = str(track_id)
+    if _CANONICAL_UUID.fullmatch(raw):
+        return raw
     try:
         return str(uuid.UUID(raw))
     except (ValueError, AttributeError, TypeError):
@@ -89,8 +99,8 @@ def coerce_point_id(track_id: Any) -> Optional[Any]:
     return None
 
 
-def _resolve_relative_file(file_path: Any, music_root: str) -> Optional[str]:
-    """Returns the relative path when it safely points to a file inside music_root.
+def _resolve_audio_file(file_path: Any, music_root: str) -> Optional[Tuple[str, os.stat_result]]:
+    """Resolve a regular file inside the caller's canonical music root.
 
     Paths that escape the music root, point to directories, or do not exist are
     rejected. No basename fallback is applied: an unverifiable path must never
@@ -98,14 +108,23 @@ def _resolve_relative_file(file_path: Any, music_root: str) -> Optional[str]:
     """
     if not file_path or not isinstance(file_path, str) or not file_path.strip():
         return None
-    root = os.path.realpath(music_root)
-    candidate = file_path if os.path.isabs(file_path) else os.path.join(root, file_path)
-    target = os.path.realpath(candidate)
-    if target != root and not target.startswith(root + os.sep):
+    try:
+        target = os.path.realpath(os.path.join(music_root, file_path))
+        if not target.startswith(music_root + os.sep):
+            return None
+        stat = os.stat(target)
+    except (OSError, ValueError):
         return None
-    if not os.path.isfile(target):
+    if not S_ISREG(stat.st_mode):
         return None
-    return os.path.relpath(target, root)
+    return target[len(music_root) + 1:], stat
+
+
+def _verified_file_stat(file_path, root, relative, expected_fingerprint):
+    audio = _resolve_audio_file(file_path, root)
+    if audio and audio[0] == relative and fingerprint(audio[1]) == expected_fingerprint:
+        return audio[1]
+    return None
 
 
 def _loudness_payload(track: Any, stat: os.stat_result) -> Dict[str, Any]:
@@ -171,7 +190,7 @@ def _build_payload(track: Any, rel_path: str, stat: os.stat_result) -> Dict[str,
     return payload
 
 
-def _retrieve_existing_keys(client, point_ids: List[Any]) -> set:
+def retrieve_existing_keys(client, point_ids: List[Any]) -> set:
     """Returns the string keys of ids that already exist in Qdrant.
 
     Any read failure is surfaced as ``EmbeddingQueueError``: treating an error
@@ -191,36 +210,80 @@ def _retrieve_existing_keys(client, point_ids: List[Any]) -> set:
             raise EmbeddingQueueError(
                 f"Не удалось прочитать существующие точки Qdrant: {exc}"
             ) from exc
-        keys.update(str(record.id) for record in records)
+        requested = set(batch)
+        for record in records:
+            pid = record.id if record.id in requested else coerce_point_id(record.id)
+            if pid not in requested:
+                raise EmbeddingQueueError("Неожиданный ID в ответе Qdrant при сверке очереди")
+            keys.add(str(pid))
     return keys
 
 
-def _upsert_placeholders(client, points: List[Tuple[Any, Dict[str, Any]]]) -> Tuple[int, int]:
-    """Writes zero-vector placeholders, guarding against concurrent writes.
+class _Candidate(NamedTuple):
+    point_id: Any
+    track: Any
+    relative: str
+    fingerprint: list[int]
 
-    Immediately before each batch write the points are re-read: a track that
-    became ready (vector computed) after our first read must never be reset to a
-    zero placeholder. Returns (created, failed).
-    """
-    created = 0
-    failed = 0
-    for start in range(0, len(points), UPSERT_BATCH_SIZE):
-        batch = points[start:start + UPSERT_BATCH_SIZE]
-        recheck = _retrieve_existing_keys(client, [pid for pid, _ in batch])
-        batch = [(pid, payload) for pid, payload in batch if str(pid) not in recheck]
-        if not batch:
+
+def _valid_candidates(tracks, root, counters):
+    seen_keys = set()
+    for track in tracks:
+        counters["examined"] += 1
+        point_id = coerce_point_id(_value(track, "id"))
+        if point_id is None:
+            counters["invalid_id"] += 1
             continue
-        structs = [
-            PointStruct(id=pid, vector=[0.0] * VECTOR_SIZE, payload=payload)
-            for pid, payload in batch
-        ]
-        try:
-            client.upsert(collection_name=COLLECTION_NAME, points=structs, wait=True)
-            created += len(structs)
-        except Exception as exc:  # noqa: BLE001 - boundary: keep processing other batches
-            failed += len(structs)
-            logger.error("Не удалось записать %d точек очереди Qdrant: %s", len(structs), exc)
-    return created, failed
+        key = str(point_id)
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+
+        audio = _resolve_audio_file(_value(track, "file_path"), root)
+        if audio is None:
+            counters["missing_file"] += 1
+            continue
+        relative, stat = audio
+        yield _Candidate(point_id, track, relative, fingerprint(stat))
+
+
+def _catalog_file(track):
+    return track["file_path"], track["file_size"], track["file_mtime_ns"]
+
+
+def _upsert_placeholders(client, batch, root, catalog, details) -> Tuple[int, int]:
+    """Preserve newly ready vectors and skip recordings that changed during I/O."""
+    recheck = retrieve_existing_keys(client, [item.point_id for item in batch])
+    batch = [item for item in batch if str(item.point_id) not in recheck]
+    if not batch:
+        return 0, 0
+    if catalog is not None:
+        ids = [item.track["id"] for item in batch]
+        current = {row["id"]: _catalog_file(row) for row in get_embedding_candidates(catalog, ids)}
+
+    points = []
+    for item in batch:
+        track = item.track
+        if catalog is not None:
+            key = item.track["id"]
+            version = _catalog_file(item.track)
+            track = details.get(key)
+            if track is None or _catalog_file(track) != version or current.get(key) != version:
+                continue
+        stat = _verified_file_stat(track["file_path"], root, item.relative, item.fingerprint)
+        if stat is None:
+            continue
+        points.append(PointStruct(
+            id=item.point_id, vector=[0.0] * VECTOR_SIZE, payload=_build_payload(track, item.relative, stat)
+        ))
+    if not points:
+        return 0, 0
+    try:
+        client.upsert(collection_name=COLLECTION_NAME, points=points, wait=True)
+        return len(points), 0
+    except Exception as exc:  # noqa: BLE001 - boundary: keep processing other batches
+        logger.error("Не удалось записать %d точек очереди Qdrant: %s", len(points), exc)
+        return 0, len(points)
 
 
 def _empty_counters() -> Dict[str, int]:
@@ -241,104 +304,228 @@ def enqueue_missing_tracks(
     *,
     dry_run: bool = False,
     limit: Optional[int] = None,
+    catalog=None,
 ) -> Dict[str, Any]:
     """Creates Qdrant queue points for tracks that lack one.
 
     Existing points are left untouched so vectors and processing state survive a
     repeated reconciliation. Only tracks whose audio file is present inside the
-    music root and whose id is a valid Qdrant point id can be enqueued.
+    music root and whose id is a valid Qdrant point id can be enqueued. For a
+    catalog pass, read full metadata only for IDs to be written.
     """
     counters = _empty_counters()
     counters["dry_run"] = bool(dry_run)
     counters["would_enqueue"] = 0
 
-    root = music_root or get_effective_music_dir()
-    candidates: List[Tuple[Any, Dict[str, Any]]] = []
-    seen_keys: set = set()
+    root = os.path.realpath(music_root) if music_root else get_effective_music_dir()
+    candidates = _valid_candidates(tracks, root, counters)
+    to_create = []
+    missing = 0
+    # Finish all existence checks before any writes. Retain only actionable gaps.
+    while batch := list(islice(candidates, RETRIEVE_BATCH_SIZE)):
+        existing = retrieve_existing_keys(client, [item.point_id for item in batch])
+        counters["existing"] += len(existing)
+        for item in batch:
+            if str(item.point_id) in existing:
+                continue
+            missing += 1
+            if not dry_run and (limit is None or limit < 0 or missing <= limit):
+                to_create.append(item)
+    # Keep the original slice semantics, including negative CLI limits, without
+    # retaining the full list in dry runs or when only a few IDs are requested.
+    counters["would_enqueue"] = len(range(missing)[:limit])
 
-    for track in tracks:
-        counters["examined"] += 1
-        point_id = coerce_point_id(_value(track, "id"))
-        if point_id is None:
-            counters["invalid_id"] += 1
-            continue
-        key = str(point_id)
-        if key in seen_keys:
-            continue
-        seen_keys.add(key)
-
-        rel_path = _resolve_relative_file(_value(track, "file_path"), root)
-        if rel_path is None:
-            counters["missing_file"] += 1
-            continue
-
-        stat = os.stat(os.path.join(root, rel_path))
-        candidates.append((point_id, _build_payload(track, rel_path, stat)))
-
-    if not candidates:
+    if dry_run or not counters["would_enqueue"]:
         return counters
 
-    existing = _retrieve_existing_keys(client, [pid for pid, _ in candidates])
-    counters["existing"] = len(existing)
-
-    to_create = [(pid, payload) for pid, payload in candidates if str(pid) not in existing]
-    if limit is not None:
-        to_create = to_create[:limit]
-    counters["would_enqueue"] = len(to_create)
-
-    if dry_run or not to_create:
-        return counters
-
-    created, failed = _upsert_placeholders(client, to_create)
-    counters["enqueued"] = created
-    counters["failed"] = failed
+    del to_create[counters["would_enqueue"]:]
+    for page in sqlite_batches(to_create):
+        details = {}
+        if catalog is not None:
+            # The SQLite ID may differ from the normalized Qdrant ID. End this
+            # snapshot before the network request so the recheck sees new changes.
+            ids = [item.track["id"] for item in page]
+            with catalog:
+                catalog.execute("BEGIN")
+                rows = db.get_tracks_for_embedding_reconcile(ids, conn=catalog)
+                details = {row["id"]: row for row in rows}
+        for start in range(0, len(page), UPSERT_BATCH_SIZE):
+            batch = page[start:start + UPSERT_BATCH_SIZE]
+            created, failed = _upsert_placeholders(client, batch, root, catalog, details)
+            counters["enqueued"] += created
+            counters["failed"] += failed
     logger.info("Очередь embedding: %s", counters)
     return counters
 
 
-def publish_import_analysis(music_root):
-    """Send a bounded batch of catalog imports to the existing heavy worker."""
-    from contextlib import closing
-    from repositories.base import get_connection
-    from repositories.recording_reviews import revision
+@contextmanager
+def _queue_client():
+    """Own the client for one synchronous pass, even if its awaiter is cancelled."""
+    client = get_qdrant_client(timeout=5)
+    try:
+        yield client
+    finally:
+        close = getattr(client, "close", None)
+        if callable(close):
+            try:
+                close()
+            except Exception as exc:
+                logger.warning("Не удалось закрыть Qdrant-клиент: %s", exc)
 
+
+def run_embedding_reconcile(*, dry_run: bool = False, limit: Optional[int] = None) -> Dict[str, Any]:
+    with _queue_client() as client:
+        return reconcile_embedding_queue(client, dry_run=dry_run, limit=limit)
+
+
+def _delete_import_jobs(jobs):
+    """A new revision, refresh request, path or review block wins over our snapshot."""
+    if not jobs:
+        return
+    with closing(get_connection()) as conn, conn:
+        conn.executemany("""
+            DELETE FROM telegram_import_analysis
+            WHERE track_id=:track_id AND revision=:revision AND refresh=:refresh
+              AND EXISTS (SELECT 1 FROM tracks WHERE id=:track_id AND audio_review_blocked=0
+                          AND file_path=:file_path AND file_size IS :file_size
+                          AND file_mtime_ns IS :file_mtime_ns)
+        """, jobs)
+
+
+def _pending_imports(root):
+    with closing(get_connection()) as conn:
+        rows = conn.execute("""
+            SELECT i.track_id, i.revision, i.refresh, t.file_path, t.file_size, t.file_mtime_ns
+            FROM telegram_import_analysis i JOIN tracks t ON t.id=i.track_id
+            WHERE t.audio_review_blocked=0 LIMIT 20
+        """).fetchall()
+    pending, obsolete = {}, []
+    for row in rows:
+        job = dict(row)
+        audio = _resolve_audio_file(job["file_path"], root)
+        if not audio:
+            continue
+        relative, stat = audio
+        if job["revision"] != revision(job) or job["revision"] != f"{stat.st_size}:{stat.st_mtime_ns}":
+            obsolete.append(job)
+            continue
+        pid = coerce_point_id(job["track_id"])
+        if pid is not None:
+            pending.setdefault(pid, dict(job, relative=relative, fingerprint=fingerprint(stat)))
+    # Discard only jobs that were already obsolete on entry, never a change during I/O.
+    _delete_import_jobs(obsolete)
+    return pending
+
+
+def _import_file_stat(job, root):
+    return _verified_file_stat(job["file_path"], root, job["relative"], job["fingerprint"])
+
+
+def _import_points(client, jobs):
+    refresh = any(job["refresh"] for job in jobs.values())
+    records = client.retrieve(
+        collection_name=COLLECTION_NAME, ids=list(jobs), with_vectors=False,
+        with_payload=["file_path", "file_size", "file_mtime_ns"] if refresh else False,
+    )
+    points = {}
+    for record in records:
+        pid = coerce_point_id(record.id)
+        if pid not in jobs or pid in points:
+            raise EmbeddingQueueError("Неожиданный ID в ответе Qdrant на сверку импортов")
+        points[pid] = dict(record.payload or {}) if refresh else {}
+    return points
+
+
+def _plan_imports(jobs, points, *, previous=None):
+    """Keep a changed point for a later pass unless it already satisfies the job."""
+    done, writes = [], {}
+    for pid, job in jobs.items():
+        payload = points.get(pid)
+        # Plain imports require only existence. Replacements also need the right recording.
+        if payload is not None:
+            matches = (payload.get("file_path") == job["relative"]
+                       and payload.get("file_mtime_ns") == job["file_mtime_ns"]
+                       and payload.get("file_size", job["file_size"]) == job["file_size"])
+            if not job["refresh"] or matches:
+                done.append(job)
+                continue
+        if previous is None or payload == previous.get(pid):
+            writes[pid] = job
+    return done, writes
+
+
+def _write_imports(client, jobs, points, root):
+    from services.loudness_sync_service import has_current_analysis
+
+    ids = [job["track_id"] for job in jobs.values()]
+    binds = ",".join("?" for _ in ids)
+    # Load job state and effective credits in one short snapshot after the last network read.
+    with read_connection() as conn:
+        current = {row["track_id"]: (row["revision"], row["refresh"]) for row in conn.execute(
+            f"SELECT track_id, revision, refresh FROM telegram_import_analysis WHERE track_id IN ({binds})", ids
+        )}
+        tracks = {t["id"]: t for t in db.get_tracks_for_embedding_reconcile(ids, conn=conn)}
+    operations, submitted = [], []
+    for pid, job in jobs.items():
+        tid = job["track_id"]
+        track = tracks.get(tid)
+        if current.get(tid) != (job["revision"], job["refresh"]):
+            continue
+        if not track or track["audio_review_blocked"] or _catalog_file(track) != _catalog_file(job):
+            continue
+        stat = _import_file_stat(job, root)
+        if not stat:
+            continue
+        try:
+            payload = _build_payload(track, job["relative"], stat)
+            if payload["loudness_status"] == "analyzed" and not has_current_analysis(payload, stat):
+                # A partial analysis must still be picked up by the worker.
+                payload.update(_loudness_payload({}, stat))
+        except (TypeError, ValueError, OverflowError) as exc:
+            logger.warning("Не удалось подготовить импорт %s: %s", tid, exc)
+            continue
+        if pid in points:
+            payload.update(auto_genres=None, auto_genre_status=None)
+            operation = models.SetPayloadOperation(set_payload=models.SetPayload(points=[pid], payload=payload))
+        else:
+            point = PointStruct(id=pid, vector=[0.0] * VECTOR_SIZE, payload=payload)
+            operation = models.UpsertOperation(upsert=models.PointsList(points=[point]))
+        operations.append(operation)
+        submitted.append(job)
+
+    if not operations:
+        return []
+    # One operation per job gives a distinct completion status in the same order.
+    results = client.batch_update_points(collection_name=COLLECTION_NAME, update_operations=operations, wait=True)
+    if len(results) != len(submitted):
+        raise EmbeddingQueueError("Неполный ответ Qdrant на запись импортов")
+    completed = [job for job, result in zip(submitted, results)
+                 if getattr(result, "status", None) == models.UpdateStatus.COMPLETED]
+    if len(completed) != len(submitted):
+        logger.warning("Qdrant подтвердил %d из %d импортов", len(completed), len(submitted))
+    return completed
+
+
+def publish_import_analysis(music_root):
+    """Send up to 20 imports, rechecking both stores before mutating either one."""
     if not is_queue_delivery_enabled():
         return
-    with closing(get_connection()) as conn:
-        pending = conn.execute("""SELECT i.track_id,i.revision,i.refresh FROM telegram_import_analysis i
-            JOIN tracks t ON t.id=i.track_id WHERE t.audio_review_blocked=0 LIMIT 20""").fetchall()
-    if not pending:
+    root = os.path.realpath(music_root)
+    jobs = _pending_imports(root)
+    if not jobs:
         return
-    tracks = db.get_tracks_by_ids([row['track_id'] for row in pending])
-    with closing(get_qdrant_client(timeout=5)) as client:
-        for row in pending:
-            track_id = row['track_id']
-            track = tracks.get(track_id)
-            if not track:
-                continue
-            relative = _resolve_relative_file(track['file_path'], music_root)
-            if not relative:
-                continue
-            stat = os.stat(os.path.join(music_root, relative))
-            if row['revision'] != revision(track) or row['revision'] != f'{stat.st_size}:{stat.st_mtime_ns}':
-                with closing(get_connection()) as conn, conn:
-                    conn.execute('DELETE FROM telegram_import_analysis WHERE track_id=? AND revision=?',
-                                 (track_id, row['revision']))
-                continue
-            points = client.retrieve(collection_name=COLLECTION_NAME, ids=[track_id], with_payload=True)
-            if not points:
-                result = enqueue_missing_tracks(client, [track], str(music_root))
-                if result['failed']:
-                    continue
-            elif row['refresh']:
-                payload = points[0].payload or {}
-                if payload.get('file_mtime_ns') != stat.st_mtime_ns or payload.get('file_path') != relative:
-                    update = _build_payload(track, relative, stat)
-                    update.update(auto_genres=None, auto_genre_status=None)
-                    client.set_payload(collection_name=COLLECTION_NAME, payload=update, points=[track_id], wait=True)
-            with closing(get_connection()) as conn, conn:
-                conn.execute('DELETE FROM telegram_import_analysis WHERE track_id=? AND revision=?',
-                             (track_id, row['revision']))
+    with _queue_client() as client:
+        points = _import_points(client, jobs)
+        done, writes = _plan_imports(jobs, points)
+        try:
+            if writes:
+                latest = _import_points(client, writes)
+                ready, unchanged = _plan_imports(writes, latest, previous=points)
+                done.extend(ready)
+                if unchanged:
+                    done.extend(_write_imports(client, unchanged, latest, root))
+        finally:
+            _delete_import_jobs([job for job in done if _import_file_stat(job, root)])
 
 
 def reconcile_embedding_queue(
@@ -352,6 +539,8 @@ def reconcile_embedding_queue(
     Runs independently of whether the current pass created any SQLite rows:
     backlog tracks that already exist in the catalog are recovered too.
     """
-    with _RECONCILE_LOCK:
-        tracks = db.get_tracks_for_embedding_reconcile()
-        return enqueue_missing_tracks(client, tracks, None, dry_run=dry_run, limit=limit)
+    with _RECONCILE_LOCK, closing(get_connection()) as conn:
+        return enqueue_missing_tracks(
+            client, get_embedding_candidates(conn), dry_run=dry_run, limit=limit,
+            catalog=conn,
+        )

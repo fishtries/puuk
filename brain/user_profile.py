@@ -8,7 +8,7 @@ from qdrant_client import QdrantClient
 # Ensure brain path is available
 sys.path.insert(0, os.path.dirname(__file__))
 import db
-from repositories.wave import get_taste_revision, taste_snapshot
+from repositories.wave import get_taste_revision, taste_snapshot, wave_profile_metadata
 from services.taste_profile import track_weights, centroid, instant
 
 COLLECTION_NAME = "tracks"
@@ -94,15 +94,17 @@ def should_recompute_embedding(user_id: int, threshold: int = 10, hours: int = 2
     3. Если прошло >= hours часов с последнего обновления.
     """
     cached = db.get_user_embedding_metadata(user_id)
-    if cached is None:
+    revision = get_taste_revision(user_id) if cached and cached.get("source_revision") is not None else None
+    return embedding_needs_refresh(cached, revision, threshold=threshold, hours=hours)
+
+
+def embedding_needs_refresh(metadata, revision, threshold: int = 10, hours: int = 24) -> bool:
+    """Apply the same freshness rules to metadata already read by a caller."""
+    source = metadata.get("source_revision") if metadata else None
+    if source is None or revision is None or revision - source >= threshold:
         return True
 
-    # 1. Проверка по количеству новых прослушиваний
-    revision = cached.get("source_revision")
-    if revision is None or get_taste_revision(user_id) - revision >= threshold:
-        return True
-
-    updated_at = cached.get('updated_at')
+    updated_at = metadata.get('updated_at')
     if updated_at:
         try:
             return (datetime.now(timezone.utc) - instant(updated_at)).total_seconds() >= hours * 3600
@@ -111,16 +113,21 @@ def should_recompute_embedding(user_id: int, threshold: int = 10, hours: int = 2
 
     return False
 
-def update_user_embedding_async(user_id: int, qdrant_client: QdrantClient):
-    """
-    Фоновый пересчет вектора пользователя и сохранение в БД.
-    """
+
+def update_user_embedding_async(user_id: int, qdrant_client: QdrantClient, *, source_revision=None) -> bool:
+    """Report success only if the background result is still current after the write."""
     try:
-        revision = get_taste_revision(user_id)
+        revision = source_revision if source_revision is not None else get_taste_revision(user_id)
         embedding = compute_user_embedding(user_id, qdrant_client)
-        if embedding is not None:
-            track_count = len(db.get_user_listening_history(user_id, limit=100))
-            db.set_user_embedding(user_id, embedding, track_count, source_revision=revision)
-            print(f"[UserProfile] Профиль вкусов пользователя #{user_id} успешно обновлен ({track_count} треков).")
+        if embedding is None:
+            return False
+        track_count = len(db.get_user_listening_history(user_id, limit=100))
+        db.set_user_embedding(user_id, embedding, track_count, source_revision=revision)
+        stored = wave_profile_metadata(user_id, revision, embedding)
+        if not stored or stored["source_revision"] != revision:
+            return False
+        print(f"[UserProfile] Профиль вкусов пользователя #{user_id} успешно обновлен ({track_count} треков).")
+        return True
     except Exception as e:
         print(f"[UserProfile] Ошибка при фоновом обновлении профиля пользователя #{user_id}: {e}")
+        return False

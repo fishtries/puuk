@@ -1,13 +1,13 @@
 """Durable version preparation, actual CDN exposure, and purge reservation.
 
-Prepared/direct versions never consume purge capacity. All mutating helpers with
-``conn`` execute within the caller's transaction and never commit it.
+Prepared/direct versions never consume purge capacity. Only ``transaction``
+owns the commit. Mutations given ``conn`` run within the caller's transaction.
 """
 import json
 import time
 import uuid
 from contextlib import contextmanager
-from repositories.base import get_connection, check_deadline
+from repositories.base import get_connection, check_deadline, sqlite_batches
 
 CAPACITY = 10000
 DRAIN_SECONDS = 3630
@@ -18,8 +18,17 @@ def fingerprint(st):
 
 
 @contextmanager
-def transaction(deadline=None,cancel=None):
-    conn = get_connection(deadline=deadline,cancel=cancel)
+def transaction(deadline=None, cancel=None, *, conn=None):
+    """Start a write transaction, optionally on the caller's idle connection."""
+    own = conn is None
+    if own:
+        conn = get_connection(deadline=deadline, cancel=cancel)
+    elif conn.in_transaction:
+        # Reject before entering the rollback handler. The active transaction
+        # belongs to the caller.
+        raise ValueError("transaction_already_active")
+    else:
+        check_deadline(deadline, cancel)
     try:
         conn.execute('BEGIN IMMEDIATE')
         yield conn
@@ -29,7 +38,8 @@ def transaction(deadline=None,cancel=None):
         conn.rollback()
         raise
     finally:
-        conn.close()
+        if own:
+            conn.close()
 
 
 def get_version(track_id, *, conn=None):
@@ -41,6 +51,18 @@ def get_version(track_id, *, conn=None):
     finally:
         if own:
             conn.close()
+
+
+def get_content_versions(track_ids, *, conn) -> dict[str, str | None]:
+    """Ready version labels for DTOs only. Serving audio still requires ready_version."""
+    versions = {}
+    for batch in sqlite_batches(list(dict.fromkeys(track_ids))):
+        binds = ",".join("?" for _ in batch)
+        versions.update(conn.execute(
+            f"""SELECT track_id, content_version FROM delivery_versions
+                WHERE state = 'ready' AND track_id IN ({binds})""", batch,
+        ))
+    return versions
 
 
 def ready_version(track_id, st, *, conn=None):

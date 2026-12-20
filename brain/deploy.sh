@@ -68,7 +68,7 @@ if [ "$DRY_RUN" = true ]; then
 fi
 echo "================================================"
 
-RSYNC_ARGS=(
+COMMON_RSYNC_ARGS=(
     -avz
     --info=progress2
     -e "ssh -p $SERVER_PORT -o ConnectTimeout=10"
@@ -76,8 +76,17 @@ RSYNC_ARGS=(
     --exclude '.venv/'
     --exclude '__pycache__/'
     --exclude '*.pyc'
+)
+
+if [ "$DRY_RUN" = true ]; then
+    COMMON_RSYNC_ARGS+=(-n)
+fi
+
+RSYNC_ARGS=(
+    "${COMMON_RSYNC_ARGS[@]}"
     --exclude '.git/'
     --exclude 'temp_audio/'
+    --exclude 'artist_artwork/'
     --exclude '.tmp*'
     --exclude '*.log'
     --exclude '.DS_Store'
@@ -90,10 +99,6 @@ RSYNC_ARGS=(
 
 if [ "$DO_DELETE" = true ]; then
     RSYNC_ARGS+=(--delete)
-fi
-
-if [ "$DRY_RUN" = true ]; then
-    RSYNC_ARGS+=(-n)
 fi
 
 echo "📦 Синхронизация файлов brain..."
@@ -110,13 +115,7 @@ if [ -d "$BOT_LOCAL_DIR" ]; then
     echo ""
     echo "🤖 Синхронизация Telegram-бота ($BOT_LOCAL_DIR -> $BOT_REMOTE_DIR)..."
     BOT_RSYNC_ARGS=(
-        -avz
-        --info=progress2
-        -e "ssh -p $SERVER_PORT -o ConnectTimeout=10"
-        --exclude 'venv/'
-        --exclude '.venv/'
-        --exclude '__pycache__/'
-        --exclude '*.pyc'
+        "${COMMON_RSYNC_ARGS[@]}"
         --exclude '.env'
         --exclude 'state/'
     )

@@ -59,6 +59,8 @@ class AlbumRepositoryTest(unittest.TestCase):
         self.assertNotIn(empty, ids)
 
         row = next(r for r in db.get_albums_catalog_rows() if r["id"] == aid)
+        self.assertEqual(db.get_albums_catalog_rows(aid), [row])
+        self.assertEqual(db.get_albums_catalog_rows(empty), [])
         self.assertEqual(row["track_count"], 3)
         self.assertEqual(row["cover_track_id"], "ord_b")
 
@@ -350,13 +352,20 @@ class AlbumApiTest(unittest.TestCase):
 
     def test_saved_albums_include_date_and_keep_legacy_saves(self):
         from contextlib import closing
+        from unittest.mock import patch
         from services.telegram_import_service import save_result
 
-        older = db.resolve_album("Legacy saved album", album_artist="Tester")
         newer = db.resolve_album("New saved album", album_artist="Tester")
+        older = db.resolve_album("Legacy saved album", album_artist="Alpha")
+        other = db.resolve_album("Other user's album", album_artist="Tester")
+        empty = db.resolve_album("Saved without tracks", album_artist="Tester")
         self._make_track("legacy_saved_album", older, "alb_edit_1.mp3")
         self._make_track("new_saved_album", newer, "alb_edit_2.mp3")
+        self._make_track("other_saved_album", other, "alb_merge_1.mp3")
         user_id = db.get_user_by_username("alb_user")["id"]
+        save_result(self.admin_id, "album", other)
+        save_result(user_id, "album", empty)
+        self.assertEqual(self.client.get("/api/albums/saved", headers=self.user_headers).json(), [])
         with closing(db.get_connection()) as conn, conn:
             conn.execute(
                 "INSERT INTO user_saved_albums(user_id,album_id) VALUES (?,?)",
@@ -364,12 +373,21 @@ class AlbumApiTest(unittest.TestCase):
             )
         save_result(user_id, "album", newer)
 
-        response = self.client.get("/api/albums/saved", headers=self.user_headers)
+        with patch.object(albums, "hydrate_album_credits", wraps=albums.hydrate_album_credits) as credits:
+            response = self.client.get("/api/albums/saved", headers=self.user_headers)
         self.assertEqual(response.status_code, 200)
-        saved = {item["id"]: item for item in response.json()}
+        items = response.json()
+        self.assertEqual([item["id"] for item in items], [older, newer])
+        self.assertEqual([row["id"] for row in credits.call_args.args[0]], [older, newer])
+        saved = {item["id"]: item for item in items}
         self.assertIsNone(saved[older]["saved_at"])
         self.assertIsNotNone(saved[newer]["saved_at"])
         self.assertTrue(saved[newer]["is_saved"])
+        catalog = self.client.get("/api/albums", headers=self.user_headers).json()
+        self.assertEqual(
+            [{k: v for k, v in item.items() if k != "saved_at"} for item in items],
+            [item for item in catalog if item["is_saved"]],
+        )
         admin_saved = self.client.get("/api/albums/saved", headers=self.admin_headers).json()
         self.assertNotIn(newer, {item["id"] for item in admin_saved})
 
@@ -434,6 +452,9 @@ class AlbumApiTest(unittest.TestCase):
         self.assertTrue(detail["album"]["can_reorder"])
         self.assertTrue(detail["album"]["has_custom_order"])
         self.assertEqual(detail["album"]["cover_id"], original[0])
+        albums.save_album_to_library(self.admin_id, aid)
+        library = self.client.get("/api/albums/saved", headers=self.admin_headers).json()
+        self.assertEqual(next(item["cover_id"] for item in library if item["id"] == aid), original[0])
         self.assertEqual(detail["album"]["year"], "2021-08-06")
         self.assertEqual([track["id"] for track in detail["tracks"]], requested)
         self.assertEqual([track["track_number"] for track in detail["tracks"]], ["3", "1", "2"])

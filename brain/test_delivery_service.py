@@ -428,6 +428,95 @@ def test_retirement_during_purge_requires_another_operation(catalog):
         assert row['revision']>row['submitted_revision']
 
 
+def test_qdrant_outage_keeps_original_id_playable_and_linked_after_rescan(catalog):
+    from services.media_locations import ingest_music_file
+    from metadata import AudioMetadata
+
+    client, tid, path, data, user, headers = catalog
+    digest = ready(tid, path)
+    prior_ticket = client.post('/api/media-ticket', json={'track_id': tid}, headers=headers)
+    assert prior_ticket.status_code == 200
+    db.add_favorite(user['id'], tid)
+    db.add_history(user['id'], tid)
+    playlist = db.create_playlist("Before failed delete", user['id'])
+    db.add_track_to_playlist(playlist, tid)
+    with mock.patch("services.track_deletion_service.qdrant_client.delete",
+                    side_effect=RuntimeError("offline")):
+        response = client.delete('/api/tracks/' + tid, headers=headers)
+    assert response.status_code == 502
+    assert client.get(prior_ticket.json()['url']).content == data
+    assert delivery.ready_version(tid, path.stat())["content_version"] == digest
+    ticket = client.post('/api/media-ticket', json={'track_id': tid}, headers=headers)
+    assert ticket.status_code == 200
+    assert client.get(ticket.json()['url']).content == data
+    with mock.patch("metadata.read_audio_metadata", return_value=AudioMetadata(title="Track", artist="Test")):
+        assert ingest_music_file(str(path), source="import")["id"] == tid
+    with delivery.transaction() as conn:
+        assert conn.execute("SELECT track_id FROM track_path_claims WHERE rel_path=?", (path.name,)).fetchone()[0] == tid
+        for table in ("user_history", "user_favorites", "playlist_tracks"):
+            assert conn.execute(f"SELECT COUNT(*) FROM {table} WHERE track_id=?", (tid,)).fetchone()[0] == 1
+
+
+def test_delete_does_not_remove_file_replaced_while_waiting_for_qdrant(catalog):
+    client, tid, path, _, user, headers = catalog
+
+    def replace(**kwargs):
+        other = path.with_suffix(".new")
+        other.write_bytes(b"new recording")
+        os.replace(other, path)
+
+    with mock.patch("services.track_deletion_service.qdrant_client.delete", side_effect=replace):
+        response = client.delete('/api/tracks/' + tid, headers=headers)
+    assert response.status_code == 409
+    assert path.read_bytes() == b"new recording"
+    assert service._track(tid, None, None)["id"] == tid
+
+
+@pytest.mark.parametrize("phase", ["before_commit", "after_commit"])
+def test_delete_recovers_after_process_exit(catalog, phase):
+    import sys
+    from services.track_deletion_service import reconcile_deletions
+
+    _, tid, path, data, _, _ = catalog
+    # No finally handlers: simulate a worker dying on either side of SQLite COMMIT.
+    script = """
+import os, sys
+from unittest.mock import patch
+with patch('qdrant_client.QdrantClient'):
+    from services import track_deletion_service as deletion
+    import db
+track_id, phase = sys.argv[1:]
+remove = os.remove
+unlink = os.unlink
+def stop_after_remove(path):
+    remove(path)
+    os._exit(71)
+def stop_before_cleanup(path):
+    if '.puuk-delete-' in str(path):
+        os._exit(72)
+    return unlink(path)
+with patch('os.remove', stop_after_remove if phase == 'before_commit' else remove), patch('os.unlink', stop_before_cleanup):
+    deletion.delete_track_everywhere(track_id, db.get_user_by_username('admin'))
+"""
+    result = subprocess.run([sys.executable, "-c", script, tid, phase],
+                            cwd=Path(__file__).parent, timeout=20, capture_output=True)
+    assert result.returncode == (71 if phase == "before_commit" else 72), result.stderr
+    assert not path.exists()
+    assert list(path.parent.glob(".puuk-delete-*"))
+    db.init_db()
+    reconcile_deletions()
+    reconcile_deletions()
+    if phase == "before_commit":
+        assert path.read_bytes() == data
+        assert service._track(tid, None, None)["id"] == tid
+    else:
+        assert not path.exists()
+        assert db.get_track(tid) is None
+    assert not list(path.parent.glob(".puuk-delete-*"))
+    with delivery.transaction() as conn:
+        assert not conn.execute("SELECT 1 FROM track_deletion_files").fetchone()
+
+
 def test_same_path_cleanup_does_not_delete_new_owner(catalog):
     c,tid,path,data,user,h=catalog
     from services.track_deletion_service import delete_track_everywhere

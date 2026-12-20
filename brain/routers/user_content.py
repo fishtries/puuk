@@ -10,12 +10,14 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 
 import db
 from auth import get_current_user
+from routers.playback_events import PlaybackContext
 from repositories.interactions import (
     get_history_plays,
     get_user_bot_imports,
     get_user_vault_tracks,
     set_history_visibility,
 )
+from serializers import serialize_tracks
 
 router = APIRouter()
 
@@ -48,14 +50,12 @@ def unlike_track(track_id: str, current_user: dict = Depends(get_current_user)):
     db.remove_favorite(current_user["id"], track_id)
     return {"status": "unliked", "track_id": track_id, "is_liked": False}
 
-from serializers import serialize_track
-
 @router.get("/favorites", summary="Получить список избранных треков пользователя")
 def get_favorites(request: Request, current_user: dict = Depends(get_current_user)):
     base_url = get_base_url(request)
     raw_tracks = db.get_user_favorites(current_user["id"])
     fav_ids = {r["id"] for r in raw_tracks}
-    return [serialize_track(r, base_url, fav_ids, include_lyrics=False) for r in raw_tracks]
+    return serialize_tracks(raw_tracks, base_url, fav_ids=fav_ids)
 
 class TrackRatingRequest(BaseModel):
     rating: Literal["like", "dislike", "neutral"]
@@ -86,7 +86,7 @@ def put_track_rating(track_id: str, payload: TrackRatingRequest,
 class TrackHistoryRequest(BaseModel):
     playback_id: str = Field(min_length=1, max_length=128)
     occurred_at: datetime
-    context: Literal["wave", "manual", "unknown"] = "unknown"
+    context: PlaybackContext = "unknown"
 
     @field_validator("occurred_at")
     @classmethod
@@ -136,8 +136,7 @@ def put_track_history(track_id: str, payload: TrackHistoryRequest,
 def get_history(request: Request, limit: int = 50, current_user: dict = Depends(get_current_user)):
     base_url = get_base_url(request)
     raw_history = db.get_user_history(current_user["id"], limit=limit)
-    fav_ids = db.get_favorite_track_ids(current_user["id"])
-    return [{**serialize_track(r, base_url, fav_ids, include_lyrics=False), "history_id": r["history_id"]} for r in raw_history]
+    return serialize_tracks(raw_history, base_url, user_id=current_user["id"], extra_field="history_id")
 
 
 @router.get("/history/vault", summary="Треки из архива, которые давно не включались")
@@ -155,8 +154,8 @@ def get_vault_tracks(
         recent_exclude=recent_exclude,
         stale_days=stale_days,
     )
-    fav_ids = db.get_favorite_track_ids(current_user["id"])
-    return [serialize_track(r, base_url, fav_ids, include_lyrics=False) for r in raw_tracks]
+    fav_ids = {row["id"] for row in raw_tracks if row["is_fav"]}
+    return serialize_tracks(raw_tracks, base_url, fav_ids=fav_ids)
 
 
 @router.get("/bot-imports", summary="Треки, загруженные пользователем через Telegram-бота")
@@ -171,10 +170,9 @@ def get_bot_imports(
         role=current_user.get("role") or "user",
         limit=limit,
     )
-    fav_ids = db.get_favorite_track_ids(current_user["id"])
     return {
         "total": total,
-        "tracks": [serialize_track(r, base_url, fav_ids, include_lyrics=False) for r in raw_tracks],
+        "tracks": serialize_tracks(raw_tracks, base_url, user_id=current_user["id"]),
     }
 
 
@@ -187,11 +185,7 @@ def history_plays(request: Request, limit: int = Query(50, ge=1, le=100),
     user_id = current_user["id"]
     rows = get_history_plays(user_id, limit + 1, before_time.isoformat() if before_time else None, before_id)
     base_url = get_base_url(request)
-    favorites = db.get_favorite_track_ids(user_id)
-    items = [
-        {**serialize_track(row, base_url, favorites, include_lyrics=False), "history_id": row["history_id"]}
-        for row in rows[:limit]
-    ]
+    items = serialize_tracks(rows[:limit], base_url, user_id=user_id, extra_field="history_id")
     next_cursor = None
     if len(rows) > limit:
         next_cursor = {"before_time": items[-1]["played_at"], "before_id": items[-1]["history_id"]}

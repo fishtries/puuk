@@ -547,91 +547,165 @@ def _prepare_preserved_file(
         return staged_path, existing_cover
 
 
-def _choose_target_rel_path(
-    conn,
-    track_id: str,
-    old_rel_path: str,
-    old_abs_path: Optional[str],
-    effective_dir: str,
-    checksum: str,
-    new_ext: str,
-) -> str:
-    """Selects a safe, unclaimed relative path inside effective_dir."""
-    old_norm: Optional[str] = None
+def _path_in_use(conn, rel_path: str, root: str) -> bool:
+    return bool(conn.execute(
+        """SELECT 1 FROM track_path_claims WHERE rel_path=?
+           UNION ALL SELECT 1 FROM tracks WHERE file_path IN (?,?) LIMIT 1""",
+        (rel_path, rel_path, os.path.join(root, rel_path)),
+    ).fetchone())
+
+
+def _choose_target_rel_path(conn, track_id, old_rel_path, root, checksum, new_ext):
+    """Never overwrite the live file, even for an upgrade in the same format."""
+    def available(rel_path):
+        path = os.path.join(root, rel_path)
+        return (
+            len(os.fsencode(os.path.basename(path))) <= 255
+            and os.path.realpath(path) == path
+            and not os.path.lexists(path)
+            and not _path_in_use(conn, rel_path, root)
+            and not conn.execute(
+                "SELECT 1 FROM retired_import_paths WHERE rel_path=? AND track_id<>?",
+                (rel_path, track_id),
+            ).fetchone()
+            and not conn.execute(
+                "SELECT 1 FROM track_replacement_cleanup WHERE rel_path=?", (rel_path,)
+            ).fetchone()
+        )
+
+    if not old_rel_path.startswith("telegram/"):
+        stem = re.sub(r"\.puuk-[0-9a-f]{12}$", "", os.path.splitext(old_rel_path)[0])
+        for candidate in (stem + new_ext, f"{stem}.puuk-{checksum[:12]}{new_ext}"):
+            if available(candidate):
+                return candidate
+
+    base = f"telegram/{checksum[:2]}/{checksum}"
+    for candidate in (base + new_ext, f"{base}-{uuid.uuid4().hex[:8]}{new_ext}"):
+        if available(candidate):
+            return candidate
+    raise _http_error(409, "replacement_path_busy", "Путь к новому файлу уже занят.")
+
+
+def _sync_directory(directory):
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        old_norm = normalize_rel_path(old_rel_path)
-    except IdentityNotClaimed:
-        old_norm = None
-
-    def _is_available(candidate_rel: str) -> bool:
-        if conn.execute(
-            "SELECT 1 FROM retired_import_paths WHERE rel_path=? AND track_id<>?",
-            (candidate_rel, track_id),
-        ).fetchone():
-            return False
-        claim = conn.execute("SELECT track_id FROM track_path_claims WHERE rel_path=?", (candidate_rel,)).fetchone()
-        if claim and claim["track_id"] != track_id:
-            return False
-        other_track = conn.execute(
-            "SELECT id FROM tracks WHERE file_path=? AND id<>?",
-            (candidate_rel, track_id),
-        ).fetchone()
-        return other_track is None
-
-    if (
-        old_norm
-        and not old_norm.startswith("telegram/")
-        and old_abs_path
-        and os.path.commonpath((effective_dir, os.path.realpath(old_abs_path))) == effective_dir
-    ):
-        old_ext = os.path.splitext(old_norm)[1].lower()
-        if new_ext == old_ext and _is_available(old_norm):
-            return old_norm
-        if new_ext != old_ext:
-            swapped_ext = os.path.splitext(old_norm)[0] + new_ext
-            target_cand = os.path.realpath(os.path.join(effective_dir, swapped_ext))
-            if (
-                os.path.commonpath((effective_dir, target_cand)) == effective_dir
-                and _is_available(swapped_ext)
-                and not os.path.exists(target_cand)
-            ):
-                return swapped_ext
-
-    base_import = f"telegram/{checksum[:2]}/{checksum}{new_ext}"
-    if _is_available(base_import):
-        target_cand = os.path.realpath(os.path.join(effective_dir, base_import))
-        if not os.path.exists(target_cand):
-            return base_import
-
-    return f"telegram/{checksum[:2]}/{checksum}-{uuid.uuid4().hex[:8]}{new_ext}"
-
-
-def _atomic_install_file(source_path: Path, target_abs_path: str) -> None:
-    """Copies source_path into target_abs_path's directory, fsyncs, and atomically replaces."""
-    parent_dir = os.path.dirname(target_abs_path)
-    os.makedirs(parent_dir, exist_ok=True)
-    ext = os.path.splitext(target_abs_path)[1]
-    fd, temp_path = tempfile.mkstemp(dir=parent_dir, prefix=".replace-", suffix=ext)
-    os.close(fd)
-    try:
-        shutil.copy2(source_path, temp_path)
-        with open(temp_path, "rb") as handle:
-            os.fsync(handle.fileno())
-        os.replace(temp_path, target_abs_path)
-        try:
-            dir_fd = os.open(parent_dir, os.O_RDONLY)
-            try:
-                os.fsync(dir_fd)
-            finally:
-                os.close(dir_fd)
-        except OSError:
-            pass
+        os.fsync(fd)
     finally:
-        if os.path.exists(temp_path):
-            try:
-                os.remove(temp_path)
-            except OSError:
-                pass
+        os.close(fd)
+
+
+def _file_identity(st):
+    # Linking and unlinking the staging name both change ctime.
+    return f"{st.st_dev}:{st.st_ino}:{st.st_size}:{st.st_mtime_ns}"
+
+
+def _reserve_cleanup(conn, track_id, rel_path, st):
+    conn.execute(
+        "INSERT INTO track_replacement_cleanup(rel_path, track_id, fingerprint) VALUES (?,?,?)",
+        (rel_path, track_id, _file_identity(st)),
+    )
+
+
+def _install_replacement(source_path, root, track_id, rel_path):
+    """Reserve the exact inode before making it visible to other processes."""
+    target = validate_safe_path(rel_path, root)
+    if target != os.path.join(root, rel_path):
+        raise _http_error(409, "replacement_path_busy", "Путь к новому файлу изменился.")
+    parent = os.path.dirname(target)
+    os.makedirs(parent, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=parent, prefix=".replace-", suffix=".tmp") as staged:
+        shutil.copy2(source_path, staged.name)
+        os.fsync(staged.fileno())
+        staged_stat = os.fstat(staged.fileno())
+        with delivery.transaction(time.monotonic() + 0.5) as conn:
+            if _path_in_use(conn, rel_path, root):
+                raise _http_error(409, "replacement_path_busy", "Путь к новому файлу уже занят.")
+            _reserve_cleanup(conn, track_id, rel_path, staged_stat)
+        # link is atomic and cannot replace a file created since path selection.
+        os.link(staged.name, target)
+    _sync_directory(parent)
+    return target, staged_stat
+
+
+def _cleanup_replacements(track_id, root):
+    """Caller owns the track lock. SQLite determines which file is expendable."""
+    try:
+        with delivery.transaction(time.monotonic() + 0.5) as conn:
+            pending = conn.execute(
+                "SELECT rel_path, fingerprint FROM track_replacement_cleanup WHERE track_id=?",
+                (track_id,),
+            ).fetchall()
+            for rel_path, expected in pending:
+                path = validate_safe_path(rel_path, root)
+                if path != os.path.join(root, rel_path) or _path_in_use(conn, rel_path, root):
+                    # Keep the reservation. A later scan must not claim a path
+                    # while the exact old inode still needs reconciliation.
+                    continue
+                try:
+                    if _file_identity(os.stat(path, follow_symlinks=False)) != expected:
+                        # A different file now occupies this path. Leave the
+                        # durable row for diagnosis instead of deleting it.
+                        continue
+                    os.remove(path)
+                    _sync_directory(os.path.dirname(path))
+                except FileNotFoundError:
+                    pass
+                conn.execute("DELETE FROM track_replacement_cleanup WHERE rel_path=?", (rel_path,))
+    except Exception:
+        # The durable reservation still blocks scans. A restart can retry safely.
+        logger.exception("Deferred audio replacement cleanup for %s", track_id)
+
+
+def reconcile_replacements():
+    """Retry interrupted file cleanup without touching committed metadata."""
+    root = get_music_dir()
+    with closing(get_connection()) as conn:
+        pending = conn.execute("SELECT DISTINCT track_id FROM track_replacement_cleanup").fetchall()
+    for (track_id,) in pending:
+        try:
+            with track_mutation_lock(track_id, root, time.monotonic() + 0.5):
+                _cleanup_replacements(track_id, root)
+        except TimeoutError:
+            logger.warning("Audio replacement still busy for %s", track_id)
+
+
+def _switch_replacement_path(conn, db_track, root, old_rel, old_stat, new_rel, staged_stat):
+    """Transfer ownership and the cleanup reservation in the same transaction."""
+    track_id = db_track["id"]
+    current = db.get_track(track_id, conn=conn)
+    if (not current or any(current.get(field) != db_track.get(field)
+                           for field in ("file_path", "file_size", "file_mtime_ns", "added_by_user_id"))
+            or _path_in_use(conn, new_rel, root)
+            or _file_identity(os.stat(os.path.join(root, new_rel), follow_symlinks=False)) != _file_identity(staged_stat)):
+        raise _http_error(409, "replacement_conflict", "Трек изменился во время замены.")
+    delivery.reserve_retirement(conn, track_id)
+    changed = conn.execute(
+        "UPDATE track_path_claims SET rel_path=? WHERE track_id=? AND rel_path=?",
+        (new_rel, track_id, old_rel),
+    )
+    if changed.rowcount != 1:
+        # Legacy rows may predate path claims. Create the claim only after the
+        # conflict check above, keeping the same permanent track identity.
+        if conn.execute(
+            "SELECT 1 FROM track_path_claims WHERE track_id=?", (track_id,)
+        ).fetchone() is not None:
+            raise _http_error(409, "replacement_conflict", "Путь трека изменился во время замены.")
+        conn.execute(
+            "INSERT INTO track_path_claims(rel_path,track_id) VALUES (?,?)",
+            (new_rel, track_id),
+        )
+    conn.execute("UPDATE tracks SET file_path=? WHERE id=?", (new_rel, track_id))
+    conn.execute("DELETE FROM retired_import_paths WHERE rel_path=? AND track_id=?", (new_rel, track_id))
+    conn.execute("DELETE FROM track_replacement_cleanup WHERE rel_path=? AND track_id=?", (new_rel, track_id))
+    if not _path_in_use(conn, old_rel, root):
+        conn.execute("INSERT INTO retired_import_paths VALUES (?,?)", (old_rel, track_id))
+        if old_stat:
+            _reserve_cleanup(conn, track_id, old_rel, old_stat)
+    conn.execute(
+        "INSERT INTO track_mutation_journal(track_id,status,old_size,old_mtime_ns) VALUES (?,'committed',?,?)",
+        (track_id, old_stat.st_size if old_stat else None, old_stat.st_mtime_ns if old_stat else None),
+    )
+    delivery.enqueue(track_id, conn=conn, retry_failed=True)
 
 
 def _resolve_album_for_replace(db_track: Dict[str, Any], meta, conn) -> Optional[int]:
@@ -664,9 +738,7 @@ def _commit_track_replacement(
     effective_dir = get_music_dir()
     old_abs_path: Optional[str] = None
     try:
-        old_abs_path, resolved_dir = resolve_track_file_path(db_track)
-        if os.path.commonpath((effective_dir, os.path.realpath(old_abs_path))) != effective_dir:
-            effective_dir = resolved_dir
+        old_abs_path, _ = resolve_track_file_path(db_track)
     except HTTPException:
         old_abs_path = None
 
@@ -691,51 +763,32 @@ def _commit_track_replacement(
         )
 
     final_checksum = _sha256_file(prepared_path)
-    old_rel_path = db_track.get("file_path") or ""
+    try:
+        old_rel_path = normalize_rel_path(db_track.get("file_path"))
+    except IdentityNotClaimed:
+        raise _http_error(409, "replacement_conflict", "Не удалось подтвердить путь трека.") from None
 
     with track_mutation_lock(track_id, effective_dir):
-        old_stat = os.stat(old_abs_path) if old_abs_path and os.path.isfile(old_abs_path) else None
+        # A basename or Qdrant fallback is not proof of ownership of the old file.
+        old_stat = None
+        if old_abs_path == os.path.join(effective_dir, old_rel_path) and os.path.isfile(old_abs_path):
+            old_stat = os.stat(old_abs_path)
         try:
-            with delivery.transaction(time.monotonic() + 0.5) as conn:
+            with closing(get_connection()) as conn:
                 new_rel_path = _choose_target_rel_path(
-                    conn, track_id, old_rel_path, old_abs_path, effective_dir, final_checksum, detected_ext
+                    conn, track_id, old_rel_path, effective_dir, final_checksum, detected_ext
                 )
-                delivery.reserve_retirement(conn, track_id)
-                journal_id = conn.execute(
-                    "INSERT INTO track_mutation_journal(track_id,status,old_size,old_mtime_ns) VALUES (?,'prepared',?,?)",
-                    (track_id, old_stat.st_size if old_stat else None, old_stat.st_mtime_ns if old_stat else None),
-                ).lastrowid
-        except TimeoutError:
-            raise _http_error(503, "delivery_busy", "Delivery busy", headers={"Retry-After": "1"}) from None
-
-        new_abs_path = validate_safe_path(new_rel_path, effective_dir)
-        try:
-            _atomic_install_file(prepared_path, new_abs_path)
-            db.update_mutation_journal(journal_id, "replaced")
-
+            new_abs_path, staged_stat = _install_replacement(
+                prepared_path, effective_dir, track_id, new_rel_path
+            )
             actual_meta = read_audio_metadata(new_abs_path)
-            new_stat = os.stat(new_abs_path)
-            actual_meta.file_size = new_stat.st_size
-            actual_meta.file_mtime_ns = new_stat.st_mtime_ns
+            actual_meta.file_size = staged_stat.st_size
+            actual_meta.file_mtime_ns = staged_stat.st_mtime_ns
 
-            with closing(get_connection()) as conn, conn:
-                conn.execute("BEGIN IMMEDIATE")
-                if new_rel_path != old_rel_path:
-                    conn.execute("UPDATE tracks SET file_path=? WHERE id=?", (new_rel_path, track_id))
-                    try:
-                        old_norm = normalize_rel_path(old_rel_path)
-                    except IdentityNotClaimed:
-                        old_norm = None
-                    if old_norm:
-                        other_using_old = conn.execute(
-                            "SELECT 1 FROM tracks WHERE file_path=? AND id<>?",
-                            (old_rel_path, track_id),
-                        ).fetchone()
-                        if not other_using_old:
-                            conn.execute("INSERT OR REPLACE INTO retired_import_paths VALUES (?,?)", (old_norm, track_id))
-                    conn.execute("DELETE FROM retired_import_paths WHERE rel_path=? AND track_id=?", (new_rel_path, track_id))
-                    conn.execute("DELETE FROM track_path_claims WHERE track_id=? AND rel_path<>?", (track_id, new_rel_path))
-                    conn.execute("INSERT OR REPLACE INTO track_path_claims(rel_path, track_id) VALUES (?,?)", (new_rel_path, track_id))
+            with delivery.transaction() as conn:
+                _switch_replacement_path(
+                    conn, db_track, effective_dir, old_rel_path, old_stat, new_rel_path, staged_stat
+                )
 
                 if metadata_mode == "from_audio":
                     album_id = _resolve_album_for_replace(db_track, actual_meta, conn)
@@ -819,40 +872,22 @@ def _commit_track_replacement(
                 )
                 bump_catalog_version(conn)
 
-            db.update_mutation_journal(journal_id, "committed")
-            observe(track_id, new_abs_path, retry_failed=True)
         except HTTPException:
-            db.update_mutation_journal(journal_id, "failed")
-            if old_abs_path and os.path.isfile(old_abs_path):
-                observe(track_id, old_abs_path, retry_failed=True)
             raise
+        except TimeoutError:
+            raise _http_error(503, "delivery_busy", "Delivery busy", headers={"Retry-After": "1"}) from None
+        except FileExistsError:
+            raise _http_error(409, "replacement_path_busy", "Путь к новому файлу уже занят.") from None
         except Exception as exc:
-            db.update_mutation_journal(journal_id, "failed")
-            if new_abs_path and os.path.exists(new_abs_path) and old_abs_path != new_abs_path:
-                try:
-                    os.remove(new_abs_path)
-                except OSError:
-                    pass
-            if old_abs_path and os.path.isfile(old_abs_path):
-                observe(track_id, old_abs_path, retry_failed=True)
             raise _http_error(500, "replace_failed", f"Не удалось заменить аудиофайл трека: {exc}") from None
+        finally:
+            _cleanup_replacements(track_id, effective_dir)
 
-        if (
-            new_rel_path != old_rel_path
-            and old_abs_path
-            and os.path.isfile(old_abs_path)
-            and os.path.realpath(old_abs_path) != os.path.realpath(new_abs_path)
-        ):
-            with closing(get_connection()) as conn:
-                still_used = conn.execute(
-                    "SELECT 1 FROM tracks WHERE file_path=? AND id<>?",
-                    (old_rel_path, track_id),
-                ).fetchone()
-            if not still_used:
-                try:
-                    os.remove(old_abs_path)
-                except OSError as exc:
-                    logger.warning("Could not remove old audio file %s: %s", old_abs_path, exc)
+        # Version preparation was already queued in the catalog transaction.
+        try:
+            observe(track_id, new_abs_path, retry_failed=True)
+        except Exception:
+            logger.exception("Deferred delivery observation after replacing %s", track_id)
 
     try:
         publish_import_analysis(get_effective_music_dir())

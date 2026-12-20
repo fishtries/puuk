@@ -8,12 +8,14 @@
 from collections import Counter
 import json
 import random
-from typing import Optional, TypedDict
+from types import SimpleNamespace
+from typing import NamedTuple, Optional, TypedDict
 
 from qdrant_client.models import Filter, FieldCondition, MatchValue
 
 import db
 from config import COLLECTION_NAME
+from repositories import interactions, wave
 from services.genre_normalization import extract_genres, normalize_genre
 from services.recommendation_service import build_wave_track_payload, client, _ArtistResolver
 from user_profile import get_or_compute_user_embedding_fresh
@@ -64,15 +66,73 @@ def _artist_key(value) -> Optional[str]:
     return key or None
 
 
-def _positive_track_weights(user_id: int) -> dict[str, float]:
+def _input_versions(user_id: int) -> Optional[tuple[int, Optional[str]]]:
+    try:
+        return wave.wave_input_versions(user_id)
+    except Exception as e:
+        print(f"[GenreRec] Warning checking profile and catalog versions: {e}")
+        return None
+
+
+class _GenreProfile:
+    """Данные одного пользователя для расчёта аффинности и подбора треков."""
+
+    def __init__(self, user_id: int, versions: Optional[tuple[int, Optional[str]]] = None):
+        self.user_id = user_id
+        self.versions = versions
+        self.dislike_ids = db.get_user_dislike_ids(user_id)
+        self.history = [str(t) for t in db.get_user_listening_history(user_id)]
+        self.favorite_ids = db.get_favorite_track_ids(user_id, for_taste=True)
+        self.positive_ids = set(self.history)
+        self.fresh_ids = set(self.history[:RECENT_HISTORY_WINDOW])
+        self._artist_counts = None
+        self._query_key = None
+        self._points = []
+
+    def recent_counts(self, resolver: _ArtistResolver) -> dict[str, int]:
+        if self._artist_counts is not None:
+            return self._artist_counts
+        counts = resolver.recent_counts(self.user_id)
+        if not resolver.failed:
+            self._artist_counts = counts
+        return counts
+
+    def genre_points(self) -> list:
+        # Даже при одной ревизии вектор может устареть или обновиться после сбоя.
+        try:
+            vector = get_or_compute_user_embedding_fresh(self.user_id, client)
+        except Exception as e:
+            print(f"[GenreRec] Warning computing user embedding: {e}")
+            return []
+        if vector is None:
+            return []
+        try:
+            if self.versions is None:
+                return _query_genre_points(vector)
+            # Фильтр needs_embedding=False одинаков для всех секций.
+            values = vector.tolist() if hasattr(vector, "tolist") else vector
+            key = (COLLECTION_NAME, QDRANT_QUERY_LIMIT, tuple(values))
+            if key == self._query_key:
+                # За время расчёта вектора могли прийти новые реакции.
+                if _input_versions(self.user_id) == self.versions:
+                    return self._points
+                return _query_genre_points(vector)
+            points = _query_genre_points(vector)
+            self._query_key, self._points = key, points
+            return points
+        except Exception as e:
+            print(f"[GenreRec] Warning querying Qdrant: {e}")
+            return []
+
+
+def _positive_track_weights(profile: _GenreProfile) -> dict[str, float]:
     """Вес каждого позитивного трека: история (до 3 событий) + лайк (итого 3.0).
 
     Дизлайки исключаются и позитивный профиль не формируют.
     """
-    dislike_ids = db.get_user_dislike_ids(user_id)
+    dislike_ids = profile.dislike_ids
     history_counts: Counter = Counter()
-    for track_id in db.get_user_listening_history(user_id):
-        track_id = str(track_id)
+    for track_id in profile.history:
         if track_id in dislike_ids:
             continue
         history_counts[track_id] += 1
@@ -81,7 +141,7 @@ def _positive_track_weights(user_id: int) -> dict[str, float]:
     for track_id, count in history_counts.items():
         weights[track_id] = float(min(count, MAX_HISTORY_EVENTS_PER_TRACK))
 
-    favorite_ids = db.get_favorite_track_ids(user_id, for_taste=True) - dislike_ids
+    favorite_ids = profile.favorite_ids - dislike_ids
     for track_id in favorite_ids:
         weights[track_id] = FAVORITE_TOTAL_WEIGHT
     return weights
@@ -139,7 +199,11 @@ def get_effective_genres(track: Optional[dict]) -> list[tuple[str, float]]:
 
 def get_user_genre_affinity(user_id: int) -> list[GenreAffinity]:
     """Аффинность пользователя к жанрам, отсортированная по финальному score desc."""
-    weights = _positive_track_weights(user_id)
+    return _profile_genre_affinity(_GenreProfile(user_id))
+
+
+def _profile_genre_affinity(profile: _GenreProfile) -> list[GenreAffinity]:
+    weights = _positive_track_weights(profile)
     if not weights:
         return []
 
@@ -261,10 +325,21 @@ def _get_auto_genres(track: Optional[dict]) -> list[tuple[str, float]]:
     return list(result.values())
 
 
-def _track_in_genre(track: dict, target_key: str) -> bool:
+def _track_in_genre(track: dict, target_key: str | set[str]) -> bool:
     """Guard жанра: трек обязан иметь целевой жанр среди effective genres."""
-    effective = get_effective_genres(track)
-    return any(g.casefold() == target_key for g, _ in effective)
+    keys = {target_key} if isinstance(target_key, str) else target_key
+    return any(g.casefold() in keys for g, _ in get_effective_genres(track))
+
+
+def _index_genres(catalog: list[dict], target_keys: set[str]) -> dict[str, dict[str, dict]]:
+    """В каждом жанре сохраняем первую подходящую строку ID в порядке каталога."""
+    by_genre = {key: {} for key in target_keys}
+    for track in catalog:
+        for name, _ in get_effective_genres(track):
+            bucket = by_genre.get(name.casefold())
+            if bucket is not None:
+                bucket.setdefault(str(track["id"]), track)
+    return by_genre
 
 
 def _genre_candidates(
@@ -272,19 +347,15 @@ def _genre_candidates(
     dislike_ids: set[str],
     exclude_ids: set[str],
     catalog: Optional[list[dict]] = None,
+    *,
+    by_genre: Optional[dict[str, dict[str, dict]]] = None,
 ) -> list[dict]:
     """SQLite-треки, чьи нормализованные жанры содержат целевой, без исключённых."""
-    candidates: list[dict] = []
-    seen: set[str] = set()
-    for track in (catalog if catalog is not None else db.get_catalog_tracks()):
-        track_id = str(track["id"])
-        if track_id in seen or track_id in dislike_ids or track_id in exclude_ids:
-            continue
-        if not _track_in_genre(track, target_key):
-            continue
-        seen.add(track_id)
-        candidates.append(track)
-    return candidates
+    if by_genre is None:
+        tracks = catalog if catalog is not None else db.get_catalog_tracks()
+        by_genre = _index_genres(tracks, {target_key})
+    return [track for track_id, track in by_genre[target_key].items()
+            if track_id not in dislike_ids and track_id not in exclude_ids]
 
 
 def _track_order_key(track: dict) -> tuple:
@@ -361,22 +432,18 @@ def _apply_diversity(ordered: list[dict], limit: int, resolver=None) -> list[dic
 
 
 def _query_genre_points(user_vec) -> list:
-    """Qdrant-пул кандидатов по вектору вкуса; при сбое — пустой список."""
-    try:
-        ready_filter = Filter(
-            must=[FieldCondition(key="needs_embedding", match=MatchValue(value=False))]
-        )
-        results = client.query_points(
-            collection_name=COLLECTION_NAME,
-            query=user_vec.tolist(),
-            query_filter=ready_filter,
-            limit=QDRANT_QUERY_LIMIT,
-            with_payload=True,
-        )
-        return list(results.points)
-    except Exception as e:
-        print(f"[GenreRec] Warning querying Qdrant: {e}")
-        return []
+    """Qdrant-пул по вектору вкуса. Пустая выдача отличается от ошибки запроса."""
+    ready_filter = Filter(
+        must=[FieldCondition(key="needs_embedding", match=MatchValue(value=False))]
+    )
+    results = client.query_points(
+        collection_name=COLLECTION_NAME,
+        query=user_vec.tolist(),
+        query_filter=ready_filter,
+        limit=QDRANT_QUERY_LIMIT,
+        with_payload=True,
+    )
+    return list(results.points)
 
 
 def _local_score(track_id: str, favorite_ids: set[str], positive_ids: set[str]) -> float:
@@ -421,53 +488,61 @@ def _mix_order(
     return selected
 
 
-def generate_genre_playlist(
+class _GenreRanking(NamedTuple):
+    selected: list[dict]
+    ranked_scores: dict[str, float]
+    points_by_id: dict
+    profile: _GenreProfile
+
+
+def _rank_genre_playlist(
     user_id: int,
     genre: str,
-    limit: int = 20,
-    exclude_ids: Optional[set[str]] = None,
-    base_url: str = "",
-    catalog: Optional[list[dict]] = None,
-    target_genres: Optional[set[str]] = None,
-    preserve_full_coverage: bool = False,
-    randomize: bool = False,
-) -> list[dict]:
-    """Персональная пачка треков одного жанра.
-
-    По умолчанию сначала идут совпадения Qdrant с бонусами и штрафами,
-    затем остальные треки в детерминированном SQLite-порядке.
-    Недавно прослушанные убираются при наличии MIN_SECTION_TRACKS альтернатив.
-    randomize варьирует начало микса и сдвигает оставшиеся недавние треки
-    в конец. preserve_full_coverage сохраняет их для последующих страниц.
-    catalog позволяет переиспользовать одну выгрузку каталога на запрос.
-    """
+    limit: int,
+    exclude_ids: Optional[set[str]],
+    catalog: Optional[list[dict]],
+    target_genres: Optional[set[str]],
+    preserve_full_coverage: bool,
+    randomize: bool,
+) -> Optional[_GenreRanking]:
     target = normalize_genre(genre) if genre else None
-    target_keys = {normalize_genre(item).casefold() for item in (target_genres or set()) if normalize_genre(item)}
+    target_keys = {name.casefold() for item in (target_genres or ()) if (name := normalize_genre(item))}
     if target:
         target_keys.add(target.casefold())
     if limit <= 0 or not target_keys:
-        return []
+        return None
 
-    dislike_ids = db.get_user_dislike_ids(user_id)
+    profile = _GenreProfile(user_id)
     exclude = set(exclude_ids or set())
-    favorite_ids = db.get_favorite_track_ids(user_id, for_taste=True)
-    positive_history = [str(t) for t in db.get_user_listening_history(user_id)]
-    positive_ids = set(positive_history)
-    fresh_ids = set(positive_history[:RECENT_HISTORY_WINDOW])
-    resolver = _ArtistResolver()
-    recent_artist_counts = resolver.recent_counts(user_id)
-
     candidates = []
     seen_candidate_ids = set()
     for track in (catalog if catalog is not None else db.get_catalog_tracks()):
         track_id = str(track["id"])
-        if track_id in seen_candidate_ids or track_id in dislike_ids or track_id in exclude:
+        if track_id in seen_candidate_ids or track_id in profile.dislike_ids or track_id in exclude:
             continue
-        if any(name.casefold() in target_keys for name, _ in get_effective_genres(track)):
+        if _track_in_genre(track, target_keys):
             candidates.append(track)
             seen_candidate_ids.add(track_id)
     if not candidates:
-        return []
+        return None
+    return _rank_candidates(
+        profile, candidates, limit, preserve_full_coverage=preserve_full_coverage, randomize=randomize,
+    )
+
+
+def _rank_candidates(
+    profile: _GenreProfile,
+    candidates: list[dict],
+    limit: int,
+    *,
+    preserve_full_coverage: bool = False,
+    randomize: bool = False,
+) -> _GenreRanking:
+    favorite_ids = profile.favorite_ids
+    positive_ids = profile.positive_ids
+    fresh_ids = profile.fresh_ids
+    resolver = _ArtistResolver()
+    recent_artist_counts = profile.recent_counts(resolver)
     candidate_by_id = {str(t["id"]): t for t in candidates}
     resolver.prefetch(candidate_by_id)
 
@@ -477,12 +552,6 @@ def generate_genre_playlist(
         candidates = non_fresh
         candidate_by_id = {str(t["id"]): t for t in candidates}
 
-    user_vec = None
-    try:
-        user_vec = get_or_compute_user_embedding_fresh(user_id, client)
-    except Exception as e:
-        print(f"[GenreRec] Warning computing user embedding: {e}")
-
     def artist_penalty(track):
         track_id = str(track["id"])
         artist_keys = resolver.keys(track, track_id)
@@ -491,22 +560,21 @@ def generate_genre_playlist(
 
     ranked_scores = {}
     points_by_id = {}
-    if user_vec is not None:
-        for point in _query_genre_points(user_vec):
-            track_id = str(point.id)
-            track = candidate_by_id.get(track_id)
-            if track is None:
-                continue
-            score = float(point.score)
-            if track_id in favorite_ids:
-                score += FAVORITE_BONUS
-            if track_id in positive_ids:
-                score += RECENT_POSITIVE_BONUS
-            score -= artist_penalty(track)
-            if track_id in fresh_ids:
-                score -= RECENT_REPEAT_PENALTY
-            ranked_scores[track_id] = score
-            points_by_id[track_id] = point
+    for point in profile.genre_points():
+        track_id = str(point.id)
+        track = candidate_by_id.get(track_id)
+        if track is None:
+            continue
+        score = float(point.score)
+        if track_id in favorite_ids:
+            score += FAVORITE_BONUS
+        if track_id in positive_ids:
+            score += RECENT_POSITIVE_BONUS
+        score -= artist_penalty(track)
+        if track_id in fresh_ids:
+            score -= RECENT_REPEAT_PENALTY
+        ranked_scores[track_id] = score
+        points_by_id[track_id] = point
 
     if randomize:
         # У треков вне top-K нет cosine score. Даём им базу чуть ниже
@@ -527,6 +595,61 @@ def generate_genre_playlist(
             if str(t["id"]) not in ranked_scores
         ]
         selected = _apply_diversity(ranked + fallback_order, limit, resolver=resolver)
+    return _GenreRanking(selected, ranked_scores, points_by_id, profile)
+
+
+def rank_genre_track_ids(
+    user_id: int,
+    genre: str,
+    limit: int = 20,
+    exclude_ids: Optional[set[str]] = None,
+    catalog: Optional[list[dict]] = None,
+    target_genres: Optional[set[str]] = None,
+    preserve_full_coverage: bool = False,
+    randomize: bool = False,
+) -> list[str]:
+    """Порядок для снимка микса без гидратации и сериализации всех страниц."""
+    ranking = _rank_genre_playlist(
+        user_id, genre, limit, exclude_ids, catalog, target_genres, preserve_full_coverage, randomize,
+    )
+    return [str(track["id"]) for track in ranking.selected] if ranking else []
+
+
+def generate_genre_playlist(
+    user_id: int,
+    genre: str,
+    limit: int = 20,
+    exclude_ids: Optional[set[str]] = None,
+    base_url: str = "",
+    catalog: Optional[list[dict]] = None,
+    target_genres: Optional[set[str]] = None,
+    preserve_full_coverage: bool = False,
+    randomize: bool = False,
+    *,
+    library_favorites: Optional[set[str]] = None,
+) -> list[dict]:
+    """Персональная пачка треков одного жанра.
+
+    По умолчанию сначала идут совпадения Qdrant с бонусами и штрафами,
+    затем остальные треки в детерминированном SQLite-порядке.
+    Недавно прослушанные убираются при наличии MIN_SECTION_TRACKS альтернатив.
+    randomize варьирует начало микса и сдвигает оставшиеся недавние треки
+    в конец. preserve_full_coverage сохраняет их для последующих страниц.
+    catalog позволяет переиспользовать одну выгрузку каталога на запрос.
+    library_favorites задаёт только отметки is_liked и не влияет на ранжирование.
+    """
+    ranking = _rank_genre_playlist(
+        user_id, genre, limit, exclude_ids, catalog, target_genres, preserve_full_coverage, randomize,
+    )
+    if not ranking:
+        return []
+    return _genre_payloads(ranking, base_url, library_favorites)
+
+
+def _genre_payloads(
+    ranking: _GenreRanking, base_url: str, library_favorites: Optional[set[str]],
+) -> list[dict]:
+    selected, ranked_scores, points_by_id, profile = ranking
 
     # Batch-гидратация кредов для выбранных строк, у которых нет "artists"
     # (fallback-строки и незагидратированные refill-строки смешанного пути).
@@ -539,13 +662,17 @@ def generate_genre_playlist(
                 for t in selected
             ]
 
-    library_favorites = db.get_favorite_track_ids(user_id)
+    if library_favorites is None:
+        library_favorites = interactions.get_favorite_ids_for_tracks(
+            profile.user_id, (str(track["id"]) for track in selected)
+        )
     payloads: list[dict] = []
     for track in selected:
         track_id = str(track["id"])
         if track_id in ranked_scores:
-            point = points_by_id[track_id]
-            point.score = ranked_scores[track_id]
+            point = SimpleNamespace(
+                id=track_id, payload=points_by_id[track_id].payload, score=ranked_scores[track_id],
+            )
             # Строка каталога уже загружена — без повторного db.get_track.
             payloads.append(build_wave_track_payload(point, base_url, library_favorites, db_track=track))
             continue
@@ -566,10 +693,17 @@ def generate_genre_playlist(
                 "coverArt": f"{base_url}/api/cover/{track_id}",
                 "cover_color": track.get("cover_color"),
                 "is_liked": track_id in library_favorites,
-                "score": _local_score(track_id, favorite_ids, positive_ids),
+                "score": _local_score(track_id, profile.favorite_ids, profile.positive_ids),
             }
         )
     return payloads
+
+
+def _section_profile(user_id: int, previous: Optional[_GenreProfile] = None) -> _GenreProfile:
+    versions = _input_versions(user_id)
+    if versions is not None and previous is not None and versions == previous.versions:
+        return previous
+    return _GenreProfile(user_id, versions)
 
 
 def get_personalized_genre_sections(
@@ -593,34 +727,42 @@ def get_personalized_genre_sections(
     catalog = [track for track in (catalog if catalog is not None else db.get_catalog_tracks())
                if not track.get('audio_review_blocked')]
 
-    affinity = get_user_genre_affinity(user_id)
+    profile = _section_profile(user_id)
+    affinity = _profile_genre_affinity(profile)
     if not affinity:
         affinity = get_catalog_genre_affinity(catalog)
-    dislike_ids = db.get_user_dislike_ids(user_id)
+    if not affinity or section_limit <= 0 or track_limit <= 0:
+        return []
+    profile = _section_profile(user_id, profile)
+    dislike_ids = profile.dislike_ids
+    by_genre = _index_genres(catalog, {item["genre"].casefold() for item in affinity})
     used_track_ids: set[str] = set()
-    sections: list[dict] = []
+    rankings: list[tuple[str, _GenreRanking]] = []
 
     for item in affinity:
-        if len(sections) >= max(0, section_limit):
+        if len(rankings) >= section_limit:
             break
         genre = item["genre"]
-        available = _genre_candidates(genre.casefold(), dislike_ids, used_track_ids, catalog=catalog)
+        key = genre.casefold()
+        available = _genre_candidates(key, dislike_ids, used_track_ids, by_genre=by_genre)
         if len(available) < MIN_SECTION_TRACKS:
             continue
-        tracks = generate_genre_playlist(
-            user_id,
-            genre,
-            limit=track_limit,
-            exclude_ids=used_track_ids,
-            base_url=base_url,
-            catalog=catalog,
-        )
-        # Достаточность жанра проверяется выше по available (>= MIN_SECTION_TRACKS).
-        # Здесь отбрасываем только пустую выдачу, чтобы явный limit < 5 не ронял
-        # секцию, у которой в каталоге кандидатов достаточно.
-        if not tracks:
-            continue
-        used_track_ids.update(str(t["id"]) for t in tracks)
+        # Порог секции считается по дизлайкам до обхода каталога. При отборе
+        # учитываем изменения во время обхода и между секциями.
+        profile = _section_profile(user_id, profile)
+        if profile.dislike_ids != dislike_ids:
+            available = _genre_candidates(key, profile.dislike_ids, used_track_ids, by_genre=by_genre)
+            if not available:
+                continue
+        ranking = _rank_candidates(profile, available, track_limit)
+        used_track_ids.update(str(t["id"]) for t in ranking.selected)
+        rankings.append((genre, ranking))
+
+    if not rankings:
+        return []
+    library_favorites = interactions.get_favorite_ids_for_tracks(user_id, used_track_ids)
+    sections: list[dict] = []
+    for genre, ranking in rankings:
         slug = genre.lower().replace(" ", "-")
         sections.append(
             {
@@ -629,7 +771,7 @@ def get_personalized_genre_sections(
                 "title": f"{genre} for you",
                 "description": f"Персональная подборка из жанра {genre}",
                 "genre": genre,
-                "tracks": tracks,
+                "tracks": _genre_payloads(ranking, base_url, library_favorites),
             }
         )
     return sections

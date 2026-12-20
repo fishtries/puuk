@@ -12,9 +12,10 @@ from fastapi import HTTPException
 
 import db
 from repositories.albums import UNCHANGED, album_playback_order, reorder_album_tracks
-from serializers import serialize_track, artist_shares
+from serializers import serialize_tracks, artist_shares
 from services.artist_credit_lock import serialize_artist_credit_mutation
 from services.track_metadata_service import (
+    AlbumCoverCache,
     check_track_edit_permissions,
     mutate_track_metadata,
     prepare_cover_bytes,
@@ -65,7 +66,6 @@ def get_album_detail(album_id: int, current_user: Optional[Dict[str, Any]], base
 
     album = hydrate_album_credits([album])[0]
     track_rows = db.get_album_tracks(album_id)
-    fav_ids = db.get_favorite_track_ids(current_user["id"]) if current_user else set()
 
     dto = serialize_album(
         {
@@ -88,10 +88,8 @@ def get_album_detail(album_id: int, current_user: Optional[Dict[str, Any]], base
     if current_user:
         from services.telegram_import_service import is_saved
         dto["is_saved"] = is_saved(current_user["id"], "album", album_id)
-    tracks = [
-        serialize_track(row, base_url, fav_ids, include_lyrics=False)
-        for row in album_playback_order(track_rows)
-    ]
+    tracks = serialize_tracks(album_playback_order(track_rows), base_url,
+                              user_id=current_user["id"] if current_user else None)
     return {"album": dto, "tracks": tracks}
 
 
@@ -247,7 +245,9 @@ def update_album(album_id: int, payload, current_user: Dict[str, Any], base_url:
         finally:
             conn.close()
 
-    prepare_cover_bytes(cover_action, getattr(payload, "cover_base64", None), getattr(payload, "cover_url", None))
+    cover_cache = AlbumCoverCache() if cover_action == "replace" else None
+    prepare_cover_bytes(cover_action, getattr(payload, "cover_base64", None),
+                        getattr(payload, "cover_url", None), cover_cache=cover_cache)
 
     album_fields = {"album" if name == "title" else name for name in fs} & {"album", "album_artist", "year"}
 
@@ -292,7 +292,8 @@ def update_album(album_id: int, payload, current_user: Dict[str, Any], base_url:
     for t in sorted(track_rows,key=lambda item:str(item['id'])):
         try:
             mutate_track_metadata(
-                t["id"], track_payload, current_user, base_url, target_album_id=canonical_id
+                t["id"], track_payload, current_user, base_url,
+                target_album_id=canonical_id, cover_cache=cover_cache,
             )
             succeeded.append(t["id"])
         except Exception as e:  # noqa: BLE001 — ошибка одного файла не валит релиз

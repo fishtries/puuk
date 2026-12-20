@@ -15,6 +15,7 @@ import db
 from security import hash_password
 from fastapi.testclient import TestClient
 from api import app
+from repositories import interactions
 from services import personalized_recommendation_service as recommendation
 from services import genre_mixes
 from services.genre_normalization import extract_genres, normalize_genre
@@ -117,7 +118,7 @@ class GenreMixHttpTests(unittest.TestCase):
         db.add_history(self.user_id, eligible[-1])
         with patch.object(recommendation, "get_or_compute_user_embedding_fresh", return_value=None), \
              patch.object(recommendation, "random", random.Random(42)), \
-             patch.object(genre_mixes, "generate_genre_playlist", wraps=recommendation.generate_genre_playlist) as rank:
+             patch.object(genre_mixes, "rank_genre_track_ids", wraps=recommendation.rank_genre_track_ids) as rank:
             openings = set()
             for run in range(5):
                 request = dict(run_id=f"cold-{run}", limit=3, exclude_ids=[self.b])
@@ -185,6 +186,21 @@ class GenreMixHttpTests(unittest.TestCase):
         self.assertEqual(len(first.json()["tracks"]), 1)
         self.assertIn("stream_url", first.json()["tracks"][0])
 
+    def test_retry_refreshes_likes_for_only_the_visible_tracks(self):
+        run_id = uuid.uuid4().hex
+        with patch.object(recommendation, "get_or_compute_user_embedding_fresh", return_value=None), \
+             patch.object(db, "get_favorite_track_ids", wraps=db.get_favorite_track_ids) as profile, \
+             patch.object(interactions, "get_favorite_ids_for_tracks", wraps=interactions.get_favorite_ids_for_tracks) as likes:
+            first = self.page("style", "jungle", run_id=run_id).json()
+            track, = first["tracks"]
+            self.assertFalse(track["is_liked"])
+            db.add_favorite(self.user_id, track["id"])
+            retry = self.page("style", "jungle", run_id=run_id).json()
+
+        self.assertEqual(retry, {**first, "tracks": [{**track, "is_liked": True}]})
+        profile.assert_called_once_with(self.user_id, for_taste=True)
+        self.assertEqual([list(call.args[1]) for call in likes.call_args_list], [[track["id"]]] * 2)
+
     def test_stale_cursor_catalog_mutation_offset_eviction_and_scope(self):
         run = uuid.uuid4().hex
         first = self.page("family", "electronic", run_id=run)
@@ -248,11 +264,11 @@ class GenreMixHttpTests(unittest.TestCase):
 
         def rank(_user_id, **kwargs):
             reverse = bool(barrier.wait(timeout=5))
-            return sorted(kwargs["catalog"], key=lambda track: str(track["id"]), reverse=reverse)
+            return sorted((str(track["id"]) for track in kwargs["catalog"]), reverse=reverse)
 
         run = uuid.uuid4().hex
         body = {"kind":"style", "id":"jungle", "limit":1, "run_id":run}
-        with patch.object(genre_mixes, "generate_genre_playlist", side_effect=rank):
+        with patch.object(genre_mixes, "rank_genre_track_ids", side_effect=rank):
             with ThreadPoolExecutor(max_workers=2) as pool:
                 responses = list(pool.map(lambda _idx: self.client.post(
                     "/api/genre-mixes/page", headers=self.headers, json=body), range(2)))

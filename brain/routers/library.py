@@ -3,7 +3,7 @@ import db
 from auth import get_current_admin_user, get_current_user
 from config import get_base_url
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from serializers import serialize_track
+from serializers import serialize_tracks
 from services.library_service import scan_library as scan_library_impl
 
 router = APIRouter(prefix="/api/library", tags=["library"])
@@ -21,10 +21,9 @@ def search_collection_tracks(
         return {"tracks": [], "next_offset": None}
     user_id = current_user["id"]
     records = db.search_collection_tracks(user_id, q.strip(), limit + 1, offset)
-    fav_ids = db.get_favorite_track_ids(user_id)
     base_url = get_base_url(request)
     return {
-        "tracks": [serialize_track(r, base_url, fav_ids, include_lyrics=False) for r in records[:limit]],
+        "tracks": serialize_tracks(records[:limit], base_url, user_id=user_id),
         "next_offset": offset + limit if len(records) > limit else None,
     }
 
@@ -48,8 +47,6 @@ def get_all_tracks(
     """Возвращает страницу треков из базы данных SQLite (без lyrics) с персональными лайками."""
     try:
         records = db.get_tracks_page(limit=limit, offset=offset)
-        fav_ids = db.get_favorite_track_ids(current_user["id"])
-        base_url = get_base_url(request)
-        return [serialize_track(r, base_url, fav_ids, include_lyrics=False) for r in records]
+        return serialize_tracks(records, get_base_url(request), user_id=current_user["id"])
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))

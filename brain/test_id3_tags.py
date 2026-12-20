@@ -1,8 +1,10 @@
+import hashlib
 import io
 import os
 import shutil
 import tempfile
 import unittest
+from unittest import mock
 from PIL import Image
 
 import sys
@@ -25,22 +27,19 @@ from metadata import (
 
 class TestAudioMetadataEngine(unittest.TestCase):
     def setUp(self):
-        self.temp_dir = tempfile.mkdtemp()
+        root = tempfile.TemporaryDirectory()
+        self.addCleanup(root.cleanup)
+        self.temp_dir = root.name
+        env = mock.patch.dict(os.environ, MUSIC_DIR=self.temp_dir, PUUK_DB_PATH=os.path.join(self.temp_dir, "audio.db"))
+        env.start()
+        self.addCleanup(env.stop)
         temp_audio_dir = os.path.join(os.path.dirname(__file__), "temp_audio")
         self.sample_mp3 = os.path.join(temp_audio_dir, "Daft Punk - Around the World.mp3")
         if os.path.exists(self.sample_mp3):
-            self.test_file = os.path.join(temp_audio_dir, "test_track_unit_test.mp3")
+            self.test_file = os.path.join(self.temp_dir, "test_track_unit_test.mp3")
             shutil.copy2(self.sample_mp3, self.test_file)
         else:
             self.test_file = None
-
-    def tearDown(self):
-        shutil.rmtree(self.temp_dir, ignore_errors=True)
-        if hasattr(self, "test_file") and self.test_file and os.path.exists(self.test_file):
-            try:
-                os.remove(self.test_file)
-            except Exception:
-                pass
 
     def test_01_read_real_mp3(self):
         if not self.test_file:
@@ -136,7 +135,8 @@ class TestAudioMetadataEngine(unittest.TestCase):
     def test_06_sidecar_locking(self):
         track_id = "test_track_lock_123"
         with track_mutation_lock(track_id, self.temp_dir):
-            lock_file = os.path.join(self.temp_dir, ".mutation_locks", f"{track_id}.lock")
+            key = hashlib.sha256(track_id.encode()).hexdigest()
+            lock_file = os.path.join(self.temp_dir, ".mutation_locks", f"{key}.lock")
             self.assertTrue(os.path.exists(lock_file))
 
     def test_07_safe_replace_audio_file(self):
@@ -164,7 +164,9 @@ class TestAudioMetadataEngine(unittest.TestCase):
         import db
         from security import hash_password
 
+        db.init_db()
         client = TestClient(app)
+        self.addCleanup(client.close)
 
         # Create test users
         admin_user = db.get_user_by_username("id3_admin")
@@ -180,7 +182,6 @@ class TestAudioMetadataEngine(unittest.TestCase):
 
         # Add track to DB
         track_id = "test_api_track_123"
-        rel_path = os.path.relpath(self.test_file, os.path.dirname(os.path.dirname(self.test_file)))
         db.add_or_update_track(
             track_id=track_id,
             file_path=self.test_file,
@@ -233,7 +234,9 @@ class TestAudioMetadataEngine(unittest.TestCase):
         import db
         from security import hash_password
 
+        db.init_db()
         client = TestClient(app)
+        self.addCleanup(client.close)
 
         # Create normal user
         user = db.get_user_by_username("id3_normal_user")

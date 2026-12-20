@@ -14,6 +14,7 @@ from services.catalog_compression import CatalogCompressionMiddleware
 
 import config
 import db
+from repositories.tracks import has_tracks
 from services import recommendation_service, wave_starts
 from services.media_locations import extract_full_metadata  # noqa: F401 (compat export)
 from services.library_service import scan_library
@@ -70,16 +71,11 @@ async def _embedding_reconcile_loop():
     never overlap (the loop is sequential) and every failure is logged and
     retried on the next iteration.
     """
-    from services.embedding_queue_service import (
-        get_qdrant_client,
-        publish_import_analysis,
-        reconcile_embedding_queue,
-    )
+    from services.embedding_queue_service import publish_import_analysis, run_embedding_reconcile
 
     while True:
         try:
-            client = get_qdrant_client()
-            counters = await asyncio.to_thread(reconcile_embedding_queue, client)
+            counters = await asyncio.to_thread(run_embedding_reconcile)
             await asyncio.to_thread(publish_import_analysis, config.get_effective_music_dir())
             if counters.get("enqueued") or counters.get("failed"):
                 print(f"[EmbeddingReconcile] {counters}")
@@ -140,6 +136,8 @@ async def lifespan(app: FastAPI):
     logging.getLogger("uvicorn.access").disabled = True
     db.init_db()
     config.validate_delivery_config()
+    from services.track_deletion_service import reconcile_deletions
+    reconcile_deletions()
     from services.delivery_service import startup as delivery_startup
     delivery_startup()
     from services.content_version_service import HashSupervisor
@@ -152,13 +150,17 @@ async def lifespan(app: FastAPI):
     app.state.delivery_hash_owner = hash_owner
     app.state.delivery_purge_owner = purge_owner
     try:
+        from services.track_replacement_service import reconcile_replacements
+        reconcile_replacements()
+    except Exception:
+        logging.getLogger(__name__).exception("Could not reconcile audio replacements")
+    try:
         from services.track_metadata_service import reconcile_uncommitted_mutations
         reconcile_uncommitted_mutations()
     except Exception as e:
         print(f"[Startup] Предупреждение при согласовании незавершенных мутаций: {e}")
     try:
-        tracks = db.get_all_tracks()
-        if len(tracks) == 0:
+        if not has_tracks():
             print("[Startup] База puuk.db пуста, выполняем сканирование библиотеки...")
             scan_library()
             print("[Startup] Сканирование завершено.")
@@ -295,7 +297,7 @@ app.include_router(genre_mixes_router)
 
 
 if __name__ == "__main__":
-    if len(db.get_all_tracks()) == 0:
+    if not has_tracks():
         print("Database is empty. Auto-scanning library...")
         scan_library()
 

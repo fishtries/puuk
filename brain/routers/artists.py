@@ -5,7 +5,6 @@ import tempfile
 from typing import Literal
 
 import requests
-import db
 from pydantic import BaseModel, ConfigDict, Field
 from routers.tracks import ArtistSelector
 
@@ -16,7 +15,7 @@ from PIL import Image, UnidentifiedImageError
 from auth import get_current_admin_user, get_current_user
 from config import ARTIST_ARTWORK_DIR, get_base_url
 from repositories import artists
-from serializers import serialize_track
+from serializers import serialize_tracks
 from services import artist_metadata
 
 router = APIRouter(prefix="/api", tags=["artists"])
@@ -96,8 +95,9 @@ def get_artist(artist_id: str, request: Request, current_user: dict = Depends(ge
     if not detail:
         raise HTTPException(status_code=404, detail="Артист не найден")
     base_url = get_base_url(request)
-    favorite_ids = db.get_favorite_track_ids(current_user["id"])
-    detail["popular_tracks"] = [serialize_track(track, base_url, favorite_ids, include_lyrics=False) | {"play_count": track["play_count"]} for track in detail["popular_tracks"]]
+    detail["popular_tracks"] = serialize_tracks(
+        detail["popular_tracks"], base_url, user_id=current_user["id"], extra_field="play_count",
+    )
     return detail
 
 

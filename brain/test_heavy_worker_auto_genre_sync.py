@@ -76,9 +76,17 @@ class TestHeavyWorkerAutoGenreSync(unittest.TestCase):
         client.retrieve.return_value = [point]
 
         self.assertEqual(heavy_worker.resync_auto_genres_to_qdrant(client), 1)
-        payload = client.upsert.call_args.kwargs["points"][0].payload
-        self.assertEqual(payload["auto_genres"], [])
-        self.assertEqual(payload["auto_genre_status"], "classified")
+        client.upsert.assert_not_called()
+        client.set_payload.assert_called_once_with(
+            collection_name=heavy_worker.COLLECTION_NAME,
+            points=[self.track_id],
+            payload={
+                "auto_genres": [],
+                "auto_genre_model": "genre-model",
+                "auto_genre_status": "classified",
+                "auto_genre_updated_at": "2026-01-01T00:00:00+00:00",
+            },
+        )
         self.assertFalse(db.get_pending_auto_genre_syncs())
 
     def test_backfill_skips_completed_empty_classification(self):
@@ -202,14 +210,16 @@ class TestHeavyWorkerAutoGenreSync(unittest.TestCase):
     def test_sqlite_only_track_is_added_to_embedding_queue(self):
         client = Mock()
         client.scroll.return_value = ([], None)
+        client.retrieve.return_value = []
 
         track_id = "9c200bc4-99d6-55a5-b95d-69ba3b788f29"
-        with patch.object(db, "get_all_tracks", return_value=[
-            {"id": "test_api_track_123", "file_path": "test.mp3"},
-            {"id": track_id, "file_path": "sync-test-track.mp3"},
-        ]):
+        track = {"id": track_id, "file_path": "sync-test-track.mp3", "file_size": 1, "file_mtime_ns": 2}
+        candidates = [{"id": "test_api_track_123", "file_path": "test.mp3"}, track]
+        with patch.object(db, "get_worker_track_files", return_value=candidates), \
+                patch.object(db, "get_tracks_for_embedding_reconcile", return_value=[track]) as load:
             added = heavy_worker.sync_sqlite_tracks_to_qdrant(client, limit=1, source=Mock())
 
+        load.assert_called_once_with([track_id], include_lyrics=True)
         self.assertEqual(added, 1)
         points = client.upsert.call_args.kwargs["points"]
         self.assertEqual(len(points), 1)
@@ -224,11 +234,12 @@ class TestHeavyWorkerAutoGenreSync(unittest.TestCase):
         client.scroll.return_value = ([], None)
         source = Mock()
         source.stat.side_effect = FileNotFoundError("deleted")
-        with patch.object(db, "get_all_tracks", return_value=[{
+        with patch.object(db, "get_worker_track_files", return_value=[{
             "id": "9c200bc4-99d6-55a5-b95d-69ba3b788f29",
             "file_path": "deleted.mp3",
         }]):
             self.assertEqual(heavy_worker.sync_sqlite_tracks_to_qdrant(client, source=source), 0)
+        client.retrieve.assert_not_called()
         client.upsert.assert_not_called()
 
     def test_local_audio_source_resolves_only_inside_root(self):

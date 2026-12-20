@@ -10,6 +10,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 import test_db_path  # noqa: F401 — изолирует тестовую БД, должен идти до db/config
 
 import db
+from _test_wave_fixtures import use_local_wave_catalog
 import auth
 from security import hash_password
 from api import app, apply_diversity_penalty
@@ -178,10 +179,11 @@ class TestWavePersonalization(unittest.TestCase):
 
     def test_08_api_wave_queue_cold_start(self):
         """Проверка GET /api/wave/queue при холодном старте (без current_track_id или random)."""
+        use_local_wave_catalog(self)
         resp = self.client.get("/api/wave/queue", headers=self.headers)
-        # Если коллекция Qdrant доступна, возвращает список очереди
         self.assertEqual(resp.status_code, 200)
         self.assertIsInstance(resp.json(), list)
+        self.assertTrue(resp.json())
 
     def test_09_api_admin_wave_stats(self):
         """Проверка GET /api/wave/admin/wave-stats для администратора."""
@@ -204,32 +206,36 @@ class TestWavePersonalization(unittest.TestCase):
 
     def test_11_e2e_hybrid_blending(self):
         """Проверка смешивания векторов текущего трека и профиля пользователя."""
+        use_local_wave_catalog(self)
         from api import get_smart_recommendations, client as qdrant_client
-        # Берем реальный трек из Qdrant
         records, _ = qdrant_client.scroll(collection_name="tracks", limit=2, with_vectors=True, with_payload=True)
-        if len(records) >= 2:
-            seed_id = str(records[0].id)
-            fav_id = str(records[1].id)
+        self.assertGreaterEqual(len(records), 2)
+        seed_id = str(records[0].id)
+        fav_id = str(records[1].id)
 
-            # Сохраняем искусственный профиль пользователя, сильно сдвинутый к fav_id
-            fav_vector = np.array(records[1].vector, dtype=np.float32)
-            db.set_user_embedding(self.user_id, fav_vector, track_count=20)
+        # Сохраняем искусственный профиль пользователя, сильно сдвинутый к fav_id
+        fav_vector = np.array(records[1].vector, dtype=np.float32)
+        db.set_user_embedding(self.user_id, fav_vector, track_count=20)
 
-            # 1. Рекомендации без персонализации (чистый content)
-            pure_recs = get_smart_recommendations(
-                seed_id, limit=5, existing_track=records[0], user_id=None, personalization_weight=0.0
-            )
+        # 1. Рекомендации без персонализации (чистый content)
+        pure_recs = get_smart_recommendations(
+            seed_id, limit=5, existing_track=records[0], user_id=None, personalization_weight=0.0
+        )
 
-            # 2. Рекомендации с персонализацией 50%
-            hybrid_recs = get_smart_recommendations(
-                seed_id, limit=5, existing_track=records[0], user_id=self.user_id, personalization_weight=0.5
-            )
+        # 2. Рекомендации с персонализацией 50%
+        hybrid_recs = get_smart_recommendations(
+            seed_id, limit=5, existing_track=records[0], user_id=self.user_id, personalization_weight=0.5
+        )
 
-            pure_ids = [str(p.id) for p in pure_recs]
-            hybrid_ids = [str(p.id) for p in hybrid_recs]
+        pure_ids = [str(p.id) for p in pure_recs]
+        hybrid_ids = [str(p.id) for p in hybrid_recs]
 
-            self.assertTrue(len(hybrid_recs) > 0)
-            self.assertIsNotNone(hybrid_recs[0].score)
+        self.assertTrue(pure_ids)
+        self.assertNotIn(seed_id, pure_ids)
+        self.assertNotIn(seed_id, hybrid_ids)
+        self.assertIn(fav_id, hybrid_ids)
+        self.assertTrue(len(hybrid_recs) > 0)
+        self.assertIsNotNone(hybrid_recs[0].score)
 
 if __name__ == "__main__":
     unittest.main()

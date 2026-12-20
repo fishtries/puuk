@@ -217,6 +217,8 @@ def test_vk_catalog_metadata_updates_existing_track_without_replacing_audio(tmp_
     assert published.read_bytes() == audio.read_bytes()
     assert published.stat().st_mtime_ns == before['file_mtime_ns']
     assert track_id in db.get_favorite_track_ids(1)
+    assert catalog.is_saved(1, 'track', track_id)
+    assert not catalog.is_saved(2, 'track', track_id)
     entry, = db.get_playlist_tracks(playlist_id)
     assert (entry['id'], entry['playlist_entry_id']) == (track_id, entry_id)
     assert catalog.publish(1, source, artifact, tmp_path, position=1)[0] == track_id

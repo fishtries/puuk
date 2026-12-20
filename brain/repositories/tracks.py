@@ -7,6 +7,8 @@ from typing import Optional, List, Dict, Any
 from repositories import albums
 from repositories.base import (
     get_connection,
+    read_connection,
+    sqlite_batches,
     TRACK_SUMMARY_COLUMNS,
     bump_catalog_version,
 )
@@ -17,18 +19,21 @@ from repositories.artist_credits import (
 )
 
 
+def has_tracks() -> bool:
+    with closing(get_connection()) as conn:
+        return conn.execute("SELECT 1 FROM tracks LIMIT 1").fetchone() is not None
+
+
 def get_all_tracks():
-    conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute("""
-        SELECT t.*, a.title AS album
-        FROM tracks t
-        LEFT JOIN albums a ON a.id = t.album_id
-        ORDER BY t.title
-    """)
-    tracks = hydrate_track_credits([dict(row) for row in cursor.fetchall()], conn=conn)
-    conn.close()
-    return tracks
+    """Full catalog with lyrics and validated credit sources."""
+    with closing(get_connection()) as conn:
+        rows = conn.execute("""
+            SELECT t.*, a.title AS album
+            FROM tracks t
+            LEFT JOIN albums a ON a.id = t.album_id
+            ORDER BY t.title
+        """)
+        return hydrate_track_credits(rows, conn=conn)
 
 def get_tracks_page(limit: int = 50, offset: int = 0) -> List[Dict[str, Any]]:
     """Страница каталога для списковых эндпоинтов: без lyrics, LIMIT в SQL."""
@@ -41,26 +46,28 @@ def get_tracks_page(limit: int = 50, offset: int = 0) -> List[Dict[str, Any]]:
         ORDER BY t.title
         LIMIT ? OFFSET ?
     """, (limit, offset))
-    tracks = hydrate_track_credits([dict(row) for row in cursor.fetchall()], conn=conn)
+    tracks = hydrate_track_credits(cursor.fetchall(), conn=conn, read_only=True)
     conn.close()
     return tracks
 
-def get_tracks_by_ids(track_ids) -> Dict[str, Dict[str, Any]]:
+def get_tracks_by_ids(track_ids, *, conn=None) -> Dict[str, Dict[str, Any]]:
     """Bounded batch lookup, including effective credit metadata."""
     ids = list(dict.fromkeys(str(value) for value in (track_ids or []) if value))
     if not ids:
         return {}
-    conn = get_connection()
+    own = conn is None
+    conn = get_connection() if own else conn
     try:
         rows = []
         for offset in range(0, len(ids), 400):
             chunk = ids[offset:offset+400]
             binds = ','.join('?' for _ in chunk)
-            rows.extend(dict(row) for row in conn.execute(f"""SELECT {TRACK_SUMMARY_COLUMNS},a.title AS album
+            rows.extend(conn.execute(f"""SELECT {TRACK_SUMMARY_COLUMNS},a.title AS album
                 FROM tracks t LEFT JOIN albums a ON a.id=t.album_id WHERE t.id IN ({binds})""", chunk))
-        return {row['id']: row for row in hydrate_track_credits(rows, conn=conn)}
+        return {row['id']: row for row in hydrate_track_credits(rows, conn=conn, read_only=True)}
     finally:
-        conn.close()
+        if own:
+            conn.close()
 
 
 def get_catalog_tracks() -> List[Dict[str, Any]]:
@@ -73,30 +80,94 @@ def get_catalog_tracks() -> List[Dict[str, Any]]:
         LEFT JOIN albums a ON a.id = t.album_id
         ORDER BY t.title
     """)
-    tracks = hydrate_track_credits([dict(row) for row in cursor.fetchall()], conn=conn)
+    tracks = hydrate_track_credits(cursor.fetchall(), conn=conn, read_only=True)
     conn.close()
     return tracks
 
-def get_tracks_for_embedding_reconcile() -> List[Dict[str, Any]]:
-    """Каталог для сверки ML-очереди: без lyrics, но с полными loudness-полями.
+
+def get_genre_catalog_rows():
+    """The mix revision depends on raw genre values in catalog order, including title ties."""
+    with closing(get_connection()) as conn:
+        return [dict(row) for row in conn.execute("""
+            SELECT id, genre, auto_genres FROM tracks
+            WHERE audio_review_blocked = 0 ORDER BY title, rowid
+        """)]
+
+
+def get_genre_mix_candidates(track_ids):
+    """Randomized ranking uses albums and, on credit lookup failure, ordered artist names."""
+    candidates = {}
+    if not track_ids:
+        return candidates
+    with read_connection() as conn:
+        for batch in sqlite_batches(track_ids):
+            binds = ",".join("?" for _ in batch)
+            rows = conn.execute(f"""
+                SELECT t.id, t.genre, t.auto_genres, a.title AS album,
+                       ar.id AS artist_id, ar.name AS artist_name
+                FROM tracks t
+                LEFT JOIN albums a ON a.id = t.album_id
+                LEFT JOIN track_artists ta ON ta.track_id = t.id
+                LEFT JOIN artists ar ON ar.id = ta.artist_id
+                WHERE t.id IN ({binds}) AND t.audio_review_blocked = 0
+                ORDER BY t.id, ta.position
+            """, batch)
+            for row in rows:
+                key = row["id"]
+                if key not in candidates:
+                    candidates[key] = {
+                        "id": key, "genre": row["genre"], "auto_genres": row["auto_genres"],
+                        "album": row["album"], "artists": [],
+                    }
+                if row["artist_id"] is not None:
+                    candidates[key]["artists"].append({"id": row["artist_id"], "name": row["artist_name"]})
+    return candidates
+
+
+def _embedding_rows(conn, query, track_ids):
+    if track_ids is None:
+        return conn.execute(f"{query} ORDER BY rowid").fetchall()
+    rows = []
+    for batch in sqlite_batches(track_ids):
+        binds = ",".join("?" for _ in batch)
+        rows.extend(conn.execute(f"{query} WHERE id IN ({binds})", batch))
+    return rows
+
+
+def get_embedding_candidates(conn, track_ids=None):
+    """Read the catalog in its original order, or recheck one write batch."""
+    return _embedding_rows(conn, "SELECT id, file_path, file_size, file_mtime_ns FROM tracks", track_ids)
+
+
+def get_worker_track_files():
+    """Keep the local worker's title order and close SQLite before SFTP calls."""
+    with closing(get_connection()) as conn:
+        return conn.execute("""
+            SELECT id, file_path, file_size, file_mtime_ns
+            FROM tracks ORDER BY title, rowid
+        """).fetchall()
+
+
+def get_tracks_for_embedding_reconcile(
+    track_ids: Optional[List[str]] = None, *, conn=None, include_lyrics: bool = False,
+) -> List[Dict[str, Any]]:
+    """Данные для ML-очереди с полными loudness-полями.
 
     TRACK_SUMMARY_COLUMNS не содержит loudness_analysis_version/file_size/mtime,
-    которые нужны для проверки актуальности готового результата, поэтому здесь
-    собственный узкий список колонок вместо тяжёлого SELECT t.* (lyrics).
+    которые нужны для проверки актуальности готового результата. Только локальный
+    worker передаёт тексты песен для недостающих записей.
     """
-    conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute("""
+    query = f"""
         SELECT id, album_id, file_path, title, artist, duration, genre,
-               file_size, file_mtime_ns,
+               file_size, file_mtime_ns, audio_review_blocked,
                loudness_status, loudness_lufs, true_peak_db, normalization_gain_db,
                loudness_analysis_version, loudness_file_size, loudness_file_mtime_ns,
                loudness_error, loudness_retry_count
+               {', lyrics' if include_lyrics else ''}
         FROM tracks
-    """)
-    tracks = hydrate_track_credits([dict(row) for row in cursor.fetchall()], conn=conn)
-    conn.close()
-    return tracks
+    """
+    with read_connection(conn) as conn:
+        return hydrate_track_credits(_embedding_rows(conn, query, track_ids), conn=conn)
 
 
 def get_track_artist_map() -> Dict[str, Optional[str]]:
@@ -119,52 +190,104 @@ def get_track(track_id, *, conn=None):
             conn.close()
 
 
-def delete_track(track_id) -> bool:
+def get_delivery_track(track_id, *, conn):
+    """Read the path and review status in the caller's access-check snapshot."""
+    row = conn.execute(
+        "SELECT id, file_path, audio_review_blocked FROM tracks WHERE id = ?",
+        (track_id,),
+    ).fetchone()
+    return dict(row) if row else None
+
+
+def get_track_cover_identity(track_id, *, conn=None):
+    """Read just the ETag inputs and fallback locations, excluding lyrics."""
+    with read_connection(conn) as conn:
+        row = conn.execute(
+            """SELECT id, file_path, album_id, cover_version, file_mtime_ns
+               FROM tracks WHERE id = ?""",
+            (track_id,),
+        ).fetchone()
+        return dict(row) if row else None
+
+
+def get_existing_track_ids(track_ids: list[str]) -> set[str]:
+    """Read only the IDs already present in the catalog."""
+    ids = list(dict.fromkeys(track_ids))
+    if not ids:
+        return set()
+    existing = set()
+    with closing(get_connection()) as conn:
+        for batch in sqlite_batches(ids):
+            binds = ",".join("?" for _ in batch)
+            existing.update(row[0] for row in conn.execute(
+                f"SELECT id FROM tracks WHERE id IN ({binds})", batch,
+            ))
+    return existing
+
+
+def delete_track(track_id, *, conn=None) -> bool:
     """
     Удаляет трек и его журнал мутаций одной транзакцией.
     Зависимые строки (playlist_tracks, favorites, history, dislikes,
     wave_feedback, track_stats) уходят по FK-каскаду (foreign_keys=ON).
     Возвращает True, если трек существовал.
     """
-    conn = get_connection()
-    try:
-        conn.execute("BEGIN IMMEDIATE")
-        cursor = conn.cursor()
-        from repositories.share_entities import tombstone
-        from repositories.delivery import reserve_retirement
-        reserve_retirement(conn, track_id, deleting=True)
-        tombstone(conn, 'track', track_id)
-        forget_artist_credits(conn, 'track', track_id)
-        cursor.execute("DELETE FROM tracks WHERE id = ?", (track_id,))
-        deleted = cursor.rowcount > 0
-        cursor.execute("DELETE FROM track_mutation_journal WHERE track_id = ?", (track_id,))
-        if deleted:
-            bump_catalog_version(conn)
-        conn.commit()
-        return deleted
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        conn.close()
+    if conn is None:
+        from repositories.delivery import transaction
+        with transaction() as tx:
+            return delete_track(track_id, conn=tx)
+    cursor = conn.cursor()
+    from repositories.share_entities import tombstone
+    from repositories.delivery import reserve_retirement
+    reserve_retirement(conn, track_id, deleting=True)
+    tombstone(conn, 'track', track_id)
+    forget_artist_credits(conn, 'track', track_id)
+    cursor.execute("DELETE FROM tracks WHERE id = ?", (track_id,))
+    deleted = cursor.rowcount > 0
+    cursor.execute("DELETE FROM track_mutation_journal WHERE track_id = ?", (track_id,))
+    if deleted:
+        bump_catalog_version(conn)
+    return deleted
+
 
 def fold_search_text(value):
     return normalize_artist_name(value).casefold()
 
 
+_TITLE_PRIORITY_SQL = """
+    CASE WHEN folded = :term THEN 0
+         WHEN instr(folded, :term) = 1 THEN 1
+         WHEN instr(folded, :term) > 0 THEN 2
+         ELSE 3 END
+"""
+
+
 def _search_track_page(conn, term, limit, offset):
+    # Materialize only the search keys so SQLite folds each title once for
+    # filtering and ranking. Match releases and credited artists once per entity.
     rows = conn.execute(f"""
+        WITH titles AS MATERIALIZED (
+            SELECT rowid AS rid, id, album_id, search_fold(title) AS folded
+            FROM tracks
+        ), page AS (
+            SELECT rid, id, folded, {_TITLE_PRIORITY_SQL} AS priority
+            FROM titles
+            WHERE instr(folded, :term) > 0
+               OR album_id IN (SELECT id FROM albums WHERE instr(search_fold(title), :term) > 0)
+               OR id IN (
+                   SELECT track_id FROM track_artists WHERE artist_id IN (
+                       SELECT id FROM artists WHERE instr(search_fold(name), :term) > 0
+                   )
+               )
+            ORDER BY priority, folded, id
+            LIMIT :limit OFFSET :offset
+        )
         SELECT {TRACK_SUMMARY_COLUMNS}, a.title AS album_title
-        FROM tracks t LEFT JOIN albums a ON t.album_id = a.id
-        WHERE instr(search_fold(t.title), :term) > 0
-           OR instr(search_fold(a.title), :term) > 0
-           OR EXISTS (SELECT 1 FROM track_artists ta JOIN artists ar ON ar.id = ta.artist_id
-                      WHERE ta.track_id = t.id AND instr(search_fold(ar.name), :term) > 0)
-        ORDER BY search_fold(t.title) = :term DESC, instr(search_fold(t.title), :term) = 1 DESC,
-                 instr(search_fold(t.title), :term) > 0 DESC, search_fold(t.title), t.id
-        LIMIT :limit OFFSET :offset
+        FROM page p JOIN tracks t ON t.rowid = p.rid
+        LEFT JOIN albums a ON t.album_id = a.id
+        ORDER BY p.priority, p.folded, p.id
     """, {"term": term, "limit": limit, "offset": offset})
-    return hydrate_track_credits(rows.fetchall(), conn=conn)
+    return hydrate_track_credits(rows.fetchall(), conn=conn, read_only=True)
 
 
 def search_tracks(query, limit=30, offset=0):
@@ -196,7 +319,7 @@ def search_collection_tracks(user_id: int, query: str, limit: int, offset: int):
             ORDER BY lower_utf(t.title) = :term DESC, lower_utf(t.title), t.id
             LIMIT :limit OFFSET :offset
         """, {"user_id": user_id, "term": query.casefold(), "limit": limit, "offset": offset})
-        return hydrate_track_credits(rows.fetchall(), conn=conn)
+        return hydrate_track_credits(rows.fetchall(), conn=conn, read_only=True)
     finally:
         conn.close()
 
@@ -207,28 +330,54 @@ def search_all(query, limit=30):
         conn.create_function('search_fold', 1, fold_search_text, deterministic=True)
         tracks = _search_track_page(conn, params["term"], limit, 0)
         album_rows = conn.execute(f"""
-            SELECT a.id,a.title,a.album_artist,a.year,
-                   (SELECT COUNT(*) FROM tracks t WHERE t.album_id=a.id) AS track_count,
+            WITH titles AS MATERIALIZED (
+                SELECT id, search_fold(title) AS folded FROM albums
+            ), page AS (
+                SELECT id, folded, {_TITLE_PRIORITY_SQL} AS priority
+                FROM titles
+                WHERE instr(folded, :term) > 0 OR id IN (
+                    SELECT album_id FROM album_artists WHERE artist_id IN (
+                        SELECT id FROM artists WHERE instr(search_fold(name), :term) > 0
+                    )
+                )
+                ORDER BY priority, folded, id LIMIT :limit
+            )
+            SELECT a.id, a.title, a.album_artist, a.year,
+                   (SELECT COUNT(*) FROM tracks t WHERE t.album_id = a.id) AS track_count,
                    ({albums.REPRESENTATIVE_TRACK_SQL}) AS cover_track_id
-            FROM albums a WHERE instr(search_fold(a.title), :term)>0 OR EXISTS (
-                SELECT 1 FROM album_artists aa JOIN artists ar ON ar.id=aa.artist_id
-                WHERE aa.album_id=a.id AND instr(search_fold(ar.name), :term)>0)
-            ORDER BY search_fold(a.title)=:term DESC, instr(search_fold(a.title), :term)=1 DESC,
-                     instr(search_fold(a.title), :term)>0 DESC, search_fold(a.title), a.id
-            LIMIT :limit
+            FROM page p JOIN albums a ON a.id = p.id
+            ORDER BY p.priority, p.folded, p.id
         """, params)
-        albums_rows = hydrate_album_credits(album_rows.fetchall(), conn=conn)
+        albums_rows = hydrate_album_credits(album_rows.fetchall(), conn=conn, read_only=True)
+        # Artist membership uses the normalized name, but ranking uses the display name.
         artist_rows = conn.execute("""
-            SELECT ar.id,ar.id AS artist_id,ar.name,
-              (SELECT COUNT(*) FROM track_artists ta JOIN tracks t ON t.id=ta.track_id WHERE ta.artist_id=ar.id) AS track_count,
-              (SELECT COUNT(*) FROM album_artists aa WHERE aa.artist_id=ar.id AND EXISTS (SELECT 1 FROM tracks t WHERE t.album_id=aa.album_id)) AS album_count,
-              (SELECT version FROM artist_artwork WHERE artist_id=ar.id AND has_artwork) AS artwork_version,
-              (SELECT MIN(ta.track_id) FROM track_artists ta JOIN tracks t ON t.id=ta.track_id WHERE ta.artist_id=ar.id) AS cover_track_id
-            FROM artists ar WHERE instr(search_fold(ar.normalized_name), :term)>0
-              AND (EXISTS (SELECT 1 FROM track_artists ta JOIN tracks t ON t.id=ta.track_id WHERE ta.artist_id=ar.id)
-                OR EXISTS (SELECT 1 FROM album_artists aa WHERE aa.artist_id=ar.id AND EXISTS (SELECT 1 FROM tracks t WHERE t.album_id=aa.album_id)))
-            ORDER BY search_fold(ar.name)=:term DESC, instr(search_fold(ar.name), :term)=1 DESC,
-                     search_fold(ar.name),ar.name,ar.id LIMIT :limit
+            WITH matches AS MATERIALIZED (
+                SELECT ar.id, ar.name, search_fold(ar.name) AS folded
+                FROM artists ar
+                WHERE instr(search_fold(ar.normalized_name), :term) > 0
+                  AND (EXISTS (
+                      SELECT 1 FROM track_artists ta JOIN tracks t ON t.id = ta.track_id
+                      WHERE ta.artist_id = ar.id
+                  ) OR EXISTS (
+                      SELECT 1 FROM album_artists aa WHERE aa.artist_id = ar.id
+                        AND EXISTS (SELECT 1 FROM tracks t WHERE t.album_id = aa.album_id)
+                  ))
+            ), page AS (
+                SELECT id, name, folded, folded = :term AS exact,
+                       instr(folded, :term) = 1 AS prefix
+                FROM matches
+                ORDER BY exact DESC, prefix DESC, folded, name, id LIMIT :limit
+            )
+            SELECT ar.id, ar.id AS artist_id, ar.name,
+                   (SELECT COUNT(*) FROM track_artists ta JOIN tracks t ON t.id = ta.track_id
+                    WHERE ta.artist_id = ar.id) AS track_count,
+                   (SELECT COUNT(*) FROM album_artists aa WHERE aa.artist_id = ar.id
+                      AND EXISTS (SELECT 1 FROM tracks t WHERE t.album_id = aa.album_id)) AS album_count,
+                   (SELECT version FROM artist_artwork WHERE artist_id = ar.id AND has_artwork) AS artwork_version,
+                   (SELECT MIN(ta.track_id) FROM track_artists ta JOIN tracks t ON t.id = ta.track_id
+                    WHERE ta.artist_id = ar.id) AS cover_track_id
+            FROM page ar
+            ORDER BY ar.exact DESC, ar.prefix DESC, ar.folded, ar.name, ar.id
         """, params)
         artists = [dict(row) for row in artist_rows]
     return {'tracks': tracks, 'albums': albums_rows, 'artists': artists}
@@ -349,6 +498,25 @@ def update_track_lyrics(track_id, lyrics, lyrics_source=None, lyrics_status=None
     conn.commit()
     conn.close()
 
+def get_lyrics_snapshot(track_id: str, *, conn=None):
+    """Inputs to a lyrics lookup, including concurrent edits and word imports."""
+    with read_connection(conn) as conn:
+        row = conn.execute("""
+            SELECT t.id, t.rowid AS track_row, t.file_path, t.file_size, t.file_mtime_ns,
+                   t.title, t.artist, t.album_id, t.duration, t.lyrics, t.lyrics_source,
+                   t.lyrics_status, t.lyrics_language, t.reference_search_status,
+                   v.content_version, v.fingerprint,
+                   w.revision AS word_revision, w.is_active AS word_active,
+                   w.audio_sha256 AS word_hash, w.file_path AS word_file_path,
+                   w.file_size AS word_size, w.file_mtime_ns AS word_mtime_ns
+            FROM tracks t
+            LEFT JOIN delivery_versions v ON v.track_id = t.id
+            LEFT JOIN track_word_lyrics w ON w.track_id = t.id
+            WHERE t.id = ?
+        """, (track_id,)).fetchone()
+        return dict(row) if row else None
+
+
 def update_track_lyrics_data(
     track_id: str,
     lyrics: Optional[str] = None,
@@ -356,32 +524,40 @@ def update_track_lyrics_data(
     lyrics_status: Optional[str] = None,
     lyrics_language: Optional[str] = None,
     reference_search_status: Optional[str] = None,
+    *,
+    expected_snapshot=None,
+    observed_stat=None,
 ):
-    conn = get_connection()
-    cursor = conn.cursor()
-    fields = []
-    values = []
-    if lyrics is not None:
-        fields.append("lyrics = ?")
-        values.append(lyrics)
-    if lyrics_source is not None:
-        fields.append("lyrics_source = ?")
-        values.append(lyrics_source)
-    if lyrics_status is not None:
-        fields.append("lyrics_status = ?")
-        values.append(lyrics_status)
-    if lyrics_language is not None:
-        fields.append("lyrics_language = ?")
-        values.append(lyrics_language)
-    if reference_search_status is not None:
-        fields.append("reference_search_status = ?")
-        values.append(reference_search_status)
-    if fields:
-        values.append(track_id)
-        query = f"UPDATE tracks SET {', '.join(fields)} WHERE id = ?"
-        cursor.execute(query, tuple(values))
-        conn.commit()
-    conn.close()
+    fields = {
+        "lyrics": lyrics, "lyrics_source": lyrics_source, "lyrics_status": lyrics_status,
+        "lyrics_language": lyrics_language, "reference_search_status": reference_search_status,
+    }
+    changes = {name: value for name, value in fields.items() if value is not None}
+    if not changes:
+        return
+    with closing(get_connection()) as conn, conn:
+        if expected_snapshot is not None:
+            # Compare and write under the same lock, never while waiting on a provider.
+            conn.execute("BEGIN IMMEDIATE")
+            current = get_lyrics_snapshot(track_id, conn=conn)
+            if (current and observed_stat and expected_snapshot["fingerprint"] is None
+                    and current["fingerprint"] is not None):
+                # The hash worker may finish preparing this same file during
+                # a network request. Verify against the original full stat.
+                from repositories.delivery import ready_version
+                if ready_version(track_id, observed_stat, conn=conn):
+                    expected_snapshot = {
+                        **expected_snapshot, "fingerprint": current["fingerprint"],
+                        "content_version": current["content_version"],
+                    }
+            if current != expected_snapshot:
+                return False
+            if all(current[name] == value for name, value in changes.items()):
+                return True
+        assignments = ", ".join(f"{name} = ?" for name in changes)
+        conn.execute(f"UPDATE tracks SET {assignments} WHERE id = ?", (*changes.values(), track_id))
+        if expected_snapshot is not None:
+            return True
 
 def set_track_synced_reference(
     track_id: str,
@@ -704,6 +880,21 @@ def reset_failed_auto_genres() -> int:
 
 # --- Нормализация громкости (Loudness Normalization: EBU R128) ---
 
+def get_loudness_tracks(track_ids, *, conn) -> dict[str, dict]:
+    """Only the file identity and analysis state needed to deliver a page."""
+    tracks = {}
+    for batch in sqlite_batches(list(dict.fromkeys(track_ids))):
+        binds = ",".join("?" for _ in batch)
+        rows = conn.execute(f"""
+            SELECT id, file_path, file_size, file_mtime_ns, loudness_status,
+                   loudness_lufs, true_peak_db, normalization_gain_db,
+                   loudness_analysis_version, loudness_file_size, loudness_file_mtime_ns
+            FROM tracks WHERE id IN ({binds})
+        """, batch)
+        tracks.update((row["id"], dict(row)) for row in rows)
+    return tracks
+
+
 def update_track_loudness(
     track_id: str,
     loudness_lufs: Optional[float],
@@ -713,11 +904,17 @@ def update_track_loudness(
     analysis_version: Optional[str] = None,
     file_size: Optional[int] = None,
     file_mtime_ns: Optional[int] = None,
+    *,
+    conn=None,
 ) -> None:
     """Сохраняет результаты анализа громкости трека в SQLite."""
-    conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute("""
+    if conn is None:
+        with closing(get_connection()) as owned, owned:
+            return update_track_loudness(
+                track_id, loudness_lufs, true_peak_db, normalization_gain_db,
+                status, analysis_version, file_size, file_mtime_ns, conn=owned,
+            )
+    conn.execute("""
         UPDATE tracks
         SET loudness_lufs = ?,
             true_peak_db = ?,
@@ -745,8 +942,6 @@ def update_track_loudness(
         str(track_id),
     ))
     bump_catalog_version(conn)
-    conn.commit()
-    conn.close()
 
 
 def set_track_loudness_status(track_id: str, status: str, error: Optional[str] = None) -> None:
@@ -779,25 +974,29 @@ def reset_track_loudness_pending(
     track_id: str,
     file_size: Optional[int] = None,
     file_mtime_ns: Optional[int] = None,
+    *,
+    expected_track=None,
 ) -> None:
-    """Сбрасывает статус громкости на pending при изменении файла."""
-    conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute("""
-        UPDATE tracks
-        SET loudness_status = 'pending',
-            normalization_gain_db = NULL,
-            loudness_file_size = COALESCE(?, loudness_file_size),
-            loudness_file_mtime_ns = COALESCE(?, loudness_file_mtime_ns),
-            file_size = COALESCE(?, file_size),
-            file_mtime_ns = COALESCE(?, file_mtime_ns),
-            loudness_error = NULL,
-            loudness_retry_count = 0
-        WHERE id = ?
-    """, (file_size, file_mtime_ns, file_size, file_mtime_ns, str(track_id)))
-    bump_catalog_version(conn)
-    conn.commit()
-    conn.close()
+    """After a remote write, don't reset a replacement or a newer analysis."""
+    with closing(get_connection()) as conn, conn:
+        if expected_track is not None:
+            conn.execute("BEGIN IMMEDIATE")
+            current = get_loudness_tracks([track_id], conn=conn).get(track_id)
+            if current is None or any(expected_track[key] != value for key, value in current.items()):
+                return
+        conn.execute("""
+            UPDATE tracks
+            SET loudness_status = 'pending',
+                normalization_gain_db = NULL,
+                loudness_file_size = COALESCE(?, loudness_file_size),
+                loudness_file_mtime_ns = COALESCE(?, loudness_file_mtime_ns),
+                file_size = COALESCE(?, file_size),
+                file_mtime_ns = COALESCE(?, file_mtime_ns),
+                loudness_error = NULL,
+                loudness_retry_count = 0
+            WHERE id = ?
+        """, (file_size, file_mtime_ns, file_size, file_mtime_ns, str(track_id)))
+        bump_catalog_version(conn)
 
 
 def reset_failed_loudness() -> int:

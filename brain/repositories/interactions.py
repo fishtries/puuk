@@ -1,7 +1,8 @@
 """User-track interactions: favorites, listening history, dislikes."""
 import sqlite3
+from collections.abc import Iterable
 
-from repositories.base import get_connection, TRACK_SUMMARY_COLUMNS
+from repositories.base import get_connection, read_connection, sqlite_batches, TRACK_SUMMARY_COLUMNS
 from repositories.artist_credits import hydrate_track_credits
 
 
@@ -39,6 +40,23 @@ def is_favorite(user_id: int, track_id: str) -> bool:
     conn.close()
     return row is not None
 
+
+def get_favorite_ids_for_tracks(user_id: int, track_ids: Iterable[str], *, conn=None) -> set[str]:
+    """Visible likes for just the requested tracks, including likes before a taste reset."""
+    ids = list(dict.fromkeys(track_ids))
+    if not ids:
+        return set()
+    favorites = set()
+    with read_connection(conn) as db:
+        for batch in sqlite_batches(ids):
+            binds = ",".join("?" for _ in batch)
+            favorites.update(row[0] for row in db.execute(
+                f"SELECT track_id FROM user_favorites WHERE user_id = ? AND track_id IN ({binds})",
+                (user_id, *batch),
+            ))
+    return favorites
+
+
 def get_user_favorites(user_id: int) -> list[dict]:
     conn = get_connection()
     cursor = conn.cursor()
@@ -50,7 +68,7 @@ def get_user_favorites(user_id: int) -> list[dict]:
         WHERE uf.user_id = ?
         ORDER BY uf.added_at DESC
     """, (user_id,))
-    tracks = hydrate_track_credits([dict(row) for row in cursor.fetchall()], conn=conn)
+    tracks = hydrate_track_credits(cursor.fetchall(), conn=conn, read_only=True)
     conn.close()
     return tracks
 
@@ -174,7 +192,7 @@ def get_user_history(user_id: int, limit: int = 50) -> list[dict]:
         ORDER BY julianday(uh.played_at) DESC, uh.id DESC
         LIMIT ?
     """, (user_id, limit))
-    history = hydrate_track_credits([dict(row) for row in cursor.fetchall()], conn=conn)
+    history = hydrate_track_credits(cursor.fetchall(), conn=conn, read_only=True)
     conn.close()
     return history
 
@@ -185,8 +203,10 @@ def get_history_plays(user_id: int, limit: int, before_time: str | None, before_
         where = "uh.user_id = ? AND uh.hidden = 0"
         params = [user_id]
         if before_time is not None:
+            # Let SQLite seek in idx_history_play_order. The strict pair still resolves ties.
+            where += " AND julianday(uh.played_at) <= julianday(?)"
             where += " AND (julianday(uh.played_at), uh.id) < (julianday(?), ?)"
-            params.extend([before_time, before_id])
+            params.extend([before_time, before_time, before_id])
         rows = conn.execute(f"""
             SELECT {TRACK_SUMMARY_COLUMNS}, a.title AS album, uh.played_at, uh.id AS history_id
             FROM user_history uh
@@ -196,7 +216,7 @@ def get_history_plays(user_id: int, limit: int, before_time: str | None, before_
             ORDER BY julianday(uh.played_at) DESC, uh.id DESC
             LIMIT ?
         """, [*params, limit]).fetchall()
-        return hydrate_track_credits(rows, conn=conn)
+        return hydrate_track_credits(rows, conn=conn, read_only=True)
     finally:
         conn.close()
 
@@ -331,7 +351,7 @@ def get_user_bot_imports(
             """,
             query_params,
         ).fetchall()
-        return hydrate_track_credits([dict(row) for row in rows], conn=conn), int(total)
+        return hydrate_track_credits(rows, conn=conn, read_only=True), int(total)
     finally:
         conn.close()
 
@@ -348,75 +368,72 @@ def get_user_vault_tracks(
         return []
     conn = get_connection()
     try:
-        recent_rows = conn.execute(
-            """
-            SELECT uh.track_id
-            FROM user_history uh
-            WHERE uh.user_id = ? AND uh.hidden = 0
-            GROUP BY uh.track_id
-            ORDER BY MAX(julianday(uh.played_at)) DESC, MAX(uh.id) DESC
-            LIMIT ?
-            """,
-            (user_id, max(0, recent_exclude)),
-        ).fetchall()
-        recent_ids = {row["track_id"] for row in recent_rows}
-
-        fetch_cap = max(limit * 4, 60) + len(recent_ids)
+        # Rank before excluding recent tracks. The same order must reach
+        # diversification after the limited candidate set is joined to tracks.
+        order = """is_stale DESC, is_fav DESC, play_order ASC, play_count DESC,
+                   COALESCE(favorited_at, '') ASC, t.id ASC"""
         rows = conn.execute(
             f"""
-            WITH play_stats AS (
+            WITH play_stats AS MATERIALIZED (
                 SELECT
                     track_id,
                     MAX(played_at) AS last_played_at,
                     MAX(julianday(played_at)) AS last_played_jd,
+                    MAX(id) AS last_play_id,
                     COUNT(*) AS play_count
                 FROM user_history
                 WHERE user_id = ? AND hidden = 0
                 GROUP BY track_id
+            ),
+            recent AS MATERIALIZED (
+                SELECT track_id FROM play_stats
+                ORDER BY last_played_jd DESC, last_play_id DESC
+                LIMIT ?
             ),
             fav_stats AS (
                 SELECT track_id, added_at AS favorited_at
                 FROM user_favorites
                 WHERE user_id = ?
             ),
-            candidate_ids AS (
-                SELECT track_id FROM play_stats
-                UNION
-                SELECT track_id FROM fav_stats
+            candidate_stats AS (
+                SELECT ps.track_id, ps.last_played_at, ps.last_played_jd, ps.play_count,
+                       fs.favorited_at, (fs.track_id IS NOT NULL) AS is_fav
+                FROM play_stats ps
+                LEFT JOIN fav_stats fs ON fs.track_id = ps.track_id
+                UNION ALL
+                SELECT track_id, NULL, NULL, 0, favorited_at, 1
+                FROM fav_stats
+                WHERE track_id NOT IN (SELECT track_id FROM play_stats)
+            ),
+            candidates AS (
+                SELECT t.id,
+                    c.last_played_at AS played_at,
+                    c.favorited_at,
+                    COALESCE(c.last_played_jd, 0) AS play_order,
+                    c.play_count,
+                    c.is_fav,
+                    CASE
+                        WHEN c.last_played_jd IS NULL OR (julianday('now') - c.last_played_jd) >= ?
+                        THEN 1 ELSE 0
+                    END AS is_stale
+                FROM candidate_stats c
+                JOIN tracks t ON t.id = c.track_id
+                LEFT JOIN user_dislikes ud ON ud.user_id = ? AND ud.track_id = t.id
+                WHERE ud.track_id IS NULL AND COALESCE(t.audio_review_blocked, 0) = 0
+                ORDER BY {order}
+                LIMIT (? + (SELECT COUNT(*) FROM recent))
             )
-            SELECT
-                {TRACK_SUMMARY_COLUMNS},
-                a.title AS album,
-                ps.last_played_at AS played_at,
-                fs.favorited_at AS favorited_at,
-                COALESCE(ps.play_count, 0) AS play_count,
-                CASE WHEN fs.track_id IS NOT NULL THEN 1 ELSE 0 END AS is_fav,
-                CASE
-                    WHEN ps.last_played_jd IS NULL OR (julianday('now') - ps.last_played_jd) >= ?
-                    THEN 1 ELSE 0
-                END AS is_stale
-            FROM candidate_ids c
-            JOIN tracks t ON t.id = c.track_id
+            SELECT {TRACK_SUMMARY_COLUMNS}, a.title AS album,
+                c.played_at, c.favorited_at, c.play_count, c.is_fav, c.is_stale
+            FROM candidates c
+            JOIN tracks t ON t.id = c.id
             LEFT JOIN albums a ON a.id = t.album_id
-            LEFT JOIN play_stats ps ON ps.track_id = t.id
-            LEFT JOIN fav_stats fs ON fs.track_id = t.id
-            LEFT JOIN user_dislikes ud ON ud.user_id = ? AND ud.track_id = t.id
-            WHERE ud.track_id IS NULL
-              AND COALESCE(t.audio_review_blocked, 0) = 0
-            ORDER BY
-                is_stale DESC,
-                is_fav DESC,
-                COALESCE(ps.last_played_jd, 0) ASC,
-                play_count DESC,
-                COALESCE(fs.favorited_at, '') ASC,
-                t.id ASC
-            LIMIT ?
+            WHERE c.id NOT IN (SELECT track_id FROM recent)
+            ORDER BY {order}
             """,
-            (user_id, user_id, stale_days, user_id, fetch_cap),
+            (user_id, max(0, recent_exclude), user_id, stale_days, user_id, max(limit * 4, 60)),
         ).fetchall()
-
-        filtered = [dict(row) for row in rows if row["id"] not in recent_ids]
-        hydrated = hydrate_track_credits(filtered, conn=conn)
+        hydrated = hydrate_track_credits(rows, conn=conn, read_only=True)
         return _diversify_vault_tracks(hydrated, limit)
     finally:
         conn.close()

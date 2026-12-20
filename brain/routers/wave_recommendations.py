@@ -12,6 +12,8 @@ from qdrant_client.http.exceptions import ApiException
 import db
 from auth import get_current_user
 from config import COLLECTION_NAME, WAVE_PERSONALIZATION_WEIGHT, WAVE_START_PREFETCH_ENABLED, get_base_url
+from repositories import interactions
+from repositories.base import read_connection
 from repositories.wave import recent_wave_exposure, taste_snapshot
 from repositories.wave_openings import recent_openings, reserve_opening
 from repositories.recording_reviews import blocked_track_ids
@@ -20,6 +22,7 @@ from services.aurora import point_hint, tag_hint
 from services.media_locations import qdrant_point_id
 from services import wave_mix, wave_starts
 from services.recommendation_service import (
+    WaveInputs,
     build_wave_track_payload,
     client,
     get_smart_recommendations,
@@ -48,8 +51,9 @@ def _normalize_exclude_ids(raw_ids: list[str] | None) -> set[str]:
     return set(cleaned[-MAX_EXCLUDE_IDS:])
 
 
-def _group_queue(catalog, user_id, limit, hard, recent, queued, probes, preview, trace):
-    ids = catalog.shortlist(taste_snapshot(user_id), hard, recent, queued, probes)
+def _group_queue(catalog, inputs, limit, hard, recent, queued, probes, preview, trace):
+    user_id = inputs.user_id
+    ids = catalog.shortlist(inputs.snapshot, hard, recent, queued, probes)
     if not ids:
         return []
     # Keep rotation inside the sampled direction. Refresh the actual audio
@@ -75,7 +79,7 @@ def _group_queue(catalog, user_id, limit, hard, recent, queued, probes, preview,
         try:
             result.extend(get_smart_recommendations(
                 tid, limit - 1, first, dislike_ids=hard | probes, exclude_ids=recent,
-                queued_ids=queued, user_id=user_id, personal_mix=True,
+                queued_ids=queued, user_id=user_id, personal_mix=True, inputs=inputs,
             ))
         except (ApiException, OSError):
             # The player can refill from this head after a transient outage.
@@ -93,12 +97,16 @@ def _start_queue(user_id, last, limit, hard, recent, queued, *, trace=None, prob
     last = last or next(iter(db.get_user_listening_history(user_id, limit=1)), None)
     if last:
         hard = hard | {str(last)}
-    exposure = recent_wave_exposure(user_id)
+    with read_connection() as conn:
+        revision, _ = WaveInputs.versions(user_id, conn=conn)
+        exposure = recent_wave_exposure(user_id, conn=conn)
     avoid = recent | {tid for tid, (plays, skipped) in exposure.items() if plays >= 3 or skipped}
     withheld = avoid | set(recent_openings(user_id))
     catalog = wave_starts.catalog
+    snapshot = taste_snapshot(user_id) if catalog is not None else None
+    inputs = WaveInputs(user_id, revision, exposure=exposure, snapshot=snapshot)
     if catalog is not None:
-        result = _group_queue(catalog, user_id, limit, hard, withheld, queued, probes, preview, trace)
+        result = _group_queue(catalog, inputs, limit, hard, withheld, queued, probes, preview, trace)
         if result:
             return result
     # No complete groups yet, a tiny catalog, or recovery during refresh.
@@ -107,7 +115,8 @@ def _start_queue(user_id, last, limit, hard, recent, queued, *, trace=None, prob
         records = retrieve_track_point(point_id)
         previous = records[0] if records else None
     hard = hard | probes
-    points = wave_mix.mixed_queue(user_id, previous, True, max(limit, 8), hard, withheld, queued, trace=trace)
+    points = wave_mix.mixed_queue(user_id, previous, True, max(limit, 8), hard, withheld, queued,
+                                  trace=trace, inputs=inputs)
     if not points:
         return []
     ids = [str(p.id) for p in points]
@@ -133,7 +142,9 @@ def get_next_track(
         points = _start_queue(user_id, None, 1, dislike_ids, exclude_ids, queued_ids)
         if not points:
             raise HTTPException(status_code=404, detail="Похожих треков не найдено.")
-        return _wave_track(points[0], base_url, db.get_favorite_track_ids(user_id))
+        pick = points[0]
+        fav_ids = interactions.get_favorite_ids_for_tracks(user_id, [str(pick.id)])
+        return _wave_track(pick, base_url, fav_ids)
 
     try:
         uuid.UUID(current_track_id)
@@ -164,7 +175,7 @@ def get_next_track(
         raise HTTPException(status_code=404, detail="Похожих треков не найдено.")
 
     pick = random.choice(recommendations[:3])
-    fav_ids = db.get_favorite_track_ids(current_user["id"])
+    fav_ids = interactions.get_favorite_ids_for_tracks(user_id, [str(pick.id)])
     return _wave_track(pick, base_url, fav_ids)
 
 
@@ -216,9 +227,9 @@ def get_wave_queue_endpoint(
     if not recommendations:
         return []
 
-    fav_ids = db.get_favorite_track_ids(user_id)
-    # Один batch-SELECT на пачку вместо db.get_track на каждый трек.
     ids = [str(pick.id) for pick in recommendations]
+    fav_ids = interactions.get_favorite_ids_for_tracks(user_id, ids)
+    # Один batch-SELECT на пачку вместо db.get_track на каждый трек.
     lookup_ids = set(ids)
     if trace:
         lookup_ids.update(trace[tid]['anchor_id'] for tid in ids if tid in trace)

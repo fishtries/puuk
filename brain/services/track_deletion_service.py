@@ -1,11 +1,11 @@
-"""Track deletion service: RBAC, strict file resolution, Qdrant + file + SQLite cleanup.
+"""Delete a track without retiring its identity before the local commit."""
 
-Порядок удаления: Qdrant-вектор -> аудиофайл -> строка SQLite -> пустые альбомы.
-Сбой на любом шаге останавливает операцию до необратимых изменений: пока жив
-аудиофайл, повторный скан восстанавливает состояние библиотеки.
-"""
-
+from contextlib import closing
+import hashlib
+import logging
 import os
+import time
+import uuid
 from typing import Dict, Any, List, Optional
 
 from fastapi import HTTPException
@@ -15,8 +15,12 @@ from qdrant_client.models import PointIdsList
 import db
 from config import get_effective_music_dir, COLLECTION_NAME
 from metadata import track_mutation_lock, validate_safe_path
+from repositories import delivery, share_entities
 from services.recommendation_service import client as qdrant_client
 from services.track_metadata_service import check_track_edit_permissions
+
+
+logger = logging.getLogger(__name__)
 
 
 def _temp_audio_dir() -> str:
@@ -44,19 +48,19 @@ def _is_inside_roots(real_path: str, roots: List[str]) -> bool:
 
 def _collect_deletion_candidates(db_file_path: Optional[str], roots: List[str]) -> List[str]:
     """
-    Строгий резолв файла для удаления: точный относительный путь, затем basename
-    внутри разрешённых корней. Возвращает уникальные существующие совпадения;
+    Удалять можно только по точному пути. Одноимённый файл в другом альбоме
+    может принадлежать другому треку. Возвращает существующие совпадения;
     больше одного совпадения — вызывающий код отменяет удаление (409).
     Абсолютный путь из БД допускается только внутри разрешённых корней.
     """
     found: List[str] = []
-    rel = (db_file_path or "").strip()
+    rel = db_file_path or ""
     if not rel:
         return found
 
     if os.path.isabs(rel):
         real = os.path.realpath(rel)
-        if os.path.isfile(real) and _is_inside_roots(real, roots):
+        if real == os.path.abspath(rel) and os.path.isfile(real) and _is_inside_roots(real, roots):
             found.append(real)
         return found
 
@@ -68,89 +72,156 @@ def _collect_deletion_candidates(db_file_path: Optional[str], roots: List[str]) 
             candidate = validate_safe_path(rel, root)
         except (PermissionError, ValueError):
             continue
-        if os.path.isfile(candidate) and candidate not in found:
-            found.append(candidate)
-    if found:
-        return found
-
-    basename = os.path.basename(rel)
-    for root in roots:
-        try:
-            candidate = validate_safe_path(basename, root)
-        except (PermissionError, ValueError):
-            continue
-        if os.path.isfile(candidate) and candidate not in found:
+        if (candidate == os.path.abspath(os.path.join(root, rel))
+                and os.path.isfile(candidate) and candidate not in found):
             found.append(candidate)
     return found
 
 
+def _sync_parent(path):
+    fd = os.open(os.path.dirname(path), os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _backup_path(original, token):
+    # The sibling is on the same filesystem and has no scannable audio suffix.
+    return os.path.join(os.path.dirname(original), ".puuk-delete-" + uuid.UUID(token).hex)
+
+
+def _finish_deletion(track_id):
+    """Caller holds the track lock. SQLite decides whether to restore or discard."""
+    with delivery.transaction(time.monotonic() + .25) as conn:
+        pending = conn.execute(
+            "SELECT * FROM track_deletion_files WHERE track_id=?", (track_id,)
+        ).fetchone()
+        if pending is None:
+            return
+        original = pending["original_path"]
+        if not _is_inside_roots(original, _deletion_roots()) or os.path.realpath(original) != original:
+            raise OSError("Deletion path is no longer safe")
+        backup = _backup_path(original, pending["token"])
+        if os.path.lexists(backup):
+            st = os.lstat(backup)
+            if (str(st.st_dev), str(st.st_ino)) != (pending["device"], pending["inode"]):
+                raise OSError("Deletion backup changed")
+            if db.get_track(track_id, conn=conn):
+                if not os.path.lexists(original):
+                    os.link(backup, original)
+                    _sync_parent(original)
+                elif not os.path.samefile(original, backup):
+                    raise OSError("New file occupies the original path")
+            os.unlink(backup)
+            _sync_parent(backup)
+        conn.execute("DELETE FROM track_deletion_files WHERE track_id=?", (track_id,))
+
+
+def reconcile_deletions():
+    """Recover interrupted unlinks before startup scans and delivery can see a missing file."""
+    with closing(db.get_connection()) as conn:
+        pending = conn.execute("SELECT track_id FROM track_deletion_files").fetchall()
+    for (track_id,) in pending:
+        try:
+            with track_mutation_lock(track_id, get_effective_music_dir(), time.monotonic() + .25):
+                _finish_deletion(track_id)
+        except Exception:
+            logger.exception("Could not reconcile deletion of %s", track_id)
+
+
+def _delete_local(track_id, current_user, snapshot, roots, candidates, fingerprint):
+    """Revalidate after network I/O. Ownership, delivery and all cascades commit together."""
+    target = candidates[0] if candidates else None
+    token = uuid.uuid4().hex
+    # Persist the recovery key independently of the transaction that may roll back.
+    if target:
+        with delivery.transaction(time.monotonic() + .25) as conn:
+            conn.execute(
+                "INSERT INTO track_deletion_files(track_id,original_path,token,device,inode) "
+                "VALUES (?,?,?,?,?)",
+                (track_id, target, token, str(fingerprint[0]), str(fingerprint[1])),
+            )
+    try:
+        with delivery.transaction(time.monotonic() + .5) as conn:
+            current = db.get_track(track_id, conn=conn)
+            if not current:
+                raise HTTPException(404, detail="Трек не найден")
+            check_track_edit_permissions(current, current_user)
+            if (current["file_path"] != snapshot["file_path"]
+                    or _collect_deletion_candidates(current["file_path"], roots) != candidates
+                    or (target and delivery.fingerprint(os.lstat(target)) != fingerprint)):
+                raise HTTPException(409, detail="Файл изменился во время удаления")
+            if target:
+                claim = conn.execute(
+                    "SELECT track_id FROM track_path_claims WHERE rel_path=?",
+                    (os.path.relpath(target, roots[0]),),
+                ).fetchone()
+                if claim and claim["track_id"] != track_id:
+                    # Interrupted legacy deletion: this path has already been reused.
+                    target = None
+            db.delete_track(track_id, conn=conn)
+            db.delete_empty_albums(conn=conn)
+            if target:
+                # A hard link preserves the original bytes through a failed COMMIT or crash.
+                # Refuse deletion if the filesystem cannot provide this guarantee.
+                backup = _backup_path(target, token)
+                os.link(target, backup)
+                _sync_parent(backup)
+                if (delivery.fingerprint(os.lstat(backup))[:4] != fingerprint[:4]
+                        or not os.path.samefile(target, backup)):
+                    raise HTTPException(409, detail="Файл изменился во время удаления")
+                os.remove(target)
+                _sync_parent(target)
+    finally:
+        if candidates:
+            try:
+                _finish_deletion(track_id)
+            except Exception:
+                # Keep the journal for startup. A committed delete must not be undone.
+                logger.exception("Pending deletion recovery for %s", track_id)
+    return {"status": "success", "file_deleted": bool(target)}
+
+
 def delete_track_everywhere(track_id: str, current_user: Dict[str, Any]) -> Dict[str, Any]:
-    """
-    Полное удаление трека: вектор Qdrant, аудиофайл, строка SQLite и опустевшие альбомы.
-    Права: администратор или владелец (added_by_user_id).
-    Отсутствующий на диске файл не блокирует удаление устаревшей записи (file_deleted=False).
-    """
+    """Delete a track for its owner/admin. A missing file permits stale-row cleanup."""
     db_track = db.get_track(track_id)
     if not db_track:
         from services.media_locations import ensure_track_in_db
         db_track = ensure_track_in_db(track_id)
     if not db_track:
         raise HTTPException(status_code=404, detail="Трек не найден")
-
     check_track_edit_permissions(db_track, current_user)
-
     roots = _deletion_roots()
     candidates = _collect_deletion_candidates(db_track.get("file_path"), roots)
     if len(candidates) > 1:
-        raise HTTPException(
-            status_code=409,
-            detail="Найдено несколько файлов с совпадающим именем; удаление отменено для безопасности",
-        )
-
-    from repositories import delivery, share_entities
-    from repositories.base import deadline_context
-    import hashlib
-    import time
-    root=get_effective_music_dir()
+        raise HTTPException(409, detail="Найдено несколько файлов с совпадающим именем")
     try:
-        rel=share_entities.normalize_rel_path(db_track['file_path'])
+        rel = share_entities.normalize_rel_path(db_track["file_path"])
     except share_entities.IdentityNotClaimed:
-        conn=db.get_connection(deadline=time.monotonic()+.1)
-        try:
-            claim=conn.execute('SELECT rel_path FROM track_path_claims WHERE track_id=?',(track_id,)).fetchone()
-            rel=claim[0] if claim else 'unavailable-'+hashlib.sha256(str(track_id).encode()).hexdigest()
-        finally:
-            conn.close()
-    path_key='ingest-path-'+hashlib.sha256(rel.encode()).hexdigest()
-    target=candidates[0] if candidates else None
-    file_deleted=False
+        rel = "unavailable-" + track_id
+    path_key = "ingest-path-" + hashlib.sha256(rel.encode()).hexdigest()
+    fingerprint = delivery.fingerprint(os.lstat(candidates[0])) if candidates else None
+
+    # Keep the existing 502 contract. No irreversible SQLite or file changes on failure.
+    # If the local transaction later fails, embedding reconciliation can rebuild the point.
     try:
-        lock_end=time.monotonic()+.1
-        with track_mutation_lock(path_key,root,lock_end), track_mutation_lock(track_id,root,lock_end):
-            delivery.invalidate(track_id,deleting=True,deadline=time.monotonic()+.1)
-        # Network cleanup is outside the mutation/path lock and SQL transaction.
-        try:
-            qdrant_client.delete(collection_name=COLLECTION_NAME,points_selector=PointIdsList(points=[track_id]))
-        except Exception:
-            raise HTTPException(502,detail='Не удалось удалить вектор из Qdrant') from None
-        lock_end=time.monotonic()+.1
-        with track_mutation_lock(path_key,root,lock_end), track_mutation_lock(track_id,root,lock_end):
-            # A replacement import may have claimed the path during network IO.
-            conn=db.get_connection(deadline=time.monotonic()+.1)
-            try:
-                claim=conn.execute('SELECT track_id FROM track_path_claims WHERE rel_path=?',(rel,)).fetchone()
-                new_owner=claim is not None and claim['track_id']!=track_id
-            finally:
-                conn.close()
-            if target and not new_owner:
-                try:
-                    os.remove(target)
-                    file_deleted=True
-                except OSError:
-                    raise HTTPException(500,detail='Не удалось удалить аудиофайл') from None
-            with deadline_context(time.monotonic()+.1):
-                db.delete_track(track_id)
-                db.delete_empty_albums()
+        qdrant_client.delete(
+            collection_name=COLLECTION_NAME,
+            points_selector=PointIdsList(points=[track_id]),
+            wait=True, timeout=5,
+        )
+    except Exception:
+        raise HTTPException(502, detail="Не удалось удалить вектор из Qdrant") from None
+
+    try:
+        deadline = time.monotonic() + .25
+        with (track_mutation_lock(path_key, roots[0], deadline),
+              track_mutation_lock(track_id, roots[0], deadline)):
+            _finish_deletion(track_id)
+            return _delete_local(track_id, current_user, db_track, roots, candidates, fingerprint)
     except TimeoutError:
-        raise HTTPException(503,detail={'code':'delivery_busy','message':'Delivery busy'},headers={'Retry-After':'1'}) from None
-    return {'status':'success','file_deleted':file_deleted}
+        raise HTTPException(503, detail={"code": "delivery_busy", "message": "Delivery busy"},
+                            headers={"Retry-After": "1"}) from None
+    except OSError:
+        raise HTTPException(500, detail="Не удалось удалить аудиофайл") from None

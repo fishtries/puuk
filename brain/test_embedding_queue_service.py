@@ -12,6 +12,7 @@ import sys
 import tempfile
 import unittest
 import uuid
+from contextlib import closing
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -19,6 +20,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 import test_db_path  # noqa: F401 — isolates test DB, disables live queue delivery
 
 import db
+from repositories import tracks
 from services import embedding_queue_service as svc
 
 
@@ -29,9 +31,11 @@ class FakeQdrant:
         self.points = {str(key): {"needs_embedding": False} for key in (existing or [])}
         self.fail_retrieve = fail_retrieve
         self.fail_upsert = fail_upsert
+        self.retrieve_calls = []
         self.upsert_calls = []
 
     def retrieve(self, collection_name, ids, with_payload=False, with_vectors=False):
+        self.retrieve_calls.append((ids, with_payload, with_vectors))
         if self.fail_retrieve:
             raise RuntimeError("qdrant down")
         return [
@@ -196,6 +200,16 @@ class TestEnqueueMissingTracks(EmbeddingQueueTestCase):
             svc.enqueue_missing_tracks(client, [track], self.music_dir)
         self.assertEqual(client.upsert_calls, [])
 
+    def test_failure_in_later_lookup_does_not_publish_the_earlier_page(self):
+        for name in ("a", "b"):
+            self.make_file(name)
+        client = FakeQdrant()
+        with patch.object(svc, "RETRIEVE_BATCH_SIZE", 1), \
+             patch.object(client, "retrieve", side_effect=[[], RuntimeError("down")]):
+            with self.assertRaises(svc.EmbeddingQueueError):
+                svc.enqueue_missing_tracks(client, (self.make_track(name) for name in ("a", "b")))
+        self.assertEqual(client.upsert_calls, [])
+
     def test_qdrant_upsert_error_is_counted(self):
         self.make_file("Artist - Song.mp3")
         track = self.make_track("Artist - Song.mp3")
@@ -271,41 +285,191 @@ class TestEnqueueMissingTracks(EmbeddingQueueTestCase):
 
 
 class TestReconcileEmbeddingQueue(EmbeddingQueueTestCase):
+    def setUp(self):
+        super().setUp()
+        env = patch.dict(os.environ, PUUK_DB_PATH=os.path.join(self.music_dir, "queue.db"))
+        env.start()
+        self.addCleanup(env.stop)
+        db.init_db()
+
+    def add_track(self, name, *, track_id=None, album_id=None):
+        track_id = track_id or self.make_track(name)["id"]
+        db.add_or_update_track(track_id, name, "Song", album_id, "Artist", duration=120.0, genre="House")
+        return track_id
+
     def test_reconcile_recovers_track_already_present_in_sqlite(self):
-        self.make_file("Artist - Song.mp3")
-        track = self.make_track("Artist - Song.mp3")
+        stat = os.stat(self.make_file("Artist - Song.mp3"))
+        album_id = db.add_or_get_album("Album", album_artist="Album Artist")
+        track_id = self.add_track("Artist - Song.mp3", album_id=album_id)
+        db.update_track_loudness(track_id, -9.5, -1.0, 1.5, analysis_version="r128-v1",
+                                 file_size=stat.st_size, file_mtime_ns=stat.st_mtime_ns)
         client = FakeQdrant()
 
-        with patch.object(db, "get_tracks_for_embedding_reconcile", return_value=[track]):
-            counters = svc.reconcile_embedding_queue(client)
+        counters = svc.reconcile_embedding_queue(client)
 
         self.assertEqual(counters["examined"], 1)
         self.assertEqual(counters["enqueued"], 1)
-        self.assertEqual(client.upsert_calls[0][0].id, track["id"])
+        point = client.upsert_calls[0][0]
+        self.assertEqual(point.id, track_id)
+        self.assertEqual(point.payload["artists"][0]["name"], "Artist")
+        self.assertEqual(point.payload["album_artists"][0]["name"], "Album Artist")
+        self.assertEqual(point.payload["loudness_status"], "analyzed")
+        self.assertEqual(point.payload["loudness_analysis_version"], "r128-v1")
+        self.assertEqual(point.payload["loudness_lufs"], -9.5)
 
     def test_reconcile_skips_unrecoverable_tracks(self):
         # Tracks without a present file must not be recreated (deleted audio).
-        client = FakeQdrant()
-        with patch.object(db, "get_tracks_for_embedding_reconcile", return_value=[
-            {"id": str(uuid.uuid5(uuid.NAMESPACE_URL, "gone.mp3")), "file_path": "gone.mp3"},
-        ]):
-            counters = svc.reconcile_embedding_queue(client)
+        client = FakeQdrant(existing=[self.add_track("gone.mp3")])
+        counters = svc.reconcile_embedding_queue(client)
 
         self.assertEqual(counters["missing_file"], 1)
+        self.assertEqual(counters["existing"], 0)
+        self.assertEqual(client.retrieve_calls, [])
         self.assertEqual(counters["enqueued"], 0)
 
     def test_next_pass_recovers_after_qdrant_outage(self):
         self.make_file("Artist - Song.mp3")
-        track = self.make_track("Artist - Song.mp3")
+        self.add_track("Artist - Song.mp3")
+        with self.assertRaises(svc.EmbeddingQueueError):
+            svc.reconcile_embedding_queue(FakeQdrant(fail_retrieve=True))
 
-        with patch.object(db, "get_tracks_for_embedding_reconcile", return_value=[track]):
-            with self.assertRaises(svc.EmbeddingQueueError):
-                svc.reconcile_embedding_queue(FakeQdrant(fail_retrieve=True))
+        counters = svc.reconcile_embedding_queue(FakeQdrant())
+        self.assertEqual(counters["enqueued"], 1)
 
-            client = FakeQdrant()
+    def test_only_limited_gaps_load_credits_in_original_order_after_all_id_reads(self):
+        raw_uuid = "9C200BC4-99D6-55A5-B95D-69BA3B788F29"
+        for index, track_id in enumerate(("12", raw_uuid, "0007", "7", "2", "invalid", "1")):
+            name = f"{index}.mp3"
+            self.make_file(name)
+            self.add_track(name, track_id=track_id)
+        client = FakeQdrant(existing=[12, 1])
+
+        with patch.object(svc, "RETRIEVE_BATCH_SIZE", 2), \
+             patch.object(tracks, "hydrate_track_credits", wraps=tracks.hydrate_track_credits) as hydrate, \
+             patch.object(svc, "_build_payload", wraps=svc._build_payload) as payload:
+            counters = svc.reconcile_embedding_queue(client, limit=2)
+
+        self.assertEqual(counters, dict(examined=7, invalid_id=1, existing=2, missing_file=0,
+                                        would_enqueue=2, enqueued=2, failed=0, dry_run=False))
+        self.assertEqual(client.retrieve_calls, [
+            ([12, raw_uuid.lower()], False, False), ([7, 2], False, False), ([1], False, False),
+            ([raw_uuid.lower(), 7], False, False),
+        ])
+        self.assertEqual([p.payload["file_path"] for p in client.upsert_calls[0]], ["1.mp3", "2.mp3"])
+        hydrate.assert_called_once()
+        self.assertEqual({row["id"] for row in hydrate.call_args.args[0]}, {raw_uuid, "0007"})
+        self.assertEqual(payload.call_count, 2)
+
+    def test_ready_dry_run_and_zero_limit_skip_all_details_and_writes(self):
+        self.make_file("song.mp3")
+        track_id = self.add_track("song.mp3")
+        for existing, dry_run, limit, count in (([track_id], False, None, 0), ([], True, 1, 1), ([], False, 0, 0)):
+            client = FakeQdrant(existing=existing)
+            with patch.object(db, "get_tracks_for_embedding_reconcile") as details, \
+                 patch.object(svc, "_build_payload") as payload:
+                counters = svc.reconcile_embedding_queue(client, dry_run=dry_run, limit=limit)
+            details.assert_not_called()
+            payload.assert_not_called()
+            self.assertEqual(counters["would_enqueue"], count)
+            self.assertEqual(counters["existing"], len(existing))
+            self.assertEqual(client.upsert_calls, [])
+
+    def test_large_backlog_rechecks_every_batch_and_counts_partial_write_failure(self):
+        rows = [(str(i), f"{i}.mp3") for i in range(403)]
+        for _, path in rows:
+            self.make_file(path)
+        with closing(db.get_connection()) as conn, conn:
+            conn.executemany("INSERT INTO tracks(id, file_path, title) VALUES (?, ?, 'Song')", rows)
+        client = FakeQdrant()
+        original = client.upsert
+
+        def partial(**kwargs):
+            if kwargs["points"][0].id == 100:
+                raise RuntimeError("down")
+            return original(**kwargs)
+
+        with patch.object(client, "upsert", side_effect=partial), \
+             patch.object(db, "get_tracks_for_embedding_reconcile", wraps=db.get_tracks_for_embedding_reconcile) as load:
+            counters = svc.reconcile_embedding_queue(client, limit=-1)
+        self.assertEqual(counters["would_enqueue"], 402)
+        self.assertEqual(counters["failed"], 100)
+        self.assertEqual(counters["enqueued"], 302)
+        self.assertEqual([len(call.args[0]) for call in load.call_args_list], [400, 2])
+        self.assertEqual([len(ids) for ids, _, _ in client.retrieve_calls], [250, 153, 100, 100, 100, 100, 2])
+        self.assertEqual([int(key) for key in client.points], [*range(100), *range(200, 402)])
+
+    def test_catalog_and_file_replacements_during_first_read_wait_for_next_pass(self):
+        for name in ("deleted", "moved", "revised", "gone", "replaced", "stable"):
+            self.make_file(name)
+            self.add_track(name)
+        self.make_file("renamed")
+        self.make_file("other", b"other")
+        client = FakeQdrant()
+        original = client.retrieve
+
+        def mutate(**kwargs):
+            if not client.retrieve_calls:
+                with closing(db.get_connection()) as conn, conn:
+                    conn.execute("DELETE FROM tracks WHERE file_path='deleted'")
+                    conn.execute("UPDATE tracks SET file_path='renamed' WHERE file_path='moved'")
+                    conn.execute("UPDATE tracks SET file_size=500 WHERE file_path='revised'")
+                    conn.execute("UPDATE tracks SET title='Changed' WHERE file_path='stable'")
+                os.remove(os.path.join(self.music_dir, "gone"))
+                target = os.path.join(self.music_dir, "replaced")
+                mtime = os.stat(target).st_mtime_ns
+                os.replace(os.path.join(self.music_dir, "other"), target)
+                os.utime(target, ns=(mtime, mtime))  # same size and mtime, different file
+            return original(**kwargs)
+
+        with patch.object(client, "retrieve", side_effect=mutate):
             counters = svc.reconcile_embedding_queue(client)
 
+        self.assertEqual(counters["would_enqueue"], 6)
         self.assertEqual(counters["enqueued"], 1)
+        self.assertEqual(client.upsert_calls[0][0].payload["title"], "Changed")
+
+    def test_recheck_preserves_newly_ready_point_and_stops_on_error(self):
+        self.make_file("song.mp3")
+        track_id = self.add_track("song.mp3")
+        client = FakeQdrant()
+        ready = SimpleNamespace(id=track_id.upper())
+        with patch.object(client, "retrieve", side_effect=[[], [ready]]):
+            counters = svc.reconcile_embedding_queue(client)
+        self.assertEqual(counters["would_enqueue"], 1)
+        self.assertEqual(counters["enqueued"], 0)
+        with patch.object(client, "retrieve", side_effect=[[], RuntimeError("down")]):
+            with self.assertRaises(svc.EmbeddingQueueError):
+                svc.reconcile_embedding_queue(client)
+        with patch.object(client, "retrieve", side_effect=[[], [SimpleNamespace(id=42)]]):
+            with self.assertRaises(svc.EmbeddingQueueError):
+                svc.reconcile_embedding_queue(client)
+        self.assertEqual(client.upsert_calls, [])
+
+    def test_recheck_drops_changes_during_final_network_read(self):
+        for name in ("deleted", "revised", "gone", "escaped", "stable"):
+            self.make_file(name)
+            self.add_track(name)
+        client = FakeQdrant()
+        original = client.retrieve
+
+        def mutate(**kwargs):
+            if len(client.retrieve_calls) == 1:
+                with closing(db.get_connection()) as conn, conn:
+                    conn.execute("DELETE FROM tracks WHERE file_path='deleted'")
+                    conn.execute("UPDATE tracks SET file_mtime_ns=100 WHERE file_path='revised'")
+                os.remove(os.path.join(self.music_dir, "gone"))
+                path = os.path.join(self.music_dir, "escaped")
+                os.unlink(path)
+                outside = tempfile.NamedTemporaryFile()
+                self.addCleanup(outside.close)
+                os.symlink(outside.name, path)
+            return original(**kwargs)
+
+        with patch.object(client, "retrieve", side_effect=mutate):
+            counters = svc.reconcile_embedding_queue(client)
+        self.assertEqual(counters["would_enqueue"], 5)
+        self.assertEqual(counters["enqueued"], 1)
+        self.assertEqual(client.upsert_calls[0][0].payload["file_path"], "stable")
 
 
 class TestCoercePointId(unittest.TestCase):

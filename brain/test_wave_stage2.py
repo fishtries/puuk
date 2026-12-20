@@ -9,6 +9,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 import test_db_path  # noqa: F401 — изолирует тестовую БД, должен идти до db/config
 
 import db
+from _test_wave_fixtures import use_local_wave_catalog
 from security import hash_password
 from services.recommendation_service import (
     MAX_TRACKS_PER_ARTIST,
@@ -145,6 +146,7 @@ class TestWaveExclusionsAndDiversity(unittest.TestCase):
 
     def test_06_queue_endpoint_accepts_exclude_ids(self):
         """GET /api/wave/queue принимает exclude_track_ids и не падает при малом каталоге."""
+        use_local_wave_catalog(self)
         response = self.client.get(
             "/api/wave/queue?limit=5&exclude_track_ids=00000000-0000-0000-0000-000000000001"
             "&exclude_track_ids=00000000-0000-0000-0000-000000000002",
@@ -152,14 +154,17 @@ class TestWaveExclusionsAndDiversity(unittest.TestCase):
         )
         self.assertEqual(response.status_code, 200)
         self.assertIsInstance(response.json(), list)
+        ids = {track["id"] for track in response.json()}
+        self.assertTrue(ids)
+        self.assertTrue(ids.isdisjoint({str(uuid.UUID(int=1)), str(uuid.UUID(int=2))}))
 
     def test_07_queue_endpoint_excludes_current_track(self):
-        """Реальный трек из истории: он не должен вернуться в своей же выдаче."""
+        """Текущий трек из Qdrant не должен вернуться в своей же выдаче."""
+        use_local_wave_catalog(self)
         from services.recommendation_service import client as qdrant
 
         records, _ = qdrant.scroll(collection_name="tracks", limit=2, with_payload=True, with_vectors=False)
-        if len(records) < 2:
-            self.skipTest("Qdrant недоступен или коллекция пуста")
+        self.assertGreaterEqual(len(records), 2)
 
         current_id = str(records[0].id)
         response = self.client.get(
@@ -168,6 +173,7 @@ class TestWaveExclusionsAndDiversity(unittest.TestCase):
         )
         self.assertEqual(response.status_code, 200)
         returned_ids = [track["id"] for track in response.json()]
+        self.assertTrue(returned_ids)
         self.assertNotIn(current_id, returned_ids)
 
     def test_08_service_excludes_passed_ids_and_dislikes(self):
@@ -492,14 +498,14 @@ def test_legacy_and_new_wave_launchers_share_a_rotation_without_feedback(tmp_pat
     uid = db.create_user('rotate', hash_password('pass123'), role='admin')
     ids = [str(uuid.uuid4()) for _ in range(4)]
     points = [SimpleNamespace(id=tid) for tid in ids]
-    def mixed_queue(*args, trace=None):
+    def mixed_queue(*args, trace=None, inputs=None):
         if trace is not None:
             for i, point in enumerate(points, 1):
                 trace[point.id] = dict(anchor_id='anchor', source='taste', mix_position=i)
         return list(points)
 
     monkeypatch.setattr(route.wave_mix, 'mixed_queue', mixed_queue)
-    monkeypatch.setattr(route, 'recent_wave_exposure', lambda user: {ids[0]: (6., False)})
+    monkeypatch.setattr(route, 'recent_wave_exposure', lambda user, **kw: {ids[0]: (6., False)})
     monkeypatch.setattr(route, 'build_wave_track_payload', lambda p, *a, **kw: {'id': str(p.id)})
     client = TestClient(app)
     token = client.post('/api/auth/login', json={'username': 'rotate', 'password': 'pass123'}).json()['access_token']

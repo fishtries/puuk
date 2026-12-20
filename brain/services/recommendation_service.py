@@ -3,6 +3,7 @@ import os
 import logging
 import random
 import re
+import sqlite3
 from collections import Counter
 from typing import Optional
 
@@ -12,9 +13,11 @@ from qdrant_client.models import Prefetch, RecommendQuery, RecommendInput, Filte
 
 import db
 from repositories.artist_credits import get_credit_states, artist_id_for_name
-from repositories.wave import get_recent_artist_counts, recent_wave_exposure
+from repositories.wave import (
+    get_recent_artist_counts, recent_wave_exposure, wave_input_versions, wave_profile_metadata,
+)
 from config import QDRANT_CONNECTION, COLLECTION_NAME, WAVE_PERSONALIZATION_WEIGHT
-from user_profile import get_or_compute_user_embedding
+from user_profile import embedding_needs_refresh, get_or_compute_user_embedding
 
 qdrant_client = QdrantClient(**QDRANT_CONNECTION)
 
@@ -65,6 +68,10 @@ class _ArtistResolver:
     def __init__(self):
         self._cache = {}
         self._failed = False
+
+    @property
+    def failed(self):
+        return self._failed
 
     def prefetch(self, track_ids):
         missing = list(dict.fromkeys(str(t) for t in track_ids if str(t) not in self._cache))
@@ -241,6 +248,94 @@ def apply_diversity_penalty(
     return adjusted
 
 
+class WaveInputs:
+    """One queue uses the first exposure time for each listening revision.
+
+    Points and resolver failures belong to one neighbourhood.
+    """
+
+    def __init__(self, user_id, revision=None, *, exposure=None, snapshot=None):
+        self.user_id = user_id
+        self.snapshot = snapshot
+        self._revision = revision
+        self._catalog_version = None
+        self._embedding = None
+        self._exposure = exposure
+        self._skipped_by_artist = None
+        self._recent_artists = None
+
+    @staticmethod
+    def versions(user_id, *, conn=None):
+        try:
+            return wave_input_versions(user_id, conn=conn)
+        except sqlite3.Error:
+            logging.getLogger(__name__).warning("Could not verify Wave inputs", exc_info=True)
+            return None, None
+
+    def reusable_for(self, user_id):
+        return self.user_id == user_id and self._revision is not None
+
+    def current_snapshot(self):
+        if self.snapshot is not None:
+            revision, _ = self.versions(self.user_id)
+            if revision is not None and self.snapshot.get('revision') == revision:
+                return self.snapshot
+        return None
+
+    def embedding(self):
+        if self._embedding is not None and self._revision is not None:
+            # A Qdrant failure can return a stale vector. Retry on the next
+            # neighbourhood unless this exact vector is still fresh in SQLite.
+            try:
+                metadata = wave_profile_metadata(self.user_id, self._revision, self._embedding)
+                if not embedding_needs_refresh(metadata, self._revision):
+                    return self._embedding
+            except sqlite3.Error:
+                logging.getLogger(__name__).warning("Could not verify Wave profile", exc_info=True)
+        self._embedding = get_or_compute_user_embedding(self.user_id, client)
+        return self._embedding
+
+    def for_ranking(self):
+        # Recheck after Qdrant, without keeping a SQLite transaction open during I/O.
+        if self._revision is not None:
+            revision, catalog = self.versions(self.user_id)
+            if revision is None:
+                return WaveInputs(self.user_id)
+            if revision != self._revision:
+                self._exposure = self._embedding = None
+            if revision != self._revision or catalog != self._catalog_version:
+                self._recent_artists = self._skipped_by_artist = None
+            self._revision, self._catalog_version = revision, catalog
+        return self
+
+    def penalties(self, resolver, points):
+        if self._exposure is None:
+            self._exposure = recent_wave_exposure(self.user_id) if self.user_id is not None else {}
+        ids = [str(p.id) for p in points]
+        if self._skipped_by_artist is not None:
+            resolver.prefetch(ids)
+            if not resolver.failed:
+                return self._exposure, self._skipped_by_artist
+
+        skipped = [tid for tid, (_, early) in self._exposure.items() if early]
+        resolver.prefetch(ids + skipped)
+        # Each distinct skipped song counts once for each credited participant.
+        counts = Counter(key for tid in skipped for key in resolver.keys({}, tid))
+        if not resolver.failed:
+            self._skipped_by_artist = counts
+        return self._exposure, counts
+
+    def recent_artists(self, resolver):
+        if resolver.failed:
+            return {}
+        if self._recent_artists is None:
+            counts = resolver.recent_counts(self.user_id)
+            if resolver.failed:
+                return {}
+            self._recent_artists = counts
+        return self._recent_artists
+
+
 def get_smart_recommendations(
     current_track_id: str,
     limit: int,
@@ -251,6 +346,8 @@ def get_smart_recommendations(
     user_id: Optional[int] = None,
     personalization_weight: float = WAVE_PERSONALIZATION_WEIGHT,
     personal_mix: bool = False,
+    *,
+    inputs: Optional[WaveInputs] = None,
 ) -> list:
     """
     Гибридные векторные рекомендации:
@@ -263,6 +360,9 @@ def get_smart_recommendations(
       exclude_ids — недавно проигранное (ослабляется первым, только если
                     без него не набирается limit).
     """
+    if inputs is None or not inputs.reusable_for(user_id):
+        inputs = WaveInputs(user_id)
+
     # Определяем базовые значения
     seed = existing_track[0] if isinstance(existing_track, list) and existing_track else existing_track
     payload = getattr(seed, 'payload', None) or {}
@@ -299,7 +399,7 @@ def get_smart_recommendations(
     blended_query = None
     if current_vector is not None and user_id is not None and personalization_weight > 0:
         try:
-            user_vec = get_or_compute_user_embedding(user_id, client)
+            user_vec = inputs.embedding()
         except Exception:
             logging.getLogger(__name__).warning("Taste profile unavailable for Wave", exc_info=True)
             user_vec = None
@@ -336,11 +436,8 @@ def get_smart_recommendations(
     queued_excluded = []
     seen_ids = set()
 
-    exposure = recent_wave_exposure(user_id) if user_id is not None else {}
-    skipped_tracks = [tid for tid, (_, skipped) in exposure.items() if skipped]
-    resolver.prefetch([str(p.id) for p in candidate_points] + skipped_tracks)
-    # Each distinct skipped song counts once for each credited participant.
-    skipped_by_artist = Counter(key for tid in skipped_tracks for key in resolver.keys({}, tid))
+    inputs = inputs.for_ranking()
+    exposure, skipped_by_artist = inputs.penalties(resolver, candidate_points)
 
     # 4. BPM re-ranking, жёсткие исключения (текущий трек, дизлайки, дубли)
     scored_points = []
@@ -384,7 +481,7 @@ def get_smart_recommendations(
         else:
             scored_points.append(p)
 
-    recent_artists = resolver.recent_counts(user_id)
+    recent_artists = inputs.recent_artists(resolver)
 
     # 5. Diversity penalty (избегание повторения недавних артистов)
     if recent_artists:

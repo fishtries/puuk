@@ -52,6 +52,8 @@ def claim_track_identity(conn, rel_path, source, expected_track_id=None):
         raise ValueError('invalid_ingest_source')
     if conn.execute('SELECT 1 FROM retired_import_paths WHERE rel_path=?', (rel_path,)).fetchone():
         return None
+    if conn.execute('SELECT 1 FROM track_replacement_cleanup WHERE rel_path=?', (rel_path,)).fetchone():
+        return None
     claim = conn.execute('SELECT track_id FROM track_path_claims WHERE rel_path=?', (rel_path,)).fetchone()
     if source == 'recovery':
         if expected_track_id is None or not recovery_allowed(expected_track_id, conn=conn):
@@ -121,12 +123,30 @@ def resolve(conn, entity_type, public_id):
 
 
 def backfill(conn):
-    # INSERT OR IGNORE deliberately never revives an interrupted/deleted identity.
-    for kind, table in (('track','tracks'),('album','albums'),('artist','artists')):
-        conn.execute(f"INSERT OR IGNORE INTO share_entities(entity_type,public_id,state) SELECT ?,CAST(id AS TEXT),'active' FROM {table}", (kind,))
-    for row in conn.execute('SELECT id,file_path FROM tracks ORDER BY id').fetchall():
-        if not recovery_allowed(row['id'],conn=conn):
-            continue
+    # Restore only missing identities. Existing aliases and tombstones must survive.
+    for kind, table in (('track', 'tracks'), ('album', 'albums'), ('artist', 'artists')):
+        conn.execute(f"""
+            INSERT OR IGNORE INTO share_entities(entity_type, public_id, state)
+            SELECT :kind, CAST(t.id AS TEXT), 'active' FROM {table} AS t
+            WHERE NOT EXISTS (
+                SELECT 1 FROM share_entities AS e
+                WHERE e.entity_type = :kind AND e.public_id = CAST(t.id AS TEXT)
+            )
+        """, {"kind": kind})
+
+    # A track can own only one path. For competing unclaimed tracks the first
+    # ID still wins after absolute and relative paths have been normalized.
+    unclaimed = conn.execute("""
+        SELECT t.id, t.file_path FROM tracks AS t
+        WHERE NOT EXISTS (
+            SELECT 1 FROM track_path_claims AS c WHERE c.track_id = CAST(t.id AS TEXT)
+        ) AND EXISTS (
+            SELECT 1 FROM share_entities AS e
+            WHERE e.entity_type = 'track' AND e.public_id = CAST(t.id AS TEXT) AND e.state = 'active'
+        )
+        ORDER BY t.id
+    """).fetchall()
+    for row in unclaimed:
         try:
             path = normalize_rel_path(row['file_path'])
         except IdentityNotClaimed:

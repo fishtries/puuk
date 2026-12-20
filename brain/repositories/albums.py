@@ -251,25 +251,31 @@ def reorder_album_tracks(album_id, track_ids, expected_track_ids, authorize):
         conn.close()
 
 
-def get_albums_catalog_rows(album_id=None):
+def get_albums_catalog_rows(album_id=None, *, saved_by_user_id: int | None = None):
     """Каталог альбомов одним агрегирующим запросом: без N+1.
 
     Возвращает только альбомы с треками; исполнитель и год берутся из самой
     сущности альбома, обложка — детерминированный представительский трек.
+    При фильтре по пользователю возвращает и дату сохранения (у старых записей NULL).
     """
-    conn = get_connection()
-    cursor = conn.cursor()
-    conditions = ["(SELECT COUNT(*) FROM tracks t WHERE t.album_id = a.id) > 0"]
+    source = "albums a"
+    saved_at = ""
+    conditions = ["EXISTS (SELECT 1 FROM tracks t WHERE t.album_id = a.id)"]
     params: List[Any] = []
+    if saved_by_user_id is not None:
+        source = "user_saved_albums s JOIN albums a ON a.id = s.album_id"
+        saved_at = ", s.saved_at"
+        conditions.append("s.user_id = ?")
+        params.append(saved_by_user_id)
     if album_id is not None:
         conditions.append("a.id = ?")
         params.append(album_id)
-    cursor.execute(f"""
-        SELECT a.id, a.title, a.album_artist, a.year,
+    sql = f"""
+        SELECT a.id, a.title, a.album_artist, a.year{saved_at},
                (SELECT COUNT(*) FROM tracks t WHERE t.album_id = a.id) AS track_count,
                (SELECT SUM(t.duration) FROM tracks t WHERE t.album_id = a.id) AS total_duration,
                ({REPRESENTATIVE_TRACK_SQL}) AS cover_track_id
-        FROM albums a
+        FROM {source}
         WHERE {' AND '.join(conditions)}
         ORDER BY
             CASE WHEN a.album_artist IS NULL OR a.album_artist = '' THEN 1 ELSE 0 END,
@@ -277,10 +283,9 @@ def get_albums_catalog_rows(album_id=None):
             CAST(a.year AS INTEGER),
             a.title COLLATE NOCASE,
             a.id
-    """, tuple(params))
-    rows = hydrate_album_credits([dict(row) for row in cursor.fetchall()], conn=conn)
-    conn.close()
-    return rows
+    """
+    with closing(get_connection()) as conn:
+        return hydrate_album_credits(conn.execute(sql, params).fetchall(), conn=conn)
 
 
 def update_album_fields(album_id, title=None, album_artist=None, year=UNCHANGED) -> Optional[Dict[str, Any]]:
@@ -394,26 +399,21 @@ def merge_album_into(source_album_id, target_album_id) -> None:
         conn.close()
 
 
-def delete_empty_albums() -> int:
+def delete_empty_albums(*, conn=None) -> int:
     """Explicit cleanup also forgets credit recovery decisions; registry survives."""
-    conn = get_connection()
-    try:
-        conn.execute('BEGIN IMMEDIATE')
-        ids = [r[0] for r in conn.execute('SELECT id FROM albums WHERE NOT EXISTS (SELECT 1 FROM tracks WHERE album_id=albums.id)')]
-        for album_id in ids:
-            from repositories.share_entities import tombstone
-            tombstone(conn, 'album', album_id)
-            forget_artist_credits(conn, 'album', album_id)
-            conn.execute('DELETE FROM albums WHERE id=?', (album_id,))
-        if ids:
-            bump_catalog_version(conn)
-        conn.commit()
-        return len(ids)
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        conn.close()
+    if conn is None:
+        from repositories.delivery import transaction
+        with transaction() as tx:
+            return delete_empty_albums(conn=tx)
+    ids = [r[0] for r in conn.execute('SELECT id FROM albums WHERE NOT EXISTS (SELECT 1 FROM tracks WHERE album_id=albums.id)')]
+    for album_id in ids:
+        from repositories.share_entities import tombstone
+        tombstone(conn, 'album', album_id)
+        forget_artist_credits(conn, 'album', album_id)
+        conn.execute('DELETE FROM albums WHERE id=?', (album_id,))
+    if ids:
+        bump_catalog_version(conn)
+    return len(ids)
 
 
 def _most_frequent_track_value(cursor, album_id, expression: str) -> Optional[str]:

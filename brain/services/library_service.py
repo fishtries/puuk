@@ -1,19 +1,25 @@
 """Library scanning: walk MUSIC_DIR, extract tags, upsert tracks and albums into SQLite."""
-import uuid
 from pathlib import Path
 
-import db
 from config import get_effective_music_dir
-from services.media_locations import resolve_import_album
-from repositories.artist_credits import audio_artist_source
+from repositories.tracks import get_existing_track_ids
 
 SUPPORTED_EXTENSIONS = {'.mp3', '.wav', '.flac', '.m4a', '.aac', '.ogg', '.opus'}
 
 
+def iter_music_files(base_path: Path):
+    """Retain traversal order and leave canonical path checks to ingest."""
+    for file_path in base_path.rglob("*"):
+        if file_path.suffix.lower() not in SUPPORTED_EXTENSIONS:
+            continue
+        if ".tmp_mutations" in file_path.relative_to(base_path).parts:
+            continue
+        if file_path.is_file():
+            yield file_path
+
+
 def scan_library():
     """Сканирует MUSIC_DIR, извлекает теги и заполняет базу SQLite."""
-    from metadata import read_audio_metadata
-
     effective_music_dir = get_effective_music_dir()
     base_path = Path(effective_music_dir)
 
@@ -22,14 +28,13 @@ def scan_library():
 
     from services.media_locations import ingest_music_file
     added = 0
-    for file_path in base_path.rglob("*"):
-        if file_path.is_file() and file_path.suffix.lower() in SUPPORTED_EXTENSIONS:
-            try:
-                row = ingest_music_file(str(file_path), source='import')
-                if row:
-                    added += 1
-            except Exception:
-                print('[scan] ingest_failed')
+    for file_path in iter_music_files(base_path):
+        try:
+            row = ingest_music_file(str(file_path), source='import')
+            if row:
+                added += 1
+        except Exception:
+            print('[scan] ingest_failed')
 
     result = {"status": "success", "tracks_scanned": added}
     queue_counters = _deliver_embedding_queue()
@@ -45,15 +50,14 @@ def _deliver_embedding_queue():
     periodic reconciliation retries on a later pass.
     """
     from services.embedding_queue_service import (
-        get_qdrant_client,
         is_queue_delivery_enabled,
-        reconcile_embedding_queue,
+        run_embedding_reconcile,
     )
 
     if not is_queue_delivery_enabled():
         return None
     try:
-        return reconcile_embedding_queue(get_qdrant_client())
+        return run_embedding_reconcile()
     except Exception as e:
         print(f"[scan] Не удалось поставить задания ML в Qdrant: {e}")
         return None
@@ -81,12 +85,15 @@ def sync_missing_tracks_to_db() -> dict:
                 with_payload=True,
                 with_vectors=False,
             )
-            for record in records:
-                point_id = str(record.id)
-                if not db.get_track(point_id):
-                    row = ensure_track_in_db(point_id, record.payload)
-                    if row:
-                        synced_qdrant += 1
+            point_ids = [str(record.id) for record in records]
+            existing_ids = get_existing_track_ids(point_ids)
+            for point_id, record in zip(point_ids, records):
+                if point_id in existing_ids:
+                    continue
+                # Recovery rechecks the row and claims the path under lock.
+                if ensure_track_in_db(point_id, record.payload, return_existing=False):
+                    existing_ids.add(point_id)
+                    synced_qdrant += 1
             if next_page is None:
                 break
             offset = next_page
@@ -98,11 +105,10 @@ def sync_missing_tracks_to_db() -> dict:
         effective_music_dir = get_effective_music_dir()
         base_path = Path(effective_music_dir)
         if base_path.exists() and base_path.is_dir():
-            for file_path in base_path.rglob("*"):
-                if file_path.is_file() and file_path.suffix.lower() in SUPPORTED_EXTENSIONS:
-                    row = ensure_track_from_file(str(file_path))
-                    if row:
-                        synced_disk += 1
+            for file_path in iter_music_files(base_path):
+                row = ensure_track_from_file(str(file_path))
+                if row:
+                    synced_disk += 1
     except Exception as e:
         print(f"[sync_missing_tracks_to_db] Disk check warning: {e}")
 

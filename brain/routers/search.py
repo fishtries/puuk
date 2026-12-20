@@ -6,7 +6,7 @@ from auth import get_current_user
 from config import get_base_url
 from repositories.artists import public_artist
 from repositories.tracks import fold_search_text
-from serializers import serialize_track
+from serializers import serialize_tracks
 from services.album_service import serialize_album
 from services.external_catalogs import search_lyrics_providers, search_metadata_providers
 
@@ -42,9 +42,7 @@ def search_library(
     base_url = get_base_url(request)
     # With a one-item preview, still inspect the runner-up to detect a tie.
     data = db.search_all(q.strip(), limit=max(2, limit))
-    fav_ids = db.get_favorite_track_ids(current_user["id"])
-
-    tracks = [serialize_track(r, base_url, fav_ids, include_lyrics=False) for r in data["tracks"][:limit]]
+    tracks = serialize_tracks(data["tracks"][:limit], base_url, user_id=current_user["id"])
 
     albums = [serialize_album(a, base_url) for a in data["albums"][:limit]]
 
@@ -79,9 +77,8 @@ def search_track_page(
         return {"tracks": [], "next_offset": None}
     rows = db.search_tracks(q.strip(), limit + 1, offset)
     base_url = get_base_url(request)
-    favorite_ids = db.get_favorite_track_ids(current_user["id"])
     return {
-        "tracks": [serialize_track(row, base_url, favorite_ids, include_lyrics=False) for row in rows[:limit]],
+        "tracks": serialize_tracks(rows[:limit], base_url, user_id=current_user["id"]),
         "next_offset": offset + limit if len(rows) > limit else None,
     }
 

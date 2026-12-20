@@ -218,9 +218,20 @@ class HashSupervisor(OwnerSupervisor):
         fence=uuid.uuid4().hex
         with delivery.transaction(time.monotonic()+.1,self.stop) as conn:
             conn.execute("UPDATE delivery_versions SET state='failed',fence=NULL,lease_until=NULL,reason='hash_exhausted' WHERE state='hashing' AND lease_until<? AND attempts>=2",(now,))
-            row=conn.execute("""SELECT * FROM delivery_versions WHERE
-                (state='pending' OR (state='hashing' AND lease_until<?))
-                AND attempts<2 AND next_attempt_at<=? AND NOT EXISTS (SELECT 1 FROM track_mutation_journal j WHERE j.track_id=delivery_versions.track_id AND j.status IN ('prepared','replaced','failed')) ORDER BY changed_at LIMIT 1""",(now,now)).fetchone()
+            # The explicit IN matches the partial index in migration 037.
+            # Equal timestamps keep the previous table scan's rowid order.
+            row=conn.execute("""
+                SELECT track_id FROM delivery_versions
+                WHERE state IN ('pending','hashing')
+                  AND (state='pending' OR (state='hashing' AND lease_until<?))
+                  AND attempts<2 AND next_attempt_at<=?
+                  AND NOT EXISTS (
+                      SELECT 1 FROM track_mutation_journal j
+                      WHERE j.track_id=delivery_versions.track_id
+                        AND j.status IN ('prepared','replaced','failed')
+                  )
+                ORDER BY changed_at, rowid LIMIT 1
+            """,(now,now)).fetchone()
             if not row:
                 return
             track_id=row['track_id']

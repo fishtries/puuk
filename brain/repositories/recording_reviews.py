@@ -25,7 +25,11 @@ def request(track_id, actor_id, expected):
         track = conn.execute('SELECT file_path,file_size,file_mtime_ns FROM tracks WHERE id=?', (track_id,)).fetchone()
         if not track or expected != revision(dict(track)):
             return 'changed'
-        rows = conn.execute('SELECT evidence FROM telegram_track_imports WHERE track_id=?', (track_id,)).fetchall()
+        # Several sources may point to one track. Keep the first usable reference in import order.
+        rows = conn.execute(
+            'SELECT evidence FROM telegram_track_imports WHERE track_id=? ORDER BY rowid ASC',
+            (track_id,),
+        ).fetchall()
         evidence = next((data for row in rows if (data := json.loads(row[0])).get('reference')), None)
         if not evidence:
             return 'unavailable'

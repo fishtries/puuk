@@ -2,6 +2,7 @@ import test_db_path  # noqa: F401
 from datetime import datetime, timedelta, timezone
 import random
 from types import SimpleNamespace
+from unittest.mock import patch
 import uuid
 
 from fastapi import FastAPI
@@ -11,6 +12,7 @@ import pytest
 from qdrant_client import QdrantClient, models
 
 import db
+from repositories import interactions
 from repositories.wave import recent_wave_exposure, record_listening_event, taste_snapshot
 from repositories.wave_openings import recent_openings
 from routers import wave_recommendations as route
@@ -168,6 +170,28 @@ def test_tiny_or_stale_catalog_keeps_exclusions_on_fallback(listener, monkeypatc
         assert [row['id'] for row in result.json()] == [ids[-1]]
         assert set(ids[:4]) <= calls[-1]
     assert len(calls) == 2
+
+
+def test_wave_likes_follow_the_final_picks_without_trace_anchors(listener, monkeypatch):
+    user, ids, api = listener
+    anchor, first, second = ids[:3]
+    db.add_favorite(user, anchor)
+    db.add_favorite(user, second)
+    points = [SimpleNamespace(id=tid, score=.5, payload={}) for tid in (first, second)]
+    monkeypatch.setattr(route, '_start_queue', lambda *a: points[:1])
+    monkeypatch.setattr(route, 'retrieve_track_point', lambda *a, **kw: [object()])
+    monkeypatch.setattr(route, 'get_smart_recommendations', lambda **kw: points)
+    monkeypatch.setattr(route, 'random', SimpleNamespace(choice=lambda candidates: candidates[-1]))
+    with patch.object(interactions, 'get_favorite_ids_for_tracks', wraps=interactions.get_favorite_ids_for_tracks) as likes:
+        queue = api.get('/api/wave/queue', params=dict(current_track_id=anchor, explain=True)).json()
+        pick = api.get('/api/wave/next', params=dict(current_track_id=anchor)).json()
+        start = api.get('/api/wave/next', params=dict(current_track_id='random')).json()
+
+    assert [(t['id'], t['is_liked']) for t in queue] == [(first, False), (second, True)]
+    assert all(t['wave_trace']['anchor_id'] == anchor for t in queue)
+    assert pick['id'] == second and pick['is_liked']
+    assert start['id'] == first and not start['is_liked']
+    assert [list(call.args[1]) for call in likes.call_args_list] == [[first, second], [second], [first]]
 
 
 def test_local_qdrant_index_queue_and_download_plan_share_playable_directions(listener, monkeypatch):

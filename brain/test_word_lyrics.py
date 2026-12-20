@@ -19,6 +19,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(__file__))
 
@@ -44,19 +45,27 @@ def _sha256(data: bytes) -> str:
 class TestWordLyrics(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        root = tempfile.TemporaryDirectory(prefix="puuk_word_lyrics_test_")
+        cls.addClassCleanup(root.cleanup)
+        cls.tmp_dir = root.name
+        env = patch.dict(os.environ, MUSIC_DIR=cls.tmp_dir, PUUK_DB_PATH=os.path.join(cls.tmp_dir, "lyrics.db"))
+        env.start()
+        cls.addClassCleanup(env.stop)
         db.init_db()
         cls.client = TestClient(app)
+        cls.addClassCleanup(cls.client.close)
         login = cls.client.post("/api/auth/login", json={"username": "admin", "password": "admin"})
         cls.token = login.json()["access_token"]
         cls.auth = {"Authorization": f"Bearer {cls.token}"}
 
-        cls.tmp_dir = tempfile.mkdtemp(prefix="puuk_word_lyrics_test_")
-        
-        # Create test dummy audio file
+        # Each public ID needs a separate file, even when the audio bytes match.
         cls.audio_data = b"ID3v2-dummy-audio-content-for-word-lyrics-testing-1234567890"
         cls.audio_path = os.path.join(cls.tmp_dir, "test_track.mp3")
-        with open(cls.audio_path, "wb") as f:
-            f.write(cls.audio_data)
+        cls.empty_audio_path = os.path.join(cls.tmp_dir, "empty_lrc.mp3")
+        cls.plain_audio_path = os.path.join(cls.tmp_dir, "no_snapshot.mp3")
+        for path in (cls.audio_path, cls.empty_audio_path, cls.plain_audio_path):
+            with open(path, "wb") as f:
+                f.write(cls.audio_data)
         cls.audio_sha256 = _sha256(cls.audio_data)
 
         cls.track_id = "test-word-track-001"
@@ -81,7 +90,7 @@ class TestWordLyrics(unittest.TestCase):
 
         db.add_or_update_track(
             track_id=cls.track_empty_id,
-            file_path=cls.audio_path,
+            file_path=cls.empty_audio_path,
             title="Empty LRC Track",
             artist="Test Artist",
             album_id=None,
@@ -91,7 +100,7 @@ class TestWordLyrics(unittest.TestCase):
 
         db.add_or_update_track(
             track_id=cls.track_no_snapshot_id,
-            file_path=cls.audio_path,
+            file_path=cls.plain_audio_path,
             title="No Snapshot Track",
             artist="Test Artist",
             album_id=None,
@@ -103,16 +112,6 @@ class TestWordLyrics(unittest.TestCase):
             lyrics_source="embedded_synced_lrc",
             lyrics_status="line_synced",
         )
-
-    @classmethod
-    def tearDownClass(cls):
-        conn = db.get_connection()
-        conn.execute("DELETE FROM tracks WHERE id IN (?, ?, ?)",
-                     (cls.track_id, cls.track_empty_id, cls.track_no_snapshot_id))
-        conn.execute("DELETE FROM track_word_lyrics WHERE track_id IN (?, ?, ?)",
-                     (cls.track_id, cls.track_empty_id, cls.track_no_snapshot_id))
-        conn.commit()
-        conn.close()
 
     def _create_test_payload(self, track_id: str, audio_sha256: str, duration_ms: int = 30000, line_text: str = "Line one"):
         payload_no_rev = {
@@ -303,7 +302,7 @@ class TestWordLyrics(unittest.TestCase):
         with open(input_file, "w") as f:
             json.dump({"wordLyrics": payload}, f)
 
-        res = import_word_lyrics_file(input_file, audio_path=self.audio_path, apply_changes=True)
+        res = import_word_lyrics_file(input_file, audio_path=self.empty_audio_path, apply_changes=True)
         self.assertTrue(res["applied"])
 
         resp = self.client.get(f"/api/tracks/{self.track_empty_id}/lyrics", headers=self.auth)

@@ -1,6 +1,6 @@
 """Look up artist profiles and portraits across music catalogs and Wikipedia."""
 import re
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from html import unescape
 from html.parser import HTMLParser
 from urllib.parse import urlsplit
@@ -348,9 +348,16 @@ def search(query):
     providers = (_search_theaudiodb, _search_deezer, _search_wikipedia, _search_commons, _search_apple, _search_linked_artists)
     results = []
     failures = []
-    with ThreadPoolExecutor(max_workers=len(providers)) as pool:
-        pending = [pool.submit(provider, query) for provider in providers]
-        for request in pending:
+    # The synchronous route already has a worker. Run the last provider there
+    # while the others are in flight, then collect in the original order.
+    with ThreadPoolExecutor(max_workers=len(providers) - 1) as pool:
+        pending = [pool.submit(provider, query) for provider in providers[:-1]]
+        last = Future()
+        try:
+            last.set_result(providers[-1](query))
+        except BaseException as exc:
+            last.set_exception(exc)
+        for request in (*pending, last):
             try:
                 results.extend(request.result())
             except (requests.RequestException, ValueError, KeyError) as exc:

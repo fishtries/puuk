@@ -47,8 +47,12 @@ def _anchor(candidates, previous, weights):
     return random.choices(available, weights=[weights[str(p.id)] for p in available], k=1)[0]
 
 
-def mixed_queue(user_id, previous, restart, limit, hard, recent, queued, *, trace=None):
-    snapshot = taste_snapshot(user_id)
+def mixed_queue(user_id, previous, restart, limit, hard, recent, queued, *, trace=None, inputs=None):
+    if inputs is not None and not inputs.reusable_for(user_id):
+        inputs = None
+    snapshot = inputs.current_snapshot() if inputs is not None else None
+    if snapshot is None:
+        snapshot = taste_snapshot(user_id)
     weights = track_weights(snapshot)
     # One finish (even a manual play) weighs less than 1 after saturation.
     # A fresh run needs a like or accumulated evidence across listening events.
@@ -81,10 +85,12 @@ def mixed_queue(user_id, previous, restart, limit, hard, recent, queued, *, trac
     def nearby(anchor, size):
         return reco.get_smart_recommendations(
             str(anchor.id), size, anchor, dislike_ids=excluded, exclude_ids=recent,
-            queued_ids=queued, user_id=user_id, personal_mix=True,
+            queued_ids=queued, user_id=user_id, personal_mix=True, inputs=inputs,
         )
 
     run = 4 if restart else _run_length(snapshot['events'])
+    if inputs is None and limit > run and candidates:
+        inputs = reco.WaveInputs(user_id, snapshot.get('revision'))
     primary = nearby(first, limit)
     groups = [(primary, first, first_source)]
     if limit > run and primary:

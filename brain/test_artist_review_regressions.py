@@ -31,6 +31,28 @@ def test_catalog_search_normalizes_both_sides(catalog):
     assert results[0]['id'] == artists.artist_id_for_name('DJ Arbuz')
 
 
+def test_artist_lookup_reads_only_the_requested_visible_row(catalog, monkeypatch):
+    album = db.resolve_album('Release', album_artist='album only')
+    add_track('song', artist='Track only', album_id=album)
+    db.resolve_album('Empty', album_artist='Empty album')
+    add_track('gone', artist='Orphan')
+    db.delete_track('gone')
+    assert artists.registered_artist_summary(artists.artist_id_for_name('Orphan'))
+
+    rows = artists.get_artist_catalog()
+    assert [row['name'] for row in rows] == ['album only', 'Track only']
+    assert [row['cover_track_id'] for row in rows] == ['song', 'song']
+    expected = {row['id']: row for row in rows}
+    for name in ('album only', 'Track only', 'Empty album', 'Orphan', 'Unknown'):
+        artist_id = artists.artist_id_for_name(name)
+        connection = db.get_connection()
+        make_row = Mock(wraps=connection.row_factory)
+        connection.row_factory = make_row
+        monkeypatch.setattr(artists, 'get_connection', Mock(return_value=connection))
+        assert artists.find_artist_by_id(artist_id) == expected.get(artist_id)
+        assert make_row.call_count == int(artist_id in expected)
+
+
 @pytest.mark.parametrize('album_artist', [None, '', '   ', '\t\n', '\u00a0'])
 def test_album_attribution_and_clean_dto(catalog, album_artist):
     album_id = db.add_or_get_album(title='Review Album', year='2024')

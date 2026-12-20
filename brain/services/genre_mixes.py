@@ -9,10 +9,12 @@ import time
 from types import SimpleNamespace
 
 import db
-from repositories.recording_reviews import blocked_track_ids
+from repositories import interactions
+from repositories.base import read_connection
+from repositories.tracks import get_genre_catalog_rows as _catalog_rows, get_genre_mix_candidates
 from services.genre_normalization import normalize_genre
 from services.genre_taxonomy import FAMILIES, family_for_style
-from services.personalized_recommendation_service import get_effective_genres, generate_genre_playlist
+from services.personalized_recommendation_service import get_effective_genres, rank_genre_track_ids
 from services.recommendation_service import build_wave_track_payload
 
 _RU_STYLE_NAMES = {en.casefold(): ru for ru, en in FAMILIES.values()}
@@ -34,10 +36,16 @@ def _style_id(name):
     return slug or hashlib.sha256(key.encode()).hexdigest()[:16]
 
 
-def _catalog_rows():
-    blocked = {str(value) for value in blocked_track_ids()}
-    return [track for track in db.get_catalog_tracks()
-            if str(track.get("id")) not in blocked and not track.get("audio_review_blocked")]
+def _matches_projection(ids, indexed, loaded):
+    """A later read must not serve a deleted, blocked or reclassified track."""
+    for key in ids:
+        row = loaded.get(key)
+        original = indexed.get(key)
+        if original is None or row is None or row.get("audio_review_blocked"):
+            return False
+        if row.get("genre") != original.get("genre") or row.get("auto_genres") != original.get("auto_genres"):
+            return False
+    return True
 
 
 def _project_catalog(rows):
@@ -48,15 +56,18 @@ def _project_catalog(rows):
                                   "parent_id": None}
 
     style_names, style_track_ids, memberships = {}, defaultdict(set), {}
+    ids_by_name = {}
     for track in rows:
         track_id = str(track["id"])
         style_ids = []
         for raw_name, _weight in get_effective_genres(track):
-            name = normalize_genre(raw_name)
-            if not name:
-                continue
-            style_id = _style_id(name)
-            style_names.setdefault(style_id, name)
+            style_id = ids_by_name.get(raw_name)
+            if style_id is None:
+                name = normalize_genre(raw_name)
+                if not name:
+                    continue
+                style_id = ids_by_name[raw_name] = _style_id(name)
+                style_names.setdefault(style_id, name)
             style_track_ids[style_id].add(track_id)
             if style_id not in style_ids:
                 style_ids.append(style_id)
@@ -149,19 +160,54 @@ def _insert_or_get_snapshot(user_id, run_id, kind, ident, catalog, excluded, lim
         return token, state, 200
 
 
+def _rank_mix(user_id, kind, ident, catalog, indexed, excluded):
+    if kind == "style":
+        chosen = [style for style in catalog["styles"] if style["id"] == ident]
+    else:
+        if not any(family["id"] == ident for family in catalog["families"]):
+            return None, 404
+        chosen = [style for style in catalog["styles"] if style["parent_id"] == ident]
+    if not chosen:
+        return None, 404
+    chosen_ids = {style["id"] for style in chosen}
+    candidate_ids = {key for key, styles in catalog["memberships"].items() if chosen_ids.intersection(styles)}
+    # Keep the original iteration order for the random draw associated with each ID.
+    eligible = [key for key in candidate_ids if key not in excluded]
+    candidates = get_genre_mix_candidates(eligible)
+    if not _matches_projection(eligible, indexed, candidates):
+        return None, 409
+    ordered_ids = rank_genre_track_ids(
+        user_id, genre="", target_genres={style["name_en"] for style in chosen},
+        limit=len(eligible), exclude_ids=excluded, catalog=[candidates[key] for key in eligible],
+        preserve_full_coverage=True, randomize=True,
+    )
+    return ordered_ids, 200
+
+
+def _page_tracks(user_id, page_ids, indexed, base_url):
+    if not page_ids:
+        return []
+    # Page metadata, credits and visible likes belong to one short snapshot.
+    # Ranking (including Qdrant I/O) has already finished.
+    with read_connection() as conn:
+        rows = db.get_tracks_by_ids(page_ids, conn=conn)
+        if not _matches_projection(page_ids, indexed, rows):
+            return None
+        favorites = interactions.get_favorite_ids_for_tracks(user_id, page_ids, conn=conn)
+    return [build_wave_track_payload(SimpleNamespace(id=key, payload={}, score=0),
+                                     base_url, favorites, db_track=rows[key]) for key in page_ids]
+
+
 def genre_page(user_id, request, base_url=""):
-    rows = _catalog_rows()
-    catalog = _project_catalog(rows)
     kind, ident = request.get("kind"), str(request.get("id", ""))
     limit = int(request.get("limit", 20))
     run_id = str(request.get("run_id") or "")
-    if not run_id or limit < 1 or limit > 100:
-        return None, 422
-    styles_by_id = {style["id"]: style for style in catalog["styles"]}
-    families_by_id = {family["id"]: family for family in catalog["families"]}
-    if kind not in {"style", "family"}:
+    if not run_id or limit < 1 or limit > 100 or kind not in {"style", "family"}:
         return None, 422
 
+    rows = _catalog_rows()
+    catalog = _project_catalog(rows)
+    indexed = {str(row["id"]): row for row in rows}
     cursor = request.get("cursor")
     excluded = set(map(str, request.get("exclude_ids") or []))
     run_key = (str(user_id), run_id, kind, ident, catalog["version"])
@@ -183,7 +229,6 @@ def genre_page(user_id, request, base_url=""):
         # Exclusions are frozen on page one and must not be changed later.
         if excluded and frozenset(excluded) != state["exclude"]:
             return None, 409
-        excluded = set(state["exclude"])
         ordered_ids = state["ids"]
     else:
         with _CACHE_LOCK:
@@ -197,30 +242,9 @@ def genre_page(user_id, request, base_url=""):
                 return None, 409
             token, ordered_ids, offset = existing_token, state["ids"], 0
         else:
-            if kind == "style":
-                style = styles_by_id.get(ident)
-                if not style:
-                    return None, 404
-                chosen = [style]
-            else:
-                if ident not in families_by_id:
-                    return None, 404
-                chosen = [style for style in catalog["styles"] if style["parent_id"] == ident]
-            chosen_ids = {style["id"] for style in chosen}
-            excluded_ids = excluded
-            rows_by_id = {str(row["id"]): row for row in rows}
-            candidate_ids = {track_id for track_id, style_ids in catalog["memberships"].items()
-                             if chosen_ids.intersection(style_ids)}
-            candidates = [rows_by_id[track_id] for track_id in candidate_ids
-                          if track_id not in excluded_ids and track_id in rows_by_id]
-            target_genres = {style["name_en"] for style in chosen}
-            ordered = generate_genre_playlist(
-                user_id, genre="", target_genres=target_genres,
-                limit=len(candidates), exclude_ids=excluded_ids,
-                base_url=base_url, catalog=candidates, preserve_full_coverage=True,
-                randomize=True,
-            )
-            ordered_ids = [str(track["id"]) for track in ordered]
+            ordered_ids, status = _rank_mix(user_id, kind, ident, catalog, indexed, excluded)
+            if status != 200:
+                return None, status
             token, state, status = _insert_or_get_snapshot(
                 user_id, run_id, kind, ident, catalog, excluded, limit, ordered_ids)
             if status != 200:
@@ -229,11 +253,9 @@ def genre_page(user_id, request, base_url=""):
             offset = 0
 
     page_ids = ordered_ids[offset:offset + limit]
-    row_by_id = {str(row["id"]): row for row in rows}
-    favorites = db.get_favorite_track_ids(user_id)
-    tracks = [build_wave_track_payload(SimpleNamespace(id=track_id, payload={}, score=0),
-                                       base_url, favorites, db_track=row_by_id[track_id])
-              for track_id in page_ids if track_id in row_by_id]
+    tracks = _page_tracks(user_id, page_ids, indexed, base_url)
+    if tracks is None:
+        return None, 409
     next_offset = offset + len(page_ids)
     exhausted = next_offset >= len(ordered_ids)
     if not exhausted:

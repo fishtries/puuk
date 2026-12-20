@@ -1,18 +1,53 @@
 import json
 import os
-from typing import Dict, Any, Set, Optional
+from collections.abc import Iterator, Sequence
+from typing import Literal
+
+from repositories.base import check_deadline, read_connection, sqlite_batches
+from repositories.delivery import get_content_versions
+from repositories.interactions import get_favorite_ids_for_tracks
+from repositories.recording_reviews import revision
 
 
-def serialize_track(r: Dict[str, Any], base_url: str, fav_ids: Optional[Set[str]] = None, include_lyrics: bool = True) -> Dict[str, Any]:
-    """
-    Standardized, unified serializer for Track objects across all endpoints:
-    /api/tracks, /api/albums/{id}, /api/playlists/{id}, /api/favorites, /api/history, /api/search.
+def serialize_track(r: dict, base_url: str, fav_ids: set[str] | None = None,
+                    include_lyrics: bool = True, *, user_id: int | None = None) -> dict:
+    """Single-track responses include lyrics by default."""
+    return next(_track_dtos([r], base_url, user_id, fav_ids=fav_ids, include_lyrics=include_lyrics))
 
-    include_lyrics=False для списков: плеер берёт текст из /tracks/{id}/lyrics,
-    поэтому списковым DTO килобайты LRC не нужны.
-    """
-    track_id = str(r.get("id") or r.get("track_id") or "")
-    fav_ids = fav_ids or set()
+
+def serialize_tracks(rows: Sequence[dict], base_url: str, *, user_id: int | None = None,
+                     fav_ids: set[str] | None = None,
+                     extra_field: Literal["history_id", "playlist_entry_id", "play_count"] | None = None) -> list[dict]:
+    """Preserve each occurrence and its own playlist/history fields."""
+    tracks = list(_track_dtos(rows, base_url, user_id, fav_ids=fav_ids))
+    if extra_field is not None:
+        for dto, row in zip(tracks, rows):
+            dto[extra_field] = row[extra_field]
+    return tracks
+
+
+def _track_dtos(rows: Sequence[dict], base_url: str, user_id: int | None, *,
+                fav_ids: set[str] | None = None, include_lyrics: bool = False, conn=None) -> Iterator[dict]:
+    """Fetch metadata only for the response, before building any DTOs."""
+    if not rows:
+        return
+    ids = [str(row.get("id") or row.get("track_id") or "") for row in rows]
+    with read_connection(conn) as db:
+        versions = get_content_versions(ids, conn=db)
+        if fav_ids is None:
+            fav_ids = get_favorite_ids_for_tracks(user_id, ids, conn=db) if user_id is not None else set()
+
+    for row, track_id in zip(rows, ids):
+        check_deadline()
+        yield _track_dto(row, base_url, track_id, versions.get(track_id), track_id in fav_ids, include_lyrics)
+
+
+def has_lyrics(value):
+    """Full records and shared links use Python's Unicode whitespace rules."""
+    return bool(value and str(value).strip())
+
+
+def _track_dto(r, base_url, track_id, content_version, is_liked, include_lyrics):
     cover_ver = r.get("cover_version") or 0
 
     raw_auto_genres = r.get("auto_genres")
@@ -31,17 +66,14 @@ def serialize_track(r: Dict[str, Any], base_url: str, fav_ids: Optional[Set[str]
 
     album_name = r.get("album") or r.get("album_title") or "Unknown Album"
 
-    has_lyrics_val = bool(r.get("has_lyrics")) if "has_lyrics" in r else bool(r.get("lyrics") and str(r.get("lyrics")).strip())
+    has_lyrics_val = bool(r["has_lyrics"]) if "has_lyrics" in r else has_lyrics(r.get("lyrics"))
 
     artist_id = r.get("artist_id")
 
-    from repositories.delivery import get_version
-    from repositories.recording_reviews import revision
-    version = get_version(track_id)
     return {
         "share_id": track_id,
         "album_share_id": str(r['album_id']) if r.get('album_id') is not None else None,
-        "content_version": version['content_version'] if version and version['state'] == 'ready' else None,
+        "content_version": content_version,
         "audio_revision": revision(r),
         "audio_unavailable": bool(r.get('audio_review_blocked')),
         "id": track_id,
@@ -78,7 +110,7 @@ def serialize_track(r: Dict[str, Any], base_url: str, fav_ids: Optional[Set[str]
         "auto_genres": auto_genres_val,
         "auto_genre_model": r.get("auto_genre_model"),
         "auto_genre_updated_at": r.get("auto_genre_updated_at"),
-        "is_liked": track_id in fav_ids,
+        "is_liked": is_liked,
         "normalization_gain_db": r.get("normalization_gain_db"),
         "loudness_status": r.get("loudness_status") or "pending",
         "loudness_lufs": r.get("loudness_lufs"),
@@ -101,3 +133,12 @@ _SHARE_TRACK_FIELDS = frozenset(('id','share_id','album_share_id','content_versi
 
 def share_track(dto):
     return {key:value for key,value in dto.items() if key in _SHARE_TRACK_FIELDS}
+
+
+def serialize_share_tracks(rows, base_url, user_id, *, conn):
+    """Keep only one batch of metadata while filtering up to 5,000 distinct tracks."""
+    return [
+        share_track(dto)
+        for batch in sqlite_batches(rows)
+        for dto in _track_dtos(batch, base_url, user_id, conn=conn)
+    ]

@@ -25,8 +25,18 @@ TRACK_ID = "c0ffee00-0000-4000-8000-000000000001"
 class TestCoverCache(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        # Search uses the same public ID with a different permanent file claim.
+        root = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(root.cleanup)
+        env = mock.patch.dict(os.environ, PUUK_DB_PATH=os.path.join(root.name, "cover.db"), MUSIC_DIR=root.name)
+        env.start()
+        cls.addClassCleanup(env.stop)
+        lookup = mock.patch("routers.streaming.client.retrieve", return_value=[])
+        lookup.start()
+        cls.addClassCleanup(lookup.stop)
         db.init_db()
         cls.client = TestClient(app)
+        cls.addClassCleanup(cls.client.close)
         login = cls.client.post("/api/auth/login", json={"username": "admin", "password": "admin"})
         cls.token = login.json()["access_token"]
         cls.auth = {"Authorization": f"Bearer {cls.token}"}

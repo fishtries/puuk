@@ -217,7 +217,9 @@ def test_legacy_album_credit_edit_is_reentrant_and_requires_no_audio(merge_libra
     source, _, audio = merge_library
     # Remove the previous multi/single decision by making a distinct empty release.
     empty_source = albums.resolve_album('Offline', 'Original')
-    tracks.add_or_update_track('missing-track', '/missing/audio.mp3', 'Offline', empty_source, 'A')
+    missing = audio.parent / 'missing' / 'audio.mp3'
+    assert not missing.exists()
+    tracks.add_or_update_track('missing-track', str(missing), 'Offline', empty_source, 'A')
     before = (hashlib.sha256(audio.read_bytes()).hexdigest(), audio.stat().st_size, audio.stat().st_mtime_ns)
     result = album_service.update_album(empty_source, AlbumEditPayload(album_artist='New'), ADMIN, '')
     assert result['album']['artist'] == 'New' and result['changed']
@@ -296,7 +298,10 @@ def test_contended_guard_precedes_all_sql_connections(merge_library, monkeypatch
 
 def test_offline_album_credit_put_does_not_need_file(merge_library):
     offline = albums.resolve_album('Offline PUT', 'Original')
-    tracks.add_or_update_track('missing-put', '/missing/no.mp3', 'Offline', offline, 'A')
+    _, _, audio = merge_library
+    missing = audio.parent / 'missing' / 'no.mp3'
+    assert not missing.exists()
+    tracks.add_or_update_track('missing-put', str(missing), 'Offline', offline, 'A')
     revision = get_credit_states('album', [offline])[str(offline)]['revision']
     with patch('services.track_metadata_service.resolve_track_file_path', side_effect=AssertionError('audio resolution')):
         result = set_album_artists(offline, [{'name': 'New'}], revision, ADMIN, '')

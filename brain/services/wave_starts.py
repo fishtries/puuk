@@ -134,33 +134,56 @@ class WaveCatalog:
         return [self.ids[i] for i in picks[:8]]
 
 
-def build_catalog(client):
-    """Fetch only SQLite members, with bounded Qdrant pages and no audio."""
+def _ready_vectors(client, ids):
+    """Release each Qdrant response before downloading the next page."""
+    points = client.retrieve(collection_name=COLLECTION_NAME, ids=ids,
+                             with_vectors=True, with_payload=['needs_embedding'], timeout=5)
+    for point in sorted(points, key=lambda p: str(p.id)):
+        if (point.payload or {}).get('needs_embedding') or point.vector is None:
+            continue
+        try:
+            vec = np.asarray(point.vector, dtype=np.float32)
+        except (TypeError, ValueError):
+            continue
+        if vec.shape != (400,) or not np.isfinite(vec).all():
+            continue
+        norm = np.linalg.norm(vec)
+        if not np.isfinite(norm) or norm <= 0:
+            continue
+        yield str(point.id), vec / norm
+
+
+def build_catalog(client, previous=None):
+    """Recheck every Qdrant page before reusing an unchanged snapshot."""
     conn = get_connection()
     try:
         ids = [key for row in conn.execute('SELECT id FROM tracks ORDER BY id')
                if (key := qdrant_point_id(row[0])) is not None]
     finally:
         conn.close()
-    keys, vectors = [], []
+    keys, suffix = [], []
+    comparable = previous is not None and previous.vectors.dtype == np.float32
     for offset in range(0, len(ids), 256):
-        points = client.retrieve(collection_name=COLLECTION_NAME, ids=ids[offset:offset+256],
-                                 with_vectors=True, with_payload=['needs_embedding'], timeout=5)
-        for point in sorted(points, key=lambda p: str(p.id)):
-            if (point.payload or {}).get('needs_embedding') or point.vector is None:
+        for key, row in _ready_vectors(client, ids[offset:offset+256]):
+            i = len(keys)
+            keys.append(key)
+            # Save only the suffix from the first mismatch. The matching
+            # prefix is available in the previous snapshot until publication.
+            if (comparable and not suffix and i < len(previous.ids)
+                    and previous.ids[i] == key and previous.vectors[i].tobytes() == row.tobytes()):
                 continue
-            try:
-                vec = np.asarray(point.vector, dtype=np.float32)
-            except (TypeError, ValueError):
-                continue
-            if vec.shape != (400,) or not np.isfinite(vec).all():
-                continue
-            norm = np.linalg.norm(vec)
-            if not np.isfinite(norm) or norm <= 0:
-                continue
-            keys.append(str(point.id))
-            vectors.append(vec / norm)
-    return WaveCatalog(keys, np.stack(vectors)) if vectors else None
+            suffix.append(row)
+    if not keys:
+        return None
+    if comparable and not suffix and len(keys) == len(previous.ids):
+        return previous
+    prefix = len(keys) - len(suffix)
+    vectors = np.empty((len(keys), 400), dtype=np.float32)
+    if prefix:
+        vectors[:prefix] = previous.vectors[:prefix]
+    if suffix:
+        np.stack(suffix, out=vectors[prefix:])
+    return WaveCatalog(keys, vectors)
 
 
 # One immutable snapshot per API process. The request path never scans Qdrant.
@@ -174,7 +197,7 @@ async def refresh_catalog(client):
         try:
             current = await asyncio.to_thread(get_catalog_version)
             if current != version or time.monotonic() >= refresh_at:
-                new = await asyncio.to_thread(build_catalog, client)
+                new = await asyncio.to_thread(build_catalog, client, catalog)
                 catalog = new
                 if current != version:
                     logging.getLogger('uvicorn.error').info(

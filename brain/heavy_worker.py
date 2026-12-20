@@ -1,15 +1,16 @@
 import argparse
 from datetime import datetime, timezone
 import getpass
+from inspect import signature
+from itertools import islice
 import json
 import logging
 import os
 import shutil
 import sqlite3
 import sys
-import uuid
 from pathlib import Path
-from typing import Optional, Tuple
+from typing import NamedTuple, Optional, Tuple
 import urllib.request
 
 os.environ["HF_ENDPOINT"] = "https://hf-api.gitee.com"
@@ -17,7 +18,7 @@ import time
 import numpy as np
 import paramiko
 import essentia.standard as es
-from qdrant_client import QdrantClient
+from qdrant_client import QdrantClient, models as qdrant_models
 from qdrant_client.http.models import Filter, FieldCondition, MatchValue, PointStruct
 
 # Добавляем brain в sys.path для корректных импортов
@@ -27,6 +28,8 @@ if str(BASE_DIR) not in sys.path:
 
 import db
 from config import QDRANT_CONNECTION, QDRANT_URL
+from repositories.tracks import get_existing_track_ids
+from services.embedding_queue_service import coerce_point_id, retrieve_existing_keys
 from services.audio_genre_classifier import (
     AudioGenreClassifier,
     AUTO_GENRE_MIN_CONFIDENCE,
@@ -243,45 +246,204 @@ def init_models():
     return extractor, genre_classifier
 
 
-def get_unprocessed_tracks(client: QdrantClient) -> list:
-    """Поиск всех треков с needs_embedding=True через Scroll API."""
+_QUEUE_PAGE_SIZE = 100
+_CONDITIONAL_UPSERT = "update_filter" in signature(QdrantClient.upsert).parameters
+
+
+class _QueuedTrack(NamedTuple):
+    id: int | str
+    payload: Optional[dict] = None
+
+
+class EmbeddingQueueReadError(RuntimeError):
+    """Не удалось дочитать страницу уже выбранной очереди ML."""
+
+
+def get_unprocessed_tracks(client: QdrantClient, limit: Optional[int] = None) -> list[_QueuedTrack]:
+    """Фиксируем порядок ID до обработки, чтобы --once не захватывал новые задания."""
     logger.info("Ищу треки, ожидающие ML-анализа (needs_embedding=True)...")
     unprocessed = []
     offset = None
+    queue_filter = Filter(
+        must=[FieldCondition(key="needs_embedding", match=MatchValue(value=True))],
+        must_not=[FieldCondition(key="embedding_status", match=MatchValue(value="missing_file"))],
+    )
 
     while True:
+        page_size = _QUEUE_PAGE_SIZE
+        if limit and limit > 0:
+            page_size = min(page_size, limit - len(unprocessed))
+        # Короткая очередь обходится одним запросом. Для остальных страниц
+        # отложим загрузку полей (включая тексты песен) до обработки.
+        first_page = offset is None
         try:
             records, next_page = client.scroll(
                 collection_name=COLLECTION_NAME,
-                scroll_filter=Filter(
-                    must=[
-                        FieldCondition(
-                            key="needs_embedding",
-                            match=MatchValue(value=True),
-                        )
-                    ],
-                    must_not=[FieldCondition(key="embedding_status", match=MatchValue(value="missing_file"))],
-                ),
-                limit=100,
+                scroll_filter=queue_filter,
+                limit=page_size,
                 offset=offset,
-                with_payload=True,
+                with_payload=first_page,
                 with_vectors=False,
             )
-            unprocessed.extend(records)
-            if next_page is None:
-                break
-            offset = next_page
         except Exception as e:
             logger.error(f"Ошибка при запросе к Qdrant: {e}")
             raise
+        unprocessed.extend(
+            _QueuedTrack(r.id, (r.payload or {}) if first_page else None) for r in records
+        )
+        if next_page is None or (limit and limit > 0 and len(unprocessed) >= limit):
+            break
+        offset = next_page
 
+    # Как и прежний срез [:limit], отрицательный лимит исключает хвост.
+    if limit:
+        del unprocessed[limit:]
     return unprocessed
+
+
+def iter_unprocessed_tracks(client: QdrantClient, tracks: list[_QueuedTrack], *, reconnect=None):
+    """Загружаем полные поля порциями, сохраняя порядок scroll даже при удалениях."""
+    start = 0
+    while start < len(tracks) and tracks[start].payload is not None:
+        yield tracks[start]
+        start += 1
+
+    for i in range(start, len(tracks), _QUEUE_PAGE_SIZE):
+        ids = [track.id for track in tracks[i:i + _QUEUE_PAGE_SIZE]]
+        for attempt in range(2):
+            try:
+                records = client.retrieve(
+                    collection_name=COLLECTION_NAME,
+                    ids=ids,
+                    with_payload=True,
+                    with_vectors=False,
+                )
+                break
+            except Exception as e:
+                if attempt or reconnect is None:
+                    raise EmbeddingQueueReadError(str(e)) from e
+                try:
+                    client = reconnect(e)
+                except Exception as reconnect_error:
+                    raise EmbeddingQueueReadError(str(reconnect_error)) from reconnect_error
+        by_id = {r.id: r.payload or {} for r in records}
+        for point_id in ids:
+            payload = by_id.get(point_id)
+            if not payload or payload.get("needs_embedding") is not True:
+                continue
+            if payload.get("embedding_status") != "missing_file":
+                yield _QueuedTrack(point_id, payload)
+        # Не удерживаем страницу с текстами во время загрузки следующей.
+        del records, by_id
+
+
+def _missing_local_files(existing_ids, existing_paths, source, *, only_ids=None):
+    for row in db.get_worker_track_files():
+        track_id = str(row["id"])
+        file_path = str(row["file_path"] or track_id)
+        if track_id in existing_ids or file_path in existing_paths:
+            continue
+        point_id = coerce_point_id(track_id)
+        if point_id is None or str(point_id) in existing_ids:
+            continue
+        if only_ids is not None and str(point_id) not in only_ids:
+            continue
+        # A worker's local SQLite can contain deleted tracks or old test data.
+        if source is None:
+            raise ValueError("Для восстановления очереди нужен источник аудиофайлов")
+        try:
+            source.stat(audio_source_path(file_path))
+        except FileNotFoundError:
+            logger.info("Не восстанавливаю отсутствующий аудиофайл: %s", file_path)
+            continue
+        existing_ids.add(str(point_id))
+        existing_paths.add(file_path)
+        yield point_id, row
+
+
+def _local_queue_point(point_id, track):
+    track_id = str(track["id"])
+    file_path = str(track.get("file_path") or track_id)
+    loudness_status = track.get("loudness_status") or "pending"
+    payload = {
+        "file_path": file_path,
+        "title": track.get("title") or track_id,
+        "artist": track.get("artist") or "Неизвестный исполнитель",
+        "artists": track.get("artists", []),
+        "album_artists": track.get("album_artists", []),
+        "duration": track.get("duration"),
+        "genre": track.get("genre"),
+        "lyrics": track.get("lyrics"),
+        "needs_embedding": True,
+        "loudness_status": loudness_status,
+        "loudness_lufs": track.get("loudness_lufs"),
+        "true_peak_db": track.get("true_peak_db"),
+        "normalization_gain_db": track.get("normalization_gain_db"),
+        "loudness_analysis_version": track.get("loudness_analysis_version"),
+        "loudness_file_size": track.get("loudness_file_size"),
+        "loudness_file_mtime_ns": track.get("loudness_file_mtime_ns"),
+        "loudness_error": track.get("loudness_error"),
+        "loudness_retry_count": track.get("loudness_retry_count") or 0,
+        "file_size": track.get("file_size"),
+        "file_mtime_ns": track.get("file_mtime_ns"),
+    }
+    # Keep the original UUID spelling used by the local catalog and Qdrant local.
+    key = track_id if isinstance(point_id, str) else point_id
+    return PointStruct(id=key, vector=[0.0] * VECTOR_SIZE, payload=payload)
+
+
+def _local_queue_points(client, batch):
+    # Another worker may have populated these points during the SFTP calls.
+    present = retrieve_existing_keys(client, [key for key, _ in batch])
+    ids = [row["id"] for key, row in batch if str(key) not in present]
+    if not ids:
+        return []
+    tracks = {t["id"]: t for t in db.get_tracks_for_embedding_reconcile(ids, include_lyrics=True)}
+    points = []
+    for key, row in batch:
+        track = tracks.get(row["id"])
+        if not track or any(track[field] != row[field] for field in ("file_path", "file_size", "file_mtime_ns")):
+            continue
+        points.append(_local_queue_point(key, track))
+    return points
+
+
+def _insert_queue_points(client, points):
+    # Exclude updates to all existing IDs, including arrivals after retrieve.
+    # This also restores deleted IDs that Qdrant local still considers known
+    # in its insert-only mode. Older clients only support the pre-write check.
+    options = {}
+    if _CONDITIONAL_UPSERT:
+        options["update_filter"] = Filter(
+            must_not=[qdrant_models.HasIdCondition(has_id=[point.id for point in points])],
+        )
+    client.upsert(collection_name=COLLECTION_NAME, points=points, **options)
+
+
+def _restore_local_files(client, candidates, limit, submitted):
+    added = 0
+    while limit is None or added < limit:
+        size = _QUEUE_PAGE_SIZE if limit is None else min(_QUEUE_PAGE_SIZE, limit - added)
+        batch = list(islice(candidates, size))
+        if not batch:
+            break
+        points = _local_queue_points(client, batch)
+        if not points:
+            continue
+        if limit is not None:
+            submitted.update(str(coerce_point_id(point.id)) for point in points)
+        _insert_queue_points(client, points)
+        added += len(points)
+        del points
+    return added
 
 
 def sync_sqlite_tracks_to_qdrant(
     client: QdrantClient,
     limit: Optional[int] = None,
     source=None,
+    *,
+    submitted=None,
 ) -> int:
     """Creates queue points for tracks known to SQLite but absent in Qdrant.
 
@@ -302,7 +464,7 @@ def sync_sqlite_tracks_to_qdrant(
             collection_name=COLLECTION_NAME,
             limit=250,
             offset=offset,
-            with_payload=True,
+            with_payload=["file_path"],
             with_vectors=False,
         )
         existing_ids.update(str(record.id) for record in records)
@@ -315,122 +477,109 @@ def sync_sqlite_tracks_to_qdrant(
             break
         offset = next_page
 
-    missing_points = []
-    for track in db.get_all_tracks():
-        track_id = str(track["id"])
-        file_path = str(track.get("file_path") or track_id)
-        if track_id in existing_ids or file_path in existing_paths:
-            continue
-        try:
-            uuid.UUID(track_id)
-            point_id = track_id
-        except ValueError:
-            if track_id.isascii() and track_id.isdecimal() and int(track_id) < 2**64:
-                point_id = int(track_id)
-            else:
-                logger.debug("Пропускаю SQLite-запись с невалидным Qdrant ID: %s", track_id)
-                continue
-        # A worker's local SQLite can contain deleted tracks or old test data.
-        # Only a file still present on the audio host may enter the queue.
-        if source is None:
-            raise ValueError("Для восстановления очереди нужен источник аудиофайлов")
-        try:
-            source.stat(audio_source_path(file_path))
-        except FileNotFoundError:
-            logger.info("Не восстанавливаю отсутствующий аудиофайл: %s", file_path)
-            continue
+    # Zero remains unlimited. A negative recovery limit used to stop at one
+    # record, independently of the later slice of the ML queue.
+    cap = max(1, limit) if limit else None
+    if submitted is None:
+        submitted = set()
+    # An upsert can succeed even when its reply is lost. Reserve those slots
+    # across reconnects, first retrying only IDs still absent from the scan.
+    retry = submitted - existing_ids
+    added = 0
+    if retry:
+        pending = _missing_local_files(existing_ids, existing_paths, source, only_ids=retry)
+        added = _restore_local_files(client, pending, len(retry), submitted)
+        existing_ids.update(retry)
+    available = cap - len(submitted) if cap else None
+    candidates = _missing_local_files(existing_ids, existing_paths, source)
+    added += _restore_local_files(client, candidates, available, submitted)
+    if added:
+        logger.info("Добавлено в очередь Qdrant из SQLite: %d треков.", added)
+    return added
 
-        loudness_status = track.get("loudness_status") or "pending"
-        payload = {
-            "file_path": file_path,
-            "title": track.get("title") or track_id,
-            "artist": track.get("artist") or "Неизвестный исполнитель",
-            "artists": track.get("artists", []),
-            "album_artists": track.get("album_artists", []),
-            "duration": track.get("duration"),
-            "genre": track.get("genre"),
-            "lyrics": track.get("lyrics"),
-            "needs_embedding": True,
-            "loudness_status": loudness_status,
-            "loudness_lufs": track.get("loudness_lufs"),
-            "true_peak_db": track.get("true_peak_db"),
-            "normalization_gain_db": track.get("normalization_gain_db"),
-            "loudness_analysis_version": track.get("loudness_analysis_version"),
-            "loudness_file_size": track.get("loudness_file_size"),
-            "loudness_file_mtime_ns": track.get("loudness_file_mtime_ns"),
-            "loudness_error": track.get("loudness_error"),
-            "loudness_retry_count": track.get("loudness_retry_count") or 0,
-            "file_size": track.get("file_size"),
-            "file_mtime_ns": track.get("file_mtime_ns"),
-        }
-        missing_points.append(
-            PointStruct(id=point_id, vector=[0.0] * VECTOR_SIZE, payload=payload)
-        )
-        existing_paths.add(file_path)
-        if limit and len(missing_points) >= limit:
-            break
 
-    if not missing_points:
-        return 0
-
-    client.upsert(collection_name=COLLECTION_NAME, points=missing_points)
-    logger.info("Добавлено в очередь Qdrant из SQLite: %d треков.", len(missing_points))
-    return len(missing_points)
+def _needs_genre_backfill(payload: dict, include_failed: bool) -> bool:
+    status = payload.get("auto_genre_status")
+    if status == "failed":
+        return include_failed
+    # Пустой результат classified тоже завершён. До появления статуса
+    # признаком завершения был непустой список жанров.
+    return status != "classified" and not payload.get("auto_genres")
 
 
 def get_backfill_tracks(
     client: QdrantClient,
     limit: Optional[int] = None,
     include_failed: bool = False,
-) -> list:
+) -> list[_QueuedTrack]:
     """Поиск обработанных треков, у которых еще нет auto_genres."""
     logger.info("Ищу треки для backfill авто-жанров...")
     backfill_tracks = []
     offset = None
+    queue_filter = Filter(
+        must=[FieldCondition(key="needs_embedding", match=MatchValue(value=False))],
+    )
 
     while True:
         try:
             records, next_page = client.scroll(
                 collection_name=COLLECTION_NAME,
-                scroll_filter=Filter(
-                    must=[
-                        FieldCondition(
-                            key="needs_embedding",
-                            match=MatchValue(value=False),
-                        )
-                    ]
-                ),
-                limit=100,
+                scroll_filter=queue_filter,
+                limit=_QUEUE_PAGE_SIZE,
                 offset=offset,
-                with_payload=True,
-                with_vectors=True,
+                with_payload=["auto_genre_status", "auto_genres"],
+                with_vectors=False,
             )
             for r in records:
-                payload = r.payload or {}
-                # Empty [] is a valid completed classification. Only retry points
-                # that have never received a classification result.
-                status = payload.get("auto_genre_status")
-                if status == "classified":
+                if not _needs_genre_backfill(r.payload or {}, include_failed):
                     continue
-                if status == "failed":
-                    if not include_failed:
-                        continue
-                # Payloads written before status tracking already contain a
-                # completed result. Do not re-run ML for those tracks.
-                elif payload.get("auto_genres"):
-                    continue
-                backfill_tracks.append(r)
+                backfill_tracks.append(_QueuedTrack(r.id))
                 if limit and len(backfill_tracks) >= limit:
                     return backfill_tracks
 
             if next_page is None:
                 break
+            del records
             offset = next_page
         except Exception as e:
             logger.error(f"Ошибка при поиске треков для backfill в Qdrant: {e}")
             raise
 
     return backfill_tracks
+
+
+def _current_genre_track(client: QdrantClient, point_id, include_failed: bool, *, with_vectors: bool,
+                         with_payload=True):
+    records = client.retrieve(
+        collection_name=COLLECTION_NAME,
+        ids=[point_id],
+        with_payload=with_payload,
+        with_vectors=with_vectors,
+    )
+    if not records:
+        return None
+    payload = records[0].payload or {}
+    if payload.get("needs_embedding") is not False or not _needs_genre_backfill(payload, include_failed):
+        return None
+    return records[0]
+
+
+def _fill_missing_genre_vector(client: QdrantClient, point_id, vector: list[float]):
+    """Сохраняем рассчитанный вектор лишь пока у точки всё ещё нет своего."""
+    if "update_filter" not in signature(QdrantClient.update_vectors).parameters:
+        logger.warning("[Backfill] Клиент Qdrant не поддерживает условную запись вектора %s.", point_id)
+        return
+
+    from qdrant_client.http.models import HasVectorCondition, PointVectors
+
+    client.update_vectors(
+        collection_name=COLLECTION_NAME,
+        points=[PointVectors(id=point_id, vector=vector)],
+        update_filter=Filter(
+            must=[FieldCondition(key="needs_embedding", match=MatchValue(value=False))],
+            must_not=[HasVectorCondition(has_vector="")],
+        ),
+    )
 
 
 def should_retry_failed_loudness(db_track: Optional[dict]) -> bool:
@@ -749,16 +898,19 @@ def process_audio_file(
 def update_database_records(
     qdrant_client: QdrantClient,
     point_id: str,
-    vector: list[float],
+    vector: Optional[list[float]],
     payload: dict,
     auto_genres: Optional[list[dict]],
     auto_genre_model: Optional[str],
     auto_genre_updated_at: Optional[str] = None,
+    *,
+    genre_only: bool = False,
 ) -> bool:
     """Обновляет запись в SQLite и Qdrant.
 
     Сначала обновляет SQLite; если SQLite завершился ошибкой, прерывает операцию,
     предотвращая рассинхронизацию баз данных.
+    Для genre_only передаётся только запасной вектор, если у точки его не было.
     """
     if not ensure_track_in_sqlite(str(point_id), payload, qdrant_client=qdrant_client):
         from repositories.share_entities import IdentityNotClaimed
@@ -781,27 +933,33 @@ def update_database_records(
     else:
         db.mark_auto_genre_failed(str(point_id))
 
-    # 2. Обновление Qdrant
-    payload["needs_embedding"] = False
-
-    if auto_genres is not None:
-        payload["auto_genres"] = auto_genres
-        payload["auto_genre_model"] = auto_genre_model
-        payload["auto_genre_status"] = "classified"
-        if auto_genre_updated_at:
-            payload["auto_genre_updated_at"] = auto_genre_updated_at
-    else:
-        payload.pop("auto_genres", None)
-        payload.pop("auto_genre_model", None)
-        payload.pop("auto_genre_updated_at", None)
-        payload["auto_genre_status"] = "failed"
-
-    # Удаляем старые эвристические поля
     keys_to_remove = ["energy", "danceability", "acousticness", "vocal", "aggressive", "happy", "relaxed"]
-    for k in keys_to_remove:
-        payload.pop(k, None)
+    if auto_genres is not None:
+        genre_fields = {
+            "auto_genres": auto_genres,
+            "auto_genre_model": auto_genre_model,
+            "auto_genre_status": "classified",
+        }
+        if auto_genre_updated_at:
+            genre_fields["auto_genre_updated_at"] = auto_genre_updated_at
+    else:
+        keys_to_remove.extend(["auto_genres", "auto_genre_model", "auto_genre_updated_at"])
+        genre_fields = {"auto_genre_status": "failed"}
 
-    try:
+    # Любая ошибка доставки оставляет классификацию в SQLite с sync_pending.
+    if genre_only:
+        # После последнего чтения другой worker мог изменить вектор или громкость.
+        if vector is not None:
+            _fill_missing_genre_vector(qdrant_client, point_id, vector)
+        stale = [key for key in keys_to_remove if key in payload]
+        if stale:
+            qdrant_client.delete_payload(collection_name=COLLECTION_NAME, points=[point_id], keys=stale)
+        qdrant_client.set_payload(collection_name=COLLECTION_NAME, points=[point_id], payload=genre_fields)
+    else:
+        payload["needs_embedding"] = False
+        payload.update(genre_fields)
+        for key in keys_to_remove:
+            payload.pop(key, None)
         qdrant_client.upsert(
             collection_name=COLLECTION_NAME,
             points=[
@@ -812,11 +970,6 @@ def update_database_records(
                 )
             ],
         )
-    except Exception:
-        # Keep the SQLite pending flag set. The resync command will retry the
-        # delivery from the durable local record without re-running audio ML.
-        raise
-
     if auto_genres is not None:
         db.mark_auto_genre_sync_complete(str(point_id))
 
@@ -929,7 +1082,7 @@ def ensure_track_in_sqlite(
     никогда не воскрешая tombstone-записи.
     """
     track_id = str(track_id)
-    if db.get_track(track_id):
+    if get_existing_track_ids([track_id]):
         return True
 
     from repositories import share_entities
@@ -1055,36 +1208,39 @@ def resync_auto_genres_to_qdrant(client: QdrantClient) -> int:
     synced_count = 0
     for row in db.get_pending_auto_genre_syncs():
         try:
+            track_id = str(row["id"])
+            point_id = coerce_point_id(track_id)
             records = client.retrieve(
                 collection_name=COLLECTION_NAME,
-                ids=[str(row["id"])],
+                ids=[point_id if point_id is not None else track_id],
                 with_payload=True,
                 with_vectors=True,
             )
             if not records:
-                logger.warning("Трек %s отсутствует в Qdrant, пропускаем", row["id"])
+                logger.warning("Трек %s отсутствует в Qdrant, пропускаем", track_id)
                 continue
             point = records[0]
-            payload = dict(point.payload or {})
-            if not ensure_track_in_sqlite(str(row["id"]), payload, qdrant_client=client):
+            if point.vector is None:
+                logger.warning("У трека %s нет вектора в Qdrant, оставляю на повторную доставку", track_id)
                 continue
-            payload.update(
-                {
+            if not ensure_track_in_sqlite(track_id, point.payload or {}, qdrant_client=client):
+                continue
+            # Между чтением и доставкой вектор и статусы могли обновиться.
+            client.set_payload(
+                collection_name=COLLECTION_NAME,
+                points=[point.id],
+                payload={
                     "auto_genres": json.loads(row["auto_genres"] or "[]"),
                     "auto_genre_model": row["auto_genre_model"],
                     "auto_genre_status": "classified",
                     "auto_genre_updated_at": row["auto_genre_updated_at"],
-                }
+                },
             )
-            client.upsert(
-                collection_name=COLLECTION_NAME,
-                points=[PointStruct(id=point.id, vector=point.vector, payload=payload)],
-            )
-            db.mark_auto_genre_sync_complete(str(row["id"]))
+            db.mark_auto_genre_sync_complete(track_id)
             synced_count += 1
         except Exception as e:
             logger.error(f"Ошибка повторной синхронизации трека {row['id']}: {e}")
-    logger.info(f"Синхронизировано треков в SQLite: {synced_count}")
+    logger.info(f"Синхронизировано треков в Qdrant: {synced_count}")
     return synced_count
 
 
@@ -1150,14 +1306,28 @@ def run_backfill(
         return
 
     try:
-        for record in backfill_tracks:
-            point_id = record.id
+        for track in backfill_tracks:
+            point_id = track.id
+            try:
+                # Existing SQLite rows only need a fresh path, file identity
+                # and eligibility check. Missing rows need all fields to import.
+                known = bool(get_existing_track_ids([str(point_id)]))
+                record = _current_genre_track(
+                    qdrant_client, point_id, retry_failed, with_vectors=False,
+                    with_payload=["file_path", "file_size", "file_mtime_ns", "needs_embedding",
+                                  "auto_genre_status", "auto_genres"] if known else True,
+                )
+            except Exception as e:
+                logger.error(f"[Backfill] Ошибка чтения трека {point_id}: {e}")
+                continue
+            if record is None:
+                continue
             payload = record.payload or {}
             file_path = payload.get("file_path")
             if not file_path:
                 continue
 
-            if not _sync_sqlite_track_safely(point_id, payload, qdrant_client, "Backfill", file_path):
+            if not known and not _sync_sqlite_track_safely(point_id, payload, qdrant_client, "Backfill", file_path):
                 continue
 
             remote_path = audio_source_path(file_path)
@@ -1181,10 +1351,22 @@ def run_backfill(
                 new_vector, auto_genres, auto_genre_model, auto_genre_updated_at = process_audio_file(
                     local_path, extractor, genre_classifier
                 )
-                # Сохраняем существующий вектор в Qdrant, если он есть
-                existing_vector = record.vector if record.vector is not None else new_vector
+                current = _current_genre_track(qdrant_client, point_id, retry_failed, with_vectors=True)
+                if current is None or any(
+                    payload.get(key) != current.payload.get(key)
+                    for key in ("file_path", "file_size", "file_mtime_ns")
+                ):
+                    logger.info("[Backfill] Трек %s изменился при анализе, пропускаю.", point_id)
+                    continue
                 update_database_records(
-                    qdrant_client, point_id, existing_vector, payload, auto_genres, auto_genre_model, auto_genre_updated_at
+                    qdrant_client,
+                    point_id,
+                    new_vector if current.vector is None else None,
+                    current.payload,
+                    auto_genres,
+                    auto_genre_model,
+                    auto_genre_updated_at,
+                    genre_only=True,
                 )
                 logger.info(f"[Backfill] Авто-жанры для {file_path} успешно сохранены: {auto_genres}")
             except Exception as e:
@@ -1273,36 +1455,42 @@ def main():
         run_backfill(qdrant_client, extractor, genre_classifier, limit=backfill_limit, retry_failed=True)
         return
 
+    def reconnect_queue(error):
+        # A long ML pass can outlive Qdrant's keep-alive. Continue on the
+        # same page and use the replacement client for all subsequent writes.
+        nonlocal qdrant_client
+        logger.error("Ошибка чтения очередей Qdrant: %s. Пересоздаю клиент.", error)
+        try:
+            qdrant_client.close()
+        except Exception:
+            pass
+        qdrant_client = QdrantClient(**QDRANT_CONNECTION, timeout=WORKER_REQUEST_TIMEOUT_SEC)
+        return qdrant_client
+
     logger.info("Скрипт запущен в режиме постоянного мониторинга новых треков.")
+    recover_local = args.embedding_backfill
+    submitted = set()
     while True:
         try:
-            if args.embedding_backfill:
+            if recover_local:
                 sync_ssh, sync_source = setup_audio_source()
                 try:
                     sync_sqlite_tracks_to_qdrant(
-                        qdrant_client, limit=args.limit, source=sync_source,
+                        qdrant_client, limit=args.limit, source=sync_source, submitted=submitted,
                     )
+                    recover_local = False
+                    submitted.clear()
                 finally:
                     sync_source.close()
                     if sync_ssh:
                         sync_ssh.close()
-            unprocessed_tracks = get_unprocessed_tracks(qdrant_client)
-            if args.embedding_backfill and args.limit:
-                unprocessed_tracks = unprocessed_tracks[:args.limit]
+            unprocessed_tracks = get_unprocessed_tracks(
+                qdrant_client, limit=args.limit if args.embedding_backfill else None,
+            )
             loudness_tracks = get_loudness_tracks(qdrant_client, limit=10)
         except Exception as e:
-            # Qdrant may close an idle keep-alive connection. Do not leave the
-            # worker alive with a poisoned client: rebuild the pool next loop.
-            logger.error("Ошибка чтения очередей Qdrant: %s. Пересоздаю клиент.", e)
             try:
-                qdrant_client.close()
-            except Exception:
-                pass
-            try:
-                qdrant_client = QdrantClient(
-                    **QDRANT_CONNECTION,
-                    timeout=WORKER_REQUEST_TIMEOUT_SEC,
-                )
+                reconnect_queue(e)
             except Exception as reconnect_error:
                 logger.error("Не удалось пересоздать клиент Qdrant: %s", reconnect_error)
             time.sleep(5)
@@ -1331,7 +1519,7 @@ def main():
             # 1. Выполнение ML-анализа для новых треков
             if unprocessed_tracks:
                 logger.info(f"Найдено треков для ML-обработки: {len(unprocessed_tracks)}.")
-                for record in unprocessed_tracks:
+                for record in iter_unprocessed_tracks(qdrant_client, unprocessed_tracks, reconnect=reconnect_queue):
                     point_id = record.id
                     payload = record.payload or {}
                     file_path = payload.get("file_path")
@@ -1402,6 +1590,12 @@ def main():
                     if ok:
                         processed_any = True
 
+        except EmbeddingQueueReadError as error:
+            # A fresh scan here could take additional jobs beyond --limit.
+            if args.once or args.embedding_backfill:
+                raise
+            logger.error("Не удалось дочитать очередь ML: %s. Повтор через 10 с.", error)
+            processed_any = False
         finally:
             try:
                 sftp.close()

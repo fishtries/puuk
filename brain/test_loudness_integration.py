@@ -15,6 +15,10 @@ from services.loudness import LoudnessMeasurement, ANALYSIS_VERSION
 
 
 class TestLoudnessIntegration(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        db.init_db()
+
     def setUp(self):
         self.track_id = "test-loudness-track-1"
         self.file_path = "test_audio/test_loudness.mp3"
@@ -144,9 +148,10 @@ class TestLoudnessIntegration(unittest.TestCase):
         import services.track_metadata_service as tms
 
         track_id = "test-loudness-meta-details-1"
+        file_path = "test_audio/test_loudness_details.mp3"
         db.add_or_update_track(
             track_id,
-            self.file_path,
+            file_path,
             "Test Loudness Track",
             None,
             "Test Artist",
@@ -160,13 +165,15 @@ class TestLoudnessIntegration(unittest.TestCase):
             status="analyzed",
         )
 
-        tmp_dir = tempfile.mkdtemp(prefix="puuk_meta_")
+        temp = tempfile.TemporaryDirectory(prefix="puuk_meta_")
+        self.addCleanup(temp.cleanup)
+        tmp_dir = temp.name
         tmp_file = Path(tmp_dir) / "test_loudness.mp3"
         tmp_file.write_bytes(b"fake audio bytes")
         stat = tmp_file.stat()
         db.add_or_update_track(
             track_id,
-            self.file_path,
+            file_path,
             "Test Loudness Track",
             None,
             "Test Artist",
@@ -181,10 +188,15 @@ class TestLoudnessIntegration(unittest.TestCase):
             duration=120.0, bitrate=None, sample_rate=None, channels=None,
             format="mp3", file_size=None, has_cover=False,
         )
+        db.add_favorite(1, track_id)
+        self.addCleanup(db.remove_favorite, 1, track_id)
         with patch.object(tms, "resolve_track_file_path", return_value=(str(tmp_file), tmp_dir)), \
              patch.object(tms, "read_audio_metadata", return_value=fake_meta):
             details = tms.get_track_metadata_details(track_id, {"id": 1}, "http://localhost:8000")
+            anonymous = tms.get_track_metadata_details(track_id, None, "http://localhost:8000")
 
+        self.assertTrue(details["is_liked"])
+        self.assertFalse(anonymous["is_liked"])
         self.assertEqual(details["loudness_status"], "analyzed")
         self.assertEqual(details["normalization_gain_db"], 3.2)
         self.assertEqual(details["loudness_lufs"], -18.5)

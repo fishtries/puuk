@@ -11,6 +11,7 @@ import json
 import os
 import re
 import socket
+from functools import lru_cache
 from urllib.parse import urlparse
 from typing import Optional, Dict, Any, Tuple
 import requests
@@ -214,7 +215,7 @@ def _album_for_audio_metadata(db_track, meta):
     return db.resolve_album(meta.album, album_artist=observed_artist, year=meta.year)
 
 
-def get_track_metadata_details(track_id: str, current_user: Dict[str, Any], base_url: str = "") -> Dict[str, Any]:
+def get_track_metadata_details(track_id: str, current_user: Optional[Dict[str, Any]], base_url: str = "") -> Dict[str, Any]:
     """
     Reads track details. For the editor, reads live from audio file on disk
     and reconciles SQLite if desynchronization is detected.
@@ -297,9 +298,8 @@ def get_track_metadata_details(track_id: str, current_user: Dict[str, Any], base
     from repositories.artist_credits import hydrate_track_credits
     credit_row = hydrate_track_credits([db_track])[0]
     from serializers import serialize_track, artist_shares
-    favorite_ids = db.get_favorite_track_ids(current_user["id"]) if current_user and current_user.get("id") is not None else set()
     return {
-        **serialize_track(credit_row, base_url, favorite_ids),
+        **serialize_track(credit_row, base_url, user_id=current_user.get("id") if current_user else None),
         "artists": artist_shares(credit_row.get("artists", [])),
         "artists_revision": credit_row.get("artists_revision", 0),
         "artist_id": credit_row.get("artist_id"),
@@ -338,15 +338,7 @@ def get_track_metadata_details(track_id: str, current_user: Dict[str, Any], base
     }
 
 
-def prepare_cover_bytes(cover_action: str, cover_base64: Optional[str], cover_url: Optional[str]) -> Tuple[Optional[bytes], Optional[str]]:
-    """
-    Валидирует и подготавливает изображение обложки для записи в файл.
-    Возвращает (cleaned_bytes, mime_type); для действий кроме "replace" — (None, None).
-    """
-    if cover_action != "replace":
-        return None, None
-
-    raw_cover = None
+def _clean_cover_source(cover_base64: Optional[str], raw_cover: Optional[bytes]) -> Tuple[bytes, str]:
     if cover_base64:
         raw_b64 = cover_base64
         if "," in raw_b64:
@@ -355,11 +347,6 @@ def prepare_cover_bytes(cover_action: str, cover_base64: Optional[str], cover_ur
             raw_cover = base64.b64decode(raw_b64)
         except Exception as e:
             raise HTTPException(status_code=400, detail=f"Invalid base64 cover encoding: {e}")
-    elif cover_url:
-        try:
-            raw_cover = fetch_cover_from_url_safe(cover_url)
-        except ValueError as ve:
-            raise HTTPException(status_code=400, detail=str(ve))
 
     if not raw_cover:
         raise HTTPException(status_code=400, detail="cover_action is 'replace' but no valid image data received")
@@ -370,7 +357,41 @@ def prepare_cover_bytes(cover_action: str, cover_base64: Optional[str], cover_ur
         raise HTTPException(status_code=400, detail=f"Invalid image: {ve}")
 
 
-def mutate_track_metadata(track_id: str, payload, current_user: Dict[str, Any], base_url: str = "", target_album_id: Optional[int] = None) -> Dict[str, Any]:
+def _cover_color_from_bytes(cover_bytes: bytes) -> str:
+    """Compute the same dominant cover color used by track mutation."""
+    with io.BytesIO(cover_bytes) as bio:
+        thief = ColorThief(bio)
+        dominant = thief.get_color(quality=1)
+    return "#%02x%02x%02x" % dominant
+
+
+class AlbumCoverCache:
+    """One edit only. Keep the latest successful input and color, retry errors."""
+
+    def __init__(self):
+        self.clean = lru_cache(maxsize=1)(_clean_cover_source)
+        self.color = lru_cache(maxsize=1)(_cover_color_from_bytes)
+
+
+def prepare_cover_bytes(cover_action: str, cover_base64: Optional[str], cover_url: Optional[str],
+                        *, cover_cache: Optional[AlbumCoverCache] = None) -> Tuple[Optional[bytes], Optional[str]]:
+    if cover_action != "replace":
+        return None, None
+    # A URL can change between files. Fetch and check each response before
+    # comparing its bytes. Base64 input is already an immutable source string.
+    raw_cover = None
+    if not cover_base64 and cover_url:
+        try:
+            raw_cover = fetch_cover_from_url_safe(cover_url)
+        except ValueError as ve:
+            raise HTTPException(status_code=400, detail=str(ve))
+    clean = cover_cache.clean if cover_cache else _clean_cover_source
+    return clean(cover_base64, raw_cover)
+
+
+def mutate_track_metadata(track_id: str, payload, current_user: Dict[str, Any], base_url: str = "",
+                          target_album_id: Optional[int] = None, *,
+                          cover_cache: Optional[AlbumCoverCache] = None) -> Dict[str, Any]:
     """
     Executes full safe mutation workflow:
     1. RBAC verification
@@ -435,7 +456,7 @@ def mutate_track_metadata(track_id: str, payload, current_user: Dict[str, Any], 
         changed.update(fs - {"artist", "album_artist"})
     if not changed:
         from serializers import serialize_track
-        return serialize_track(hydrated, base_url, db.get_favorite_track_ids(current_user["id"]))
+        return serialize_track(hydrated, base_url, user_id=current_user["id"])
     # Echoed attribution must never be written into audio tags.
     fs -= {"artist", "album_artist"}
 
@@ -447,6 +468,7 @@ def mutate_track_metadata(track_id: str, payload, current_user: Dict[str, Any], 
         cover_action,
         getattr(payload, "cover_base64", None),
         getattr(payload, "cover_url", None),
+        cover_cache=cover_cache,
     )
 
     # Build MetadataPatch with explicit model_fields_set
@@ -526,11 +548,8 @@ def mutate_track_metadata(track_id: str, payload, current_user: Dict[str, Any], 
                 db.update_track_cover_color(track_id, None)
             elif cover_action == "replace" and cover_bytes:
                 try:
-                    with io.BytesIO(cover_bytes) as bio:
-                        thief = ColorThief(bio)
-                        dom = thief.get_color(quality=1)
-                        hex_col = "#%02x%02x%02x" % dom
-                        db.update_track_cover_color(track_id, hex_col)
+                    color = cover_cache.color if cover_cache else _cover_color_from_bytes
+                    db.update_track_cover_color(track_id, color(cover_bytes))
                 except Exception as e:
                     print(f"[metadata] Warning calculating cover color: {e}")
 

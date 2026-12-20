@@ -1,3 +1,5 @@
+import asyncio
+import logging
 import os
 import sqlite3
 import sys
@@ -8,13 +10,14 @@ from typing import Literal
 from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks, Request, status
 from pydantic import BaseModel, Field, field_validator, model_validator
 from datetime import datetime, timezone, timedelta
-from repositories.wave import record_listening_event
+from repositories.wave import get_taste_revision, record_listening_event
 
 # Ensure brain path is available
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 import db
 from auth import get_current_admin_user, get_current_user
-from user_profile import should_recompute_embedding, update_user_embedding_async
+from routers.playback_events import PlaybackContext
+from user_profile import embedding_needs_refresh, should_recompute_embedding, update_user_embedding_async
 from qdrant_client import QdrantClient
 
 from config import QDRANT_CONNECTION, SERVER_IP
@@ -52,7 +55,7 @@ class WaveFeedbackRequest(BaseModel):
     event_id: str | None = Field(default=None, min_length=1, max_length=128)
     occurred_at: datetime | None = None
     playback_id: str | None = Field(default=None, min_length=1, max_length=128)
-    context: Literal['wave', 'manual', 'unknown'] = 'unknown'
+    context: PlaybackContext = 'unknown'
     client: str | None = Field(default=None, max_length=64)
     wave_search_id: str | None = Field(default=None, min_length=1, max_length=96)
     wave_opening: bool = False
@@ -81,7 +84,72 @@ class WaveFeedbackRequest(BaseModel):
         return self
 
 def get_qdrant_client():
-    return QdrantClient(**QDRANT_CONNECTION)
+    return QdrantClient(**QDRANT_CONNECTION, timeout=5)
+
+
+# Only active background calls share work. A duplicate can request one more
+# attempt if the first one fails. Never wait for a network call under this lock.
+_refresh_lock = Lock()
+_active_refreshes: dict[tuple[int, int], bool] = {}
+
+
+def _refresh_once(user_id, revision):
+    # A queued task can start after another worker saved this exact revision.
+    # A recent vector from an older revision must not suppress a forced like.
+    stored = db.get_user_embedding_metadata(user_id)
+    if (stored and stored["source_revision"] == revision
+            and not embedding_needs_refresh(stored, revision)
+            and db.get_user_embedding(user_id) is not None):
+        return True
+    client = get_qdrant_client()
+    try:
+        return update_user_embedding_async(user_id, client, source_revision=revision)
+    finally:
+        close = getattr(client, "close", None)
+        if callable(close):
+            try:
+                close()
+            except Exception:
+                logging.getLogger(__name__).warning("Failed to close feedback client", exc_info=True)
+
+
+def _refresh_feedback_profile(user_id):
+    revision = get_taste_revision(user_id)
+    key = (user_id, revision)
+    with _refresh_lock:
+        if key in _active_refreshes:
+            _active_refreshes[key] = True
+            return
+        _active_refreshes[key] = False
+
+    # Retain ownership across a retry. A late duplicate either joins this
+    # attempt or starts a new one after removal, never in between.
+    owned = True
+    try:
+        failure = None
+        try:
+            if _refresh_once(user_id, revision):
+                return
+        except Exception as exc:
+            failure = exc
+        with _refresh_lock:
+            if not _active_refreshes[key]:
+                del _active_refreshes[key]
+                owned = False
+        if owned and get_taste_revision(user_id) == revision:
+            _refresh_once(user_id, revision)
+        elif failure is not None:
+            raise failure
+    finally:
+        if owned:
+            with _refresh_lock:
+                del _active_refreshes[key]
+
+
+async def _run_feedback_refresh(user_id):
+    # Keep slow Qdrant work out of the pool used by synchronous feedback routes.
+    await asyncio.to_thread(_refresh_feedback_profile, user_id)
+
 
 @router.put("/feedback")
 @router.post("/feedback")
@@ -137,8 +205,7 @@ def record_wave_feedback(
         user_id, threshold=10, hours=24,
     )
     if needs_recompute:
-        qdrant = get_qdrant_client()
-        background_tasks.add_task(update_user_embedding_async, user_id, qdrant)
+        background_tasks.add_task(_run_feedback_refresh, user_id)
 
     result = {"status": "ok"}
     if feedback.playback_id is not None:

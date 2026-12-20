@@ -1,7 +1,8 @@
 import test_db_path  # noqa: F401
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import numpy as np
 import pytest
@@ -9,7 +10,8 @@ from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 
 import db
-from repositories.wave import get_taste_revision, taste_snapshot
+from repositories import interactions
+from repositories.wave import get_taste_revision, recent_wave_exposure, taste_snapshot
 from routers import user_content, wave
 from services.taste_profile import track_weights
 from user_profile import should_recompute_embedding
@@ -69,10 +71,11 @@ def test_rating_late_exact_retry_keeps_later_server_change(subject):
 
 @pytest.mark.parametrize('history_first', [True, False])
 @pytest.mark.parametrize('outcome', ['finish', 'skip'])
-def test_playback_identity_pairs_exactly_and_keeps_distinct_play(subject, history_first, outcome):
+@pytest.mark.parametrize('context', ['wave', 'genre'])
+def test_playback_identity_pairs_exactly_and_keeps_distinct_play(subject, history_first, outcome, context):
     _, client, user, _, track, other_track = subject
     occurred = datetime.now(timezone.utc) - timedelta(days=45)
-    history = {'playback_id': 'play-1', 'occurred_at': occurred.isoformat(), 'context': 'wave'}
+    history = {'playback_id': 'play-1', 'occurred_at': occurred.isoformat(), 'context': context}
     feedback = {**history, 'event_id': 'play-1', 'track_id': track, 'event_type': outcome,
                 'listen_duration_ms': 99500 if outcome == 'finish' else 500, 'track_duration_ms': 100000}
     history_url = f'/api/tracks/{track}/history'
@@ -82,18 +85,35 @@ def test_playback_identity_pairs_exactly_and_keeps_distinct_play(subject, histor
     for url, payload in calls:
         first = client.put(url, json=payload)
         assert first.status_code == 200
+        assert first.json()['playback_id'] == history['playback_id']
         after_first = get_taste_revision(user)
         assert client.put(url, json=payload).json() == first.json()
         assert get_taste_revision(user) == after_first
     events = taste_snapshot(user)['events']
     assert [e['event_type'] for e in events] == [outcome]
     assert events[0]['ts'] == occurred.isoformat()
+    assert events[0]['context'] == context
+    assert [item['id'] for item in client.get('/api/history/plays').json()['items']] == [track]
     assert list(track_weights(taste_snapshot(user))) == ([track] if outcome == 'finish' else [])
     assert db.get_user_listening_history(user) == ([track] if outcome == 'finish' else [])
     assert client.put(history_url, json={**history, 'playback_id': 'play-2'}).status_code == 200
     assert {e['event_type'] for e in taste_snapshot(user)['events']} == {outcome, 'start'}
     assert client.put(f'/api/tracks/{other_track}/history', json=history).status_code == 409
     assert client.put('/api/wave/feedback', json={**feedback, 'listen_duration_ms': 250}).status_code == 409
+
+
+@pytest.mark.parametrize('context,penalize', [('genre', False), ('manual', False), ('wave', True), ('unknown', True)])
+def test_early_skips_in_a_genre_mix_are_not_wave_rejections(subject, context, penalize):
+    _, client, user, _, track, _ = subject
+    feedback = {'playback_id': 'play', 'event_id': 'play', 'track_id': track, 'event_type': 'skip',
+                'occurred_at': (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat(),
+                'context': context, 'listen_duration_ms': 500, 'track_duration_ms': 100000}
+    if context != 'wave':
+        assert client.put('/api/wave/feedback', json={**feedback, 'wave_search_id': 'search'}).status_code == 422
+    assert client.put('/api/wave/feedback', json=feedback).status_code == 200
+    exposure, skipped = recent_wave_exposure(user)[track]
+    assert exposure == pytest.approx(1, abs=.001)
+    assert skipped is penalize
 
 
 def test_history_order_and_legacy_clients(subject):
@@ -129,6 +149,55 @@ def test_history_pages_keep_replays_and_continue_from_tied_timestamps(subject):
     assert page['items'][0]['history_id'] != last['items'][0]['history_id']
     assert client.get(url, params={'before_id': 1}).status_code == 422
     assert len(client.get('/api/history').json()) == 2
+
+
+def test_history_cursor_keeps_visible_utc_ties_and_late_offline_plays(subject):
+    _, client, user, other_user, track, other_track = subject
+    url = '/api/history/plays'
+    # All three timestamps denote the same instant. Their IDs decide the order.
+    tied = '2025-01-02T03:00:00+03:00'
+    hidden = '2025-01-02 00:00:00'
+    boundary = '2025-01-01T19:00:00-05:00'
+    for played_at in (tied, hidden, boundary):
+        db.add_history(user, track, playback_id=played_at, occurred_at=played_at)
+    first = client.get(url, params={'limit': 1}).json()
+    cursor = first['next_cursor']
+    assert cursor == {'before_time': boundary, 'before_id': first['items'][0]['history_id']}
+    hidden_id = client.get(url, params=cursor).json()['items'][0]['history_id']
+    assert client.put(f'{url}/{hidden_id}', json={'visible': False}).status_code == 200
+
+    # Higher IDs can precede or follow the cursor when a device reconnects.
+    earlier = '2025-01-01T23:59:59.999Z'
+    db.add_history(user, other_track, playback_id='late', occurred_at=earlier)
+    db.add_history(user, track, playback_id='same-time', occurred_at=tied)
+    db.add_history(other_user, track, playback_id='foreign', occurred_at=earlier)
+    last = client.get(url, params=cursor).json()
+    assert [(row['id'], row['played_at']) for row in last['items']] == [(track, tied), (other_track, earlier)]
+    assert last['items'][1]['history_id'] > cursor['before_id']
+    assert last['next_cursor'] is None
+
+
+def test_history_cursor_skips_newer_plays_without_scanning_them(subject):
+    _, _, user, _, track, _ = subject
+    insert = 'INSERT INTO user_history(user_id, track_id, played_at) VALUES (?, ?, ?)'
+    boundary = '2025-01-01 00:00:00'
+    with closing(db.get_connection()) as conn, conn:
+        ids = [conn.execute(insert, (user, track, boundary)).lastrowid for _ in range(7)]
+
+    def page_cost():
+        # Count SQLite VM steps in batches, independent of wall time and EXPLAIN formatting.
+        progress = Mock(return_value=0)
+        conn = db.get_connection()
+        conn.set_progress_handler(progress, 100)
+        with patch.object(interactions, 'get_connection', return_value=conn):
+            rows = interactions.get_history_plays(user, 6, boundary, ids[-1])
+        assert [row['history_id'] for row in rows] == list(reversed(ids[:-1]))
+        return progress.call_count
+
+    shallow = page_cost()
+    with closing(db.get_connection()) as conn, conn:
+        conn.executemany(insert, [(user, track, '2025-01-02 00:00:00')] * 2048)
+    assert page_cost() < 2 * shallow
 
 
 def test_history_hide_and_restore_only_the_selected_play(subject):
