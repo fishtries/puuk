@@ -14,6 +14,8 @@ import LibraryScreen from '../../features/library/LibraryScreen';
 jest.mock('../../features/catalog/HomeScreen', () => 'HomeScreen');
 jest.mock('../../features/search/SearchScreen', () => 'SearchScreen');
 jest.mock('../../features/library/LibraryScreen', () => 'LibraryScreen');
+// Give createNodeMock control of the native view ref used by GestureDetector.
+jest.mock('react-native/Libraries/Components/View/View', () => ({ default: 'View', __esModule: true }));
 jest.mock('../../shared/components/AppHeader', () => ({
   __esModule: true, default: 'AppHeader', APP_HEADER_HEIGHT: 64,
 }));
@@ -37,9 +39,13 @@ jest.mock('react-native-reanimated', () => ({
 }));
 jest.mock('react-native-gesture-handler', () => ({
   Gesture: jest.requireActual('react-native-gesture-handler').Gesture,
-  GestureDetector: ({ children }) => children,
+  GestureDetector: ({ children, gesture }) => gesture.handlerName === 'NativeViewGestureHandler'
+    ? require('react').cloneElement(children, { ref: mockGestureTarget })
+    : children,
 }));
 jest.mock('expo-haptics', () => ({ selectionAsync: async () => {} }));
+
+const mockGestureTarget = React.createRef();
 
 test('cold launch and tab presses keep the header and scene focus in sync', async () => {
   jest.useFakeTimers();
@@ -109,15 +115,25 @@ test('switches live between seamless and floating tabs with and without a mini-p
     await act(async () => jest.advanceTimersByTime(64));
     const home = () => tree.root.findByType(HomeScreen).props;
     const bar = () => tree.root.findByType(BottomTabBar).props;
-    const barStyle = () => {
-      const { state, descriptors } = bar();
-      return StyleSheet.flatten(descriptors[state.routes[state.index].key].options.tabBarStyle);
+    const fadeLayout = () => {
+      const { state, descriptors, insets } = bar();
+      const { options } = descriptors[state.routes[state.index].key];
+      return {
+        bottom: insets.bottom,
+        bar: StyleSheet.flatten(options.tabBarStyle),
+        icon: StyleSheet.flatten(options.tabBarIconStyle),
+        label: StyleSheet.flatten(options.tabBarLabelStyle),
+      };
     };
     const wrapper = () => StyleSheet.flatten(tree.root.findByProps({ testID: 'tab-bar-wrapper' }).props.style);
 
     expect(home()).toMatchObject({ bottomInset: 86, miniPlayerHeight: 0 });
     expect(wrapper()).toMatchObject({ bottom: 0, left: 0, right: 0 });
-    expect(barStyle()).toMatchObject({ height: 86, borderTopWidth: 0, borderTopColor: 'transparent' });
+    const idleLayout = fadeLayout();
+    expect(idleLayout).toMatchObject({
+      bottom: 34,
+      bar: { height: 86, borderTopWidth: 0, borderTopColor: 'transparent' },
+    });
     expect(tree.root.findAllByType('BlurView')).toHaveLength(0);
     const gradient = tree.root.findByType('LinearGradient').props;
     expect(gradient.colors[0]).toBe('rgba(0, 0, 0, 0)');
@@ -154,19 +170,12 @@ test('switches live between seamless and floating tabs with and without a mini-p
 
     await act(async () => { await updateSetting('tabBarStyle', 'fade'); });
     await act(async () => jest.advanceTimersByTime(64));
-    expect(bar().insets.bottom).toBe(6);
-    expect(home()).toMatchObject({ bottomInset: 58, miniPlayerHeight: 98 });
-    const compactIconStyle = StyleSheet.flatten(
-      bar().descriptors[bar().state.routes[bar().state.index].key].options.tabBarIconStyle,
-    );
-    expect(compactIconStyle.marginTop).toBe(0);
+    expect(fadeLayout()).toEqual(idleLayout);
+    expect(home()).toMatchObject({ bottomInset: 86, miniPlayerHeight: 98 });
     expect(tree.root.findAllByType('BlurView')).toHaveLength(0);
     await act(async () => tree.update(app(null)));
     expect(home()).toMatchObject({ bottomInset: 86, miniPlayerHeight: 0 });
-    const regularIconStyle = StyleSheet.flatten(
-      bar().descriptors[bar().state.routes[bar().state.index].key].options.tabBarIconStyle,
-    );
-    expect(regularIconStyle.marginTop).toBe(4);
+    expect(fadeLayout()).toEqual(idleLayout);
   } finally {
     await act(async () => tree?.unmount());
     await updateSetting('tabBarStyle', 'fade');
@@ -195,7 +204,15 @@ test('only an upward pull on native tabs opens a loaded, collapsed player', asyn
   let tree;
   try {
     await updateSetting('tabBarStyle', 'pill');
-    await act(async () => { tree = TestRenderer.create(app(null)); });
+    const nativeHost = { tagName: 'RN:RNSTabsHostIOS' };
+    const safeArea = { tagName: 'RN:View', firstElementChild: nativeHost };
+    await act(async () => {
+      tree = TestRenderer.create(app(null), {
+        createNodeMock: ({ props }) => props.collapsable === false
+          ? { tagName: 'RN:View', firstElementChild: safeArea }
+          : null,
+      });
+    });
     const detector = () => tree.root.findByType(GestureDetector);
     const pan = () => detector().props.gesture;
     const host = detector().findByType('NativeTabsHost');
@@ -206,9 +223,13 @@ test('only an upward pull on native tabs opens a loaded, collapsed player', asyn
 
     await act(async () => tree.update(app(track)));
     expect(detector().findByType('NativeTabsHost')).toBe(host);
+    expect(mockGestureTarget.current).toBe(nativeHost);
+    const [, tabDetector] = tree.root.findAllByType(GestureDetector);
+    const tabs = tabDetector.props.gesture;
+    expect(tabs.config.requireToFail).toContain(pan());
     expect(pan().config).toMatchObject({
       enabled: true, activeOffsetYStart: -6, failOffsetYEnd: 6,
-      failOffsetXStart: -10, failOffsetXEnd: 10, cancelsTouchesInView: false,
+      failOffsetXStart: -10, failOffsetXEnd: 10,
     });
     expect(pan().config.activeOffsetYEnd).toBeUndefined();
     const { onUpdate, onEnd } = pan().handlers;

@@ -32,26 +32,39 @@ import SearchScreen from '../features/search/SearchScreen';
 import LibraryScreen from '../features/library/LibraryScreen';
 import { getSettings, addSettingsListener } from '../shared/storage/settings';
 
+function NativeTabHost({ ref, children }) {
+  const container = React.useRef(null);
+  React.useImperativeHandle(ref, () => {
+    // NativeBottomTabView puts a safe-area wrapper above the UIKit host.
+    // RNGH only associates UIKit recognizers with a Native gesture on the host itself.
+    let view = container.current;
+    while (view && view.tagName !== 'RN:RNSTabsHostIOS') {
+      view = view.firstElementChild;
+    }
+    return view ?? container.current;
+  }, []);
+
+  return <View ref={container} style={styles.layoutRoot} collapsable={false}>{children}</View>;
+}
+
 // One router keeps the selected route and navigation events across style changes.
 function TabNavigator({ native, nativePan, tabBar, safeAreaInsets, ...options }) {
   const { NavigationContent, ...navigationProps } = useNavigationBuilder(TabRouter, options);
-  const nativeGesture = React.useMemo(() => Gesture.Native(), []);
-  const coordinatedPan = React.useMemo(() => {
-    if (!native || !nativePan) return nativePan;
-    return nativePan.simultaneousWithExternalGesture(nativeGesture);
-  }, [native, nativePan, nativeGesture]);
+  const tabGesture = useMemo(
+    () => native && nativePan ? Gesture.Native().requireExternalGestureToFail(nativePan) : null,
+    [native, nativePan],
+  );
   if (native) {
-    // UITabBar lives inside the controller, outside the individual tab scenes.
-    // Keep its recognizer on a stable parent so touches still reach UIKit.
+    // Keep the Reanimated pan on its own view so it receives the whole drag.
     const host = <NativeBottomTabView {...navigationProps} />;
     return (
       <NavigationContent>
         <ThemeProvider value={DarkTheme}>
-          {coordinatedPan ? (
-            <GestureDetector gesture={coordinatedPan}>
+          {tabGesture ? (
+            <GestureDetector gesture={nativePan}>
               <View style={styles.layoutRoot} collapsable={false}>
-                <GestureDetector gesture={nativeGesture}>
-                  {host}
+                <GestureDetector gesture={tabGesture}>
+                  <NativeTabHost>{host}</NativeTabHost>
                 </GestureDetector>
               </View>
             </GestureDetector>
@@ -202,10 +215,9 @@ const MainTabsScreen = React.memo(function MainTabsScreen({
   const insets = useSafeAreaInsets();
   const hasCurrentTrack = Boolean(currentTrack);
   const native = Platform.OS === 'ios' && tabBarStyle === 'pill';
-  const tabInsets = useMemo(() => ({
-    bottom: hasCurrentTrack ? 6 : insets.bottom,
-  }), [hasCurrentTrack, insets.bottom]);
-  const barHeight = FADE_HEIGHT + tabInsets.bottom;
+  // App.js already lifts the whole card above the mini-player.
+  // Keep the fade tabs at the same distance from the card's bottom edge.
+  const barHeight = FADE_HEIGHT + insets.bottom;
   // UIKit chooses the bar geometry. Use an estimate only until its screen reports the inset.
   const [nativeInsets, setNativeInsets] = useState({});
   const placement = hasCurrentTrack ? 'player' : 'idle';
@@ -330,12 +342,11 @@ const MainTabsScreen = React.memo(function MainTabsScreen({
     const enabled = hasCurrentTrack && !isPlayerVisible;
     const pan = Gesture.Pan().enabled(enabled);
     if (native) {
-      // Recognize an early upward pull before the system starts tracking a tab drag.
+      // Yield taps and horizontal drags to UIKit. Only upward pulls take priority.
       pan.hitSlop({ bottom: 0, height: bottomInset })
         .activeOffsetY(-6)
         .failOffsetX([-10, 10])
-        .failOffsetY(6)
-        .cancelsTouchesInView(false);
+        .failOffsetY(6);
     } else {
       pan.activeOffsetY([-8, 8]);
     }
@@ -510,12 +521,7 @@ const MainTabsScreen = React.memo(function MainTabsScreen({
       tabBarBackground: renderTabBarBackground,
       tabBarInactiveTintColor: '#98989F',
       tabBarLabelStyle: styles.tabBarLabelStyle,
-      // The compact bar sits directly above the mini-player. Keep its icon
-      // at the normal baseline instead of carrying the extra spacing used by
-      // the taller, safe-area padded bar.
-      tabBarIconStyle: hasCurrentTrack
-        ? styles.tabBarIconStyleCompact
-        : styles.tabBarIconStyle,
+      tabBarIconStyle: styles.tabBarIconStyle,
     }),
   }), [native, barHeight, accentColor]);
 
@@ -548,7 +554,7 @@ const MainTabsScreen = React.memo(function MainTabsScreen({
       native={native}
       nativePan={experiment === 'no-tab-pan' ? null : tabBarSwipeGesture}
       screenLayout={native ? nativeScene : undefined}
-      safeAreaInsets={tabInsets}
+      safeAreaInsets={insets}
       layout={renderLayout}
       screenListeners={screenListeners}
       tabBar={renderTabBar}
@@ -638,9 +644,6 @@ const styles = StyleSheet.create({
   },
   tabBarIconStyle: {
     marginTop: 4,
-  },
-  tabBarIconStyleCompact: {
-    marginTop: 0,
   },
 });
 
