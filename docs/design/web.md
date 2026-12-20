@@ -18,6 +18,8 @@
 | Состояние воспроизведения | `store/usePlayerStore.ts` |
 | Аудио-движок | `engine/AudioEngine.ts` |
 
+Главный экран прототипа веба использует двухчастную компоновку от 940 CSS-пикселей. Левая область содержит «Мою волну», правая — подборки и недавние треки. Правая область имеет отдельную прокрутку. Анимация Волны использует WebGL-рендерер из iOS Aurora с CSS-фолбэком при отсутствии WebGL или при `prefers-reduced-motion`.
+
 ## Компоненты и стили
 
 Используются React, TypeScript, CSS Modules, Framer Motion, Zustand и TanStack Query. Версии проверять в `app/web/package.json`.
