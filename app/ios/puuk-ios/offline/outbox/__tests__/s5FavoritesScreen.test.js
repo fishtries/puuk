@@ -72,6 +72,7 @@ jest.mock('../..', () => ({
   displayTrack: (track) => ({ id: track.id, title: track.title }),
   FAVORITES_COLLECTION: { kind: 'favorites', collectionId: 'favorites' },
   saveCollection: jest.fn(),
+  watchPlayableFiles: () => ({ close() {} }),
 }));
 
 function activate(session) {
@@ -265,6 +266,7 @@ test('integrated reconnect holds Favorites GET until the PUT completes', async (
   require('../..').getOfflineSession = () => mockActive;
   require('../..').isOfflineSessionCurrent = session => session === mockActive;
   require('../..').readCollection = async () => null;
+  require('../..').readCollectionHeader = async () => null;
   require('../..').subscribeOfflineIndex = listener => {
     mockSessionListeners.add(listener);
     return () => mockSessionListeners.delete(listener);

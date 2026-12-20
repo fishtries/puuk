@@ -2,6 +2,9 @@ import ExpoModulesCore
 import Foundation
 
 public final class PuukBackgroundDownloadsModule: Module {
+  // Directory checks should not delay audio commands or transfer receipts.
+  private static let fileChecks = DispatchQueue(label: "puuk.offline.file-checks", qos: .userInitiated)
+
   public func definition() -> ModuleDefinition {
     Name("PuukBackgroundDownloads")
     Events("change")
@@ -16,6 +19,10 @@ public final class PuukBackgroundDownloadsModule: Module {
     AsyncFunction("prepareStorage") { (promise: Promise) in
       BackgroundTransfers.shared.prepareStorage(promise)
     }
+    AsyncFunction("mediaMismatches") { (paths: [String], bytes: [Int]) throws -> [Int] in
+      let directory = BackgroundTransfers.shared.root.appendingPathComponent("media", isDirectory: true)
+      return try MediaFileCheck.mismatches(in: directory.path, paths: paths, bytes: bytes)
+    }.runOnQueue(Self.fileChecks)
     AsyncFunction("start") { (input: TransferRequest, promise: Promise) in
       BackgroundTransfers.shared.start(input, promise: promise)
     }

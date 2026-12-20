@@ -67,7 +67,7 @@ final class BackgroundTransfers: NSObject, URLSessionDownloadDelegate {
   private var observer: (() -> Void)?
   private var lastProgressSignal = DispatchTime.now()
 
-  private var root: URL {
+  var root: URL {
     files.urls(for: .documentDirectory, in: .userDomainMask)[0]
       .appendingPathComponent("puuk-offline", isDirectory: true)
   }

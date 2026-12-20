@@ -73,6 +73,15 @@ export function createOutboxTransport({ authFetch, timeoutMs = 10000 }) {
             state: body?.detail === DELETED_TRACK_DETAIL ? 'missing' : 'retry',
           };
         }
+        // Older Brain versions reject only the new context. Keep the original
+        // play intact so both halves can be delivered after the server update.
+        if (res.status === 422 && job.body.context === 'genre') {
+          const detail = (await res.json())?.detail;
+          const error = Array.isArray(detail) && detail.length === 1 && detail[0];
+          if (error?.type === 'literal_error' && error.input === 'genre' &&
+              error.loc?.length === 2 && error.loc[0] === 'body' && error.loc[1] === 'context')
+            return { state: 'retry' };
+        }
         if (!res.ok) return { state: 'failed' };
         return {
           state: acknowledged(job, await res.json()) ? 'synced' : 'retry',

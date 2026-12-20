@@ -8,6 +8,7 @@ jest.mock('../../../shared/api/api', () => ({ SERVER_URL: 'https://puuk.app' }))
 jest.mock('../../../offline', () => ({
   excludedDownloads: jest.fn(async () => new Set()),
   FAVORITES_COLLECTION: { kind: 'favorites', collectionId: 'favorites' },
+  LAST_PLAYED_COLLECTION: { kind: 'internal', collectionId: 'last-played' },
   getOfflineSession: () => mockSession,
   isOfflineSessionCurrent: (s) => s === mockSession,
   readCollection: jest.fn(async () => ({ title: 'Private', tracks: [] })),
@@ -17,10 +18,10 @@ jest.mock('../../../offline/collections', () => ({
   collectionProgress: jest.fn(async () => ({ ready: 0, total: 0, tracks: [] })),
 }));
 jest.mock('../../../offline/collections/runtime', () => ({
-  overlayFavorites: (tracks) => tracks,
+  overlayFavorites: jest.fn(tracks => tracks),
 }));
 jest.mock('../../../offline/outbox/runtime', () => ({
-  getRatingOverlay: async () => ({}),
+  getRatingOverlay: jest.fn(async () => []),
 }));
 jest.mock('../../../offline/downloads/runtime', () => ({
   getBackgroundDownloadStatus: () => mockStatus,
@@ -201,4 +202,176 @@ test('one track updates every occurrence, including removal and undo, without re
   expect(readCollection).not.toHaveBeenCalled();
   expect(listSavedCollections).not.toHaveBeenCalled();
   await act(async () => tree.unmount());
+});
+
+describe('playback notifications', () => {
+  const { excludedDownloads, readCollection } = require('../../../offline');
+  const { listSavedCollections, collectionProgress } = require('../../../offline/collections');
+  const { readStorageBudget, readOfflineWaveStatus } = require('../../../offline/availability');
+  const { getRatingOverlay } = require('../../../offline/outbox/runtime');
+  const lastPlayed = { type: 'collection', kind: 'internal', collectionId: 'last-played' };
+  const history = { type: 'outbox-settled', settled: [{ kind: 'history' }, { kind: 'history' }] };
+  const render = jest.fn(() => null);
+  const latest = () => render.mock.lastCall[0];
+  const emit = event => act(async () => { mockListener({ session: mockSession, ...event }); });
+  let tree, ready, excluded;
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    mockSession = { activationId: 'player' };
+    mockStatus = 'available';
+    ready = new Set(['0', 'b']);
+    excluded = new Set();
+    listSavedCollections.mockResolvedValue([{ kind: 'playlist', collectionId: 'trip' }]);
+    readCollection.mockImplementation(async (_, key) => ({
+      tracks: (key.kind === 'favorites' ? [0] : ['0', 'b', 'b']).map(id => ({ id })),
+    }));
+    getRatingOverlay.mockResolvedValue([]);
+    excludedDownloads.mockImplementation(async () => new Set(excluded));
+    collectionProgress.mockImplementation(async (_, ids) => ({
+      tracks: ids.map(trackId => ({ trackId, state: ready.has(trackId) ? 'ready' : 'queued' })),
+    }));
+    readStorageBudget.mockImplementation(async () => ({ usedBytes: 10, readProgressUsedBytes: () => 10 }));
+    readOfflineWaveStatus.mockImplementation(async () => ({ readyMinutes: 4 }));
+  });
+  afterEach(() => act(() => tree.unmount()));
+
+  async function open(includeStorageStatus = false) {
+    await act(async () => {
+      tree = TestRenderer.create(<Probe includeStorageStatus={includeStorageStatus} render={render} />);
+    });
+    jest.clearAllMocks();
+  }
+
+  test.each([false, true])('checks files without reloading or rendering unchanged data (storage %s)', async storage => {
+    await open(storage);
+    await emit(lastPlayed);
+    await emit(history);
+    expect(collectionProgress.mock.calls).toEqual([
+      [mockSession, ['0', 'b']], [mockSession, ['0', 'b']],
+    ]);
+    expect(listSavedCollections).not.toHaveBeenCalled();
+    expect(readCollection).not.toHaveBeenCalled();
+    expect(readStorageBudget).toHaveBeenCalledTimes(storage ? 2 : 0);
+    expect(readOfflineWaveStatus).toHaveBeenCalledTimes(storage ? 2 : 0);
+    expect(render).not.toHaveBeenCalled();
+  });
+
+  test('detects file loss and changed exclusions, including every occurrence and numeric zero', async () => {
+    await open();
+    ready.delete('b');
+    await emit(lastPlayed);
+    const [favorites, playlist] = latest().collections;
+    expect(playlist.progress).toMatchObject({ ready: 1, total: 3 });
+    expect(favorites.tracks[0].id).toBe(0);
+    excluded.add('0');
+    await emit(history);
+    expect(latest().collections.map(c => c.progress.total)).toEqual([0, 2]);
+    excluded.clear();
+    ready.add('b');
+    await emit(history);
+    expect(latest().collections.map(c => c.progress.ready)).toEqual([1, 3]);
+    expect(latest().collections[1].tracks[0].id).toBe('0');
+    expect(readCollection).not.toHaveBeenCalled();
+  });
+
+  test('processes a missing file discovered during verification even if the job still said ready', async () => {
+    await open();
+    collectionProgress.mockImplementationOnce(async (session, ids) => {
+      ready.delete('0');
+      mockListener({ type: 'missing', session, mediaKey: { trackId: 0 } });
+      return { tracks: ids.map(trackId => ({ trackId, state: 'ready' })) };
+    });
+    await emit(history);
+    expect(collectionProgress).toHaveBeenLastCalledWith(mockSession, ['0']);
+    expect(latest().collections.map(c => c.progress.ready)).toEqual([0, 2]);
+    expect(readCollection).not.toHaveBeenCalled();
+  });
+
+  test('detects a rating settled before the outbox could publish the batch', async () => {
+    const { overlayFavorites } = require('../../../offline/collections/runtime');
+    const like = { trackId: 'b', operationId: 'like-b', rating: 'like', state: 'pending', track: { id: 'b' } };
+    getRatingOverlay.mockImplementation(async () => [{ ...like }]);
+    await open();
+    await emit(lastPlayed);
+    expect(readCollection).not.toHaveBeenCalled();
+    getRatingOverlay.mockResolvedValue([{ ...like, state: 'failed' }]);
+    await emit(history);
+    expect(listSavedCollections).toHaveBeenCalledTimes(1);
+    expect(getRatingOverlay).toHaveBeenCalledTimes(2);
+    expect(overlayFavorites).toHaveBeenCalledWith([{ id: 0 }], [{ ...like, state: 'failed' }]);
+  });
+
+  test('does not load ratings without a favorites snapshot', async () => {
+    readCollection.mockResolvedValueOnce(null);
+    await open();
+    await emit(history);
+    expect(getRatingOverlay).not.toHaveBeenCalled();
+    expect(readCollection).not.toHaveBeenCalled();
+    expect(collectionProgress).toHaveBeenCalledWith(mockSession, ['0', 'b']);
+  });
+
+  test('keeps the latest transfer reader and updates storage, wave and download status', async () => {
+    await open(true);
+    readStorageBudget.mockResolvedValueOnce({ usedBytes: 10, readProgressUsedBytes: () => 15 });
+    await emit(history);
+    expect(render).not.toHaveBeenCalled();
+    await emit({ type: 'transfer-progress' });
+    expect(latest().usedBytes).toBe(15);
+    const { collections } = latest();
+    readStorageBudget.mockImplementation(async () => ({ usedBytes: 16 }));
+    await emit(lastPlayed);
+    expect(latest().usedBytes).toBe(16);
+    readOfflineWaveStatus.mockImplementation(async () => ({ readyMinutes: 5 }));
+    await emit(history);
+    expect(latest().wave.readyMinutes).toBe(5);
+    mockStatus = 'unsupported';
+    await emit(lastPlayed);
+    expect(latest().downloadStatus).toBe('unsupported');
+    expect(latest().collections).toBe(collections);
+  });
+
+  test('ignores another profile and reloads ratings, mixed batches and unknown events', async () => {
+    await open();
+    await emit({ ...lastPlayed, session: { activationId: 'other' } });
+    expect(collectionProgress).not.toHaveBeenCalled();
+    expect(listSavedCollections).not.toHaveBeenCalled();
+    for (const event of [
+      { type: 'rating' },
+      { type: 'collection', kind: 'favorites', collectionId: 'favorites' },
+      { ...history, settled: [{ kind: 'history' }, { kind: 'rating' }] },
+      { ...history, settled: [{ kind: 'feedback' }] },
+      { ...history, settled: [{ kind: 'history' }, null] },
+      { ...history, settled: [] },
+      { ...history, session: null },
+      { ...lastPlayed, session: undefined },
+      { ...lastPlayed, collectionId: 'other' },
+      { ...lastPlayed, kind: 'playlist' },
+      { type: 'unknown' },
+    ]) {
+      listSavedCollections.mockClear();
+      await emit(event);
+      expect(listSavedCollections).toHaveBeenCalledWith(mockSession);
+    }
+  });
+
+  test('recovers from a failed check and keeps a queued full refresh during a profile change', async () => {
+    await open();
+    collectionProgress.mockRejectedValueOnce(new Error('storage'));
+    await emit(history);
+    expect(latest()).toBeNull();
+    await emit(lastPlayed);
+    expect(latest().session).toBe(mockSession);
+    expect(listSavedCollections).toHaveBeenCalledTimes(1);
+    let finish;
+    collectionProgress.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    await emit(lastPlayed);
+    mockSession = { activationId: 'next' };
+    await emit(history);
+    expect(latest()).toBeUndefined();
+    await emit(lastPlayed);
+    await act(async () => { finish({ tracks: [] }); });
+    expect(latest().session).toBe(mockSession);
+    expect(listSavedCollections).toHaveBeenCalledTimes(2);
+  });
 });

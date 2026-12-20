@@ -1,3 +1,6 @@
+import React from 'react';
+import TestRenderer, { act } from 'react-test-renderer';
+import useCollectionProgress from '../../features/downloads/useCollectionProgress';
 import { AppState } from 'react-native';
 import { File, Paths } from 'expo-file-system';
 import { getInfoAsync } from 'expo-file-system/legacy';
@@ -6,9 +9,9 @@ import {
   enforceStorageBudget, readStorageBudget, setBudgetCache, updateNativeTransferProgress,
 } from '../budget';
 import { readOfflineWaveStatus, readWaveQueue, saveWaveQueue, selectLocalWaveTracks, startOfflineWave, WAVE_REASON } from '../wave';
-import { listRetentionReasons, reconcileRetention, setRetentionReason } from '../collections';
+import { listRetentionReasons, reconcileRetention, refreshSavedCollection, saveOfflineCollection, setRetentionReason } from '../collections';
 import { setLocalRating } from '../outbox/runtime';
-import { offlineDatabase } from '../storage';
+import { offlineDatabase, offlineFile } from '../storage';
 import { startOfflineArtwork, getOfflineCoverUri } from '../artwork';
 import { startLyricsSync, readSelectedLyrics } from '../lyrics';
 import { parseLyricsResult } from '../lyrics/provider';
@@ -19,6 +22,9 @@ import { saveFavoriteOffline } from '../foreground';
 import { PlaybackCoordinator } from '../../utils/playbackCoordinator';
 import {
   acquirePlayable,
+  captureDesiredVersion,
+  createReadyVersionReader,
+  confirmDesiredVersion,
   excludedDownloads,
   removeDownloadedTrack,
   cleanupUnretainedMedia,
@@ -32,9 +38,14 @@ import {
   publishVerifiedDownload,
   queueDownload,
   readCollection,
+  readCollectionHeader,
+  readCollectionPlayableIds,
   readLyrics,
   readMediaKey,
+  withMediaKeyReader,
   readPlayableIds,
+  refreshPlayableIds,
+  watchPlayableFiles,
   reconcileTransfers,
   reserveTransfer,
   retryMediaCleanup,
@@ -44,13 +55,17 @@ import {
 } from '..';
 import {
   closeOfflineSession,
+  notifyOfflineIndex,
   openOfflineSession,
+  ownerKey,
   persistOfflineActivation,
   revokeOfflineActivation,
+  subscribeOfflineIndex,
 } from '../session';
 
 const mockFiles = new Map();
 let mockNextId = 0;
+let mockMediaMismatches;
 let mockFailMediaCommit = false;
 let mockReopenDatabase;
 let mockDisposeDatabase;
@@ -59,7 +74,7 @@ jest.mock('expo/fetch', () => ({ fetch: jest.fn() }));
 jest.mock('expo', () => ({
   ...jest.requireActual('expo'),
   requireOptionalNativeModule: name => name === 'PuukBackgroundDownloads'
-    ? { prepareStorage: async () => {} }
+    ? { prepareStorage: async () => {}, mediaMismatches: mockMediaMismatches }
     : jest.requireActual('expo').requireOptionalNativeModule(name),
 }));
 
@@ -176,6 +191,13 @@ jest.mock('expo-sqlite', () => ({
         return db.prepare(sql).run(...params);
       },
       execSync: (sql) => db.exec(sql),
+      prepareSync(sql) {
+        const statement = db.prepare(sql);
+        return {
+          executeSync: jest.fn((...params) => ({ getAllSync: () => statement.all(...params) })),
+          finalizeSync: jest.fn(() => statement.close?.()),
+        };
+      },
       getFirstSync: (sql, ...params) => db.prepare(sql).get(...params) || null,
       getAllSync: (sql, ...params) => db.prepare(sql).all(...params),
       runSync(sql, ...params) {
@@ -239,7 +261,10 @@ async function reserve(
   };
 }
 
-afterEach(() => closeOfflineSession());
+afterEach(() => {
+  mockMediaMismatches = undefined;
+  closeOfflineSession();
+});
 afterAll(() => mockDisposeDatabase?.());
 
 test('opens a saved favorite and version-bound lyrics after restoring the same activation', async () => {
@@ -640,16 +665,7 @@ test('a changed desired version does not count an old file as ready and requeues
 });
 
 test('version confirmation fences delayed probes and requeues the ready job', async () => {
-  const {
-    captureDesiredVersion,
-    confirmDesiredVersion,
-    readMediaKey,
-  } = require('..');
-  const { offlineDatabase } = require('../storage');
   const db = await offlineDatabase();
-  await db.execAsync(
-    'CREATE TABLE IF NOT EXISTS retention_reason (owner TEXT, track_id TEXT, kind TEXT, id TEXT, track TEXT, PRIMARY KEY(owner,track_id,kind,id))',
-  );
   const user = { origin: 'https://probe.test', userId: 'probe' };
   const session = await login('probe-version', user);
   const transfer = await reserve(session, 'playlist:probe');
@@ -677,6 +693,214 @@ test('version confirmation fences delayed probes and requeues the ready job', as
     (await listDownloadJobs(session)).find((job) => job.jobId === jobId).state,
   ).toBe('queued');
   lease.release();
+});
+
+test('one file lookup reads the revision and fences a delayed response across A → B → A', async () => {
+  const session = await login('revision', { ...owner, userId: 'revision' });
+  const db = await offlineDatabase();
+  const media = await publishTrack(session, track);
+  await saveOfflineCollection(session, FAVORITES_COLLECTION, { tracks: [track] });
+  await new Promise(resolve => setImmediate(resolve));
+  const prepare = jest.spyOn(db, 'prepareSync');
+  const read = jest.spyOn(db, 'getFirstSync');
+  const reader = createReadyVersionReader();
+  try {
+    const first = await reader.capture(session, Number(track.id));
+    expect(first.media).toEqual(media);
+    expect(read).not.toHaveBeenCalled();
+    const statement = prepare.mock.results[0].value;
+    expect(statement.executeSync).toHaveBeenCalledTimes(1);
+    expect(await readMediaKey(session, track.id)).toEqual(media);
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(read.mock.results[0].value).not.toHaveProperty('track');
+
+    const b = 'b'.repeat(64);
+    expect(await confirmDesiredVersion(session, track.id, first.expected, b)).toBe(true);
+    expect(await reader.capture(session, track.id)).toBeNull();
+    expect(await readMediaKey(session, track.id, version)).toEqual(media);
+    const next = await captureDesiredVersion(session, track.id);
+    expect(await confirmDesiredVersion(session, track.id, next, version)).toBe(true);
+    expect(await confirmDesiredVersion(session, track.id, first.expected, b)).toBe(false);
+    expect(await reader.capture(session, track.id)).toEqual({
+      media, expected: { version, revision: first.expected.revision + 2 },
+    });
+    closeOfflineSession();
+    expect(await reader.capture(session, track.id)).toBeNull();
+    expect(prepare).toHaveBeenCalledTimes(1);
+    expect(statement.executeSync).toHaveBeenCalledTimes(3);
+  } finally {
+    reader.close();
+    read.mockRestore();
+    prepare.mockRestore();
+  }
+});
+
+test('legacy versions respect owner exclusions and still repair files without a desired version', async () => {
+  const session = await login('legacy', { ...owner, userId: 'legacy' });
+  const id = ownerKey(session.owner);
+  const db = await offlineDatabase();
+  const media = await publishTrack(session, track);
+  const reader = createReadyVersionReader();
+  try {
+    db.runSync('DELETE FROM track_version_revision WHERE owner=?', id);
+    db.runSync('INSERT INTO download_exclusion VALUES (?,?,0)', ownerKey({ ...owner, userId: 'other' }), track.id);
+    expect(await reader.capture(session, track.id)).toEqual({ media, expected: { version, revision: 0 } });
+    db.runSync('INSERT INTO download_exclusion VALUES (?,?,0)', id, track.id);
+    expect(await reader.capture(session, track.id)).toBeNull();
+    expect(await readMediaKey(session, track.id, version)).toBeNull();
+    db.runSync('DELETE FROM download_exclusion WHERE owner=?', id);
+    db.runSync('DELETE FROM track_version WHERE owner=?', id);
+    expect(await reader.capture(session, track.id)).toBeNull();
+    expect(await readMediaKey(session, track.id)).toEqual(media);
+    const { path } = db.getFirstSync('SELECT path FROM media WHERE owner=?', id);
+    mockFiles.set(offlineFile(path).uri, 1);
+    expect(await reader.capture(session, track.id)).toBeNull();
+    expect(db.getFirstSync('SELECT path FROM media WHERE owner=?', id)).toBeNull();
+    expect(await listDownloadJobs(session)).toEqual([expect.objectContaining({ state: 'queued' })]);
+  } finally {
+    reader.close();
+  }
+});
+
+test('a failed version read frees the statement and the next track can still be checked', async () => {
+  const session = await login('reader-retry', { ...owner, userId: 'reader-retry' });
+  const db = await offlineDatabase();
+  const media = await publishTrack(session, track);
+  const finalizeSync = jest.fn();
+  const prepare = jest.spyOn(db, 'prepareSync').mockReturnValueOnce({
+    executeSync: () => ({ getAllSync() { throw Error('SQLITE_BUSY'); } }),
+    finalizeSync,
+  });
+  const reader = createReadyVersionReader();
+  try {
+    await expect(reader.capture(session, track.id)).rejects.toThrow('SQLITE_BUSY');
+    expect(finalizeSync).toHaveBeenCalledTimes(1);
+    expect((await reader.capture(session, track.id)).media).toEqual(media);
+    expect(prepare).toHaveBeenCalledTimes(2);
+    reader.close();
+    expect(prepare.mock.results[1].value.finalizeSync).toHaveBeenCalledTimes(1);
+  } finally {
+    reader.close();
+    prepare.mockRestore();
+  }
+});
+
+test('one retention pass reuses the query and checks the latest version, exclusions and file each time', async () => {
+  const session = await login('retention-reader', { ...owner, userId: 'retention-reader' });
+  const db = await offlineDatabase();
+  const media = await publishTrack(session, track);
+  const id = ownerKey(session.owner);
+  const prepare = jest.spyOn(db, 'prepareSync');
+  try {
+    await withMediaKeyReader(async read => {
+      expect(await read(session, track.id)).toEqual(media);
+      db.runSync('UPDATE track_version SET desired_version=? WHERE owner=?', 'b'.repeat(64), id);
+      expect(await read(session, track.id)).toBeNull();
+      expect(await read(session, track.id, version)).toEqual(media);
+      db.runSync('UPDATE track_version SET desired_version=? WHERE owner=?', version, id);
+      db.runSync('INSERT INTO download_exclusion VALUES (?,?,0)', id, track.id);
+      expect(await read(session, track.id)).toBeNull();
+      expect(await read(session, track.id, version)).toBeNull();
+      db.runSync('DELETE FROM download_exclusion WHERE owner=?', id);
+      expect(await read(session, track.id)).toEqual(media);
+      const { path } = db.getFirstSync('SELECT path FROM media WHERE owner=?', id);
+      mockFiles.delete(offlineFile(path).uri);
+      expect(await read(session, track.id)).toBeNull();
+    });
+    expect(prepare).toHaveBeenCalledTimes(1);
+    const statement = prepare.mock.results[0].value;
+    expect(statement.executeSync).toHaveBeenCalledTimes(5);
+    expect(statement.finalizeSync).toHaveBeenCalledTimes(1);
+    expect(await listDownloadJobs(session)).toEqual([expect.objectContaining({ state: 'queued' })]);
+  } finally {
+    prepare.mockRestore();
+  }
+});
+
+test('retention closes its reader on failure and never prepares for a closed session', async () => {
+  const session = await login('retention-failure', { ...owner, userId: 'retention-failure' });
+  const db = await offlineDatabase();
+  const prepare = jest.spyOn(db, 'prepareSync');
+  try {
+    await expect(withMediaKeyReader(async read => {
+      expect(await read(session, track.id)).toBeNull();
+      throw Error('scheduler failed');
+    })).rejects.toThrow('scheduler failed');
+    expect(prepare.mock.results[0].value.finalizeSync).toHaveBeenCalledTimes(1);
+    closeOfflineSession();
+    expect(await withMediaKeyReader(read => read(session, track.id))).toBeNull();
+    expect(prepare).toHaveBeenCalledTimes(1);
+  } finally {
+    prepare.mockRestore();
+  }
+});
+
+test('collection refresh reads only the header and refuses to replace a damaged snapshot', async () => {
+  const session = await login('header', { ...owner, userId: 'header' });
+  const db = await offlineDatabase();
+  const key = { kind: 'playlist', collectionId: 7 };
+  expect(await readCollectionHeader(session, key)).toBeNull();
+  await publishTrack(session, track);
+  await saveOfflineCollection(session, key, { title: 'First', tracks: [track, track] });
+  const before = await readCollection(session, key);
+  expect(await readCollectionHeader(session, key)).toEqual({ title: 'First', updatedAt: before.updatedAt });
+  expect(await refreshSavedCollection(session, key, { title: 'Second', tracks: [track] })).toBe(true);
+  const after = await readCollectionHeader(session, key);
+  expect(after.title).toBe('Second');
+  expect(after.updatedAt).toBeGreaterThan(before.updatedAt);
+  db.runSync("UPDATE collection SET tracks='[{' WHERE owner=?", ownerKey(session.owner));
+  await expect(refreshSavedCollection(session, key, { tracks: [] })).rejects.toThrow(SyntaxError);
+  expect(db.getFirstSync('SELECT tracks FROM collection WHERE owner=?', ownerKey(session.owner)).tracks).toBe('[{');
+});
+
+test('refresh keeps a newer playlist and applies late local likes to the fresh favorites snapshot', async () => {
+  const { startCollectionSync } = require('../collections/runtime');
+  const collections = require('../collections');
+  const session = await login('refresh', { ...owner, userId: 'refresh' });
+  const playlist = { kind: 'playlist', collectionId: 'shared' };
+  const liked = { id: 'later', title: 'Added while syncing' };
+  await saveOfflineCollection(session, FAVORITES_COLLECTION, { title: 'Library', tracks: [] });
+  await saveOfflineCollection(session, playlist, { title: 'Old', tracks: [] });
+  const updates = [];
+  const stopEvents = subscribeOfflineIndex(event => {
+    if (event.type === 'collection' && event.kind === 'favorites') updates.push(event.snapshotChanged);
+  });
+  const ratings = jest.spyOn(require('../outbox/runtime'), 'getRatingOverlay')
+    .mockResolvedValueOnce([])
+    .mockResolvedValue([{ trackId: liked.id, track: liked, rating: 'like', state: 'pending' }]);
+  const fetch = jest.spyOn(require('../../shared/api/api'), 'authFetch').mockImplementation(async path => {
+    if (path === '/api/favorites') return { ok: true, json: async () => [track, track] };
+    if (path === '/api/playlists/shared') {
+      await saveOfflineCollection(session, playlist, { title: 'Newer', tracks: [] });
+      return { ok: true, json: async () => ({ playlist: { name: 'Stale' }, tracks: [track] }) };
+    }
+    return { ok: false };
+  });
+  const reconcileRetentionOriginal = collections.reconcileRetention;
+  let finished;
+  const done = new Promise(resolve => { finished = resolve; });
+  const reconcile = jest.spyOn(collections, 'reconcileRetention').mockImplementationOnce(current => {
+    const result = reconcileRetentionOriginal(current);
+    finished(result);
+    return result;
+  });
+  const stop = startCollectionSync();
+  try {
+    await done;
+    expect(reconcile).toHaveBeenCalledTimes(1);
+    expect(updates).toEqual([true, false]);
+    expect(await readCollection(session, playlist)).toMatchObject({ title: 'Newer', tracks: [] });
+    const snapshot = await readCollection(session, FAVORITES_COLLECTION);
+    expect(snapshot.title).toBe('Library');
+    expect(snapshot.tracks.map(item => item.id)).toEqual([track.id, track.id]);
+    expect(await listRetentionReasons(session, liked.id)).toEqual([FAVORITES_COLLECTION]);
+  } finally {
+    stop();
+    stopEvents();
+    reconcile.mockRestore();
+    fetch.mockRestore();
+    ratings.mockRestore();
+  }
 });
 
 test('deferred cleanup retries when the player releases its lease', async () => {
@@ -1137,6 +1361,350 @@ test('collection readiness batches repeated ids and read-only checks leave clean
   }
 });
 
+// Exercise the real hook, index and reentrant missing notification together.
+async function renderProgress(session, tracks) {
+  const key = { kind: 'playlist', collectionId: 'progress-view' };
+  let progress, renderer;
+  const commits = [];
+  function Probe() {
+    progress = useCollectionProgress(session, key, tracks, true);
+    React.useLayoutEffect(() => {
+      if (progress) commits.push(progress.readyIds);
+    });
+    return null;
+  }
+  await act(async () => { renderer = TestRenderer.create(<Probe />); });
+  return {
+    current: () => progress,
+    commits,
+    close: () => act(async () => renderer.unmount()),
+  };
+}
+
+test.each(['deleted', 'truncated'])('progress detects a %s file when another track finishes', async loss => {
+  const session = await login(loss, { ...owner, userId: loss });
+  const a = { id: 'a' }, b = { id: 'b' }, c = { id: 0 };
+  await publishTrack(session, a);
+  await publishTrack(session, b);
+  const file = await acquirePlayable(session, a.id);
+  file.release();
+  const view = await renderProgress(session, [a, { track_id: 'a' }, b, c, { id: '0' }]);
+  try {
+    const original = view.current();
+    expect(original).toMatchObject({ ready: 3, total: 5, readyIds: new Set(['a', 'b']) });
+    if (loss === 'deleted') mockFiles.delete(file.uri);
+    else mockFiles.set(file.uri, 100);
+    await act(async () => { await publishTrack(session, c); });
+    expect(original.readyIds).toEqual(new Set(['a', 'b']));
+    expect(view.current()).toMatchObject({ ready: 3, total: 5, readyIds: new Set(['0', 'b']) });
+    const db = await offlineDatabase();
+    expect(db.getFirstSync(
+      "SELECT state, schedule_state FROM job WHERE activation_id=? AND track_id='a'", session.activationId,
+    )).toEqual({ state: 'queued', schedule_state: 'queued' });
+    await act(async () => { await publishTrack(session, a); });
+    expect(view.current()).toMatchObject({ ready: 5, readyIds: new Set(['0', 'b', 'a']) });
+  } finally {
+    await view.close();
+  }
+});
+
+test('refresh also picks up a changed target version and a restore by another collection', async () => {
+  const session = await login('silent', { ...owner, userId: 'silent' });
+  const other = { id: 'other' };
+  await publishTrack(session, track);
+  await publishTrack(session, other);
+  const view = await renderProgress(session, [track, other, { id: 'next' }]);
+  try {
+    expect(view.current().ready).toBe(2);
+    jest.useFakeTimers({ doNotFake: ['setImmediate'] });
+    await act(async () => { await removeDownloadedTrack(session, other.id); });
+    expect(view.current().readyIds).toEqual(new Set([track.id]));
+    await act(async () => {
+      await reserve(session, 'wave:reserve', 'b'.repeat(64));
+      await saveOfflineCollection(session, { kind: 'playlist', collectionId: 'other' },
+        { tracks: [other], title: 'Other' }, { includeExcluded: true });
+      await publishTrack(session, { id: 'next' });
+    });
+    expect(view.current().readyIds).toEqual(new Set(['other', 'next']));
+  } finally {
+    jest.useRealTimers();
+    await view.close();
+  }
+});
+
+test('concurrent publication and removal never report a fully downloaded playlist', async () => {
+  const session = await login('exchange', { ...owner, userId: 'exchange' });
+  const a = { id: 'a' }, b = { id: 'b' };
+  await publishTrack(session, a);
+  const view = await renderProgress(session, [a, b]);
+  jest.useFakeTimers({ doNotFake: ['setImmediate', 'performance'] });
+  try {
+    const transfer = await reserveSized(session, b, 512);
+    mockFiles.set(transfer.stagingUri, 512);
+    mockMediaMismatches = jest.fn(async () => {
+      await new Promise(resolve => setTimeout(resolve, 1));
+      return [];
+    });
+    await act(async () => {
+      await Promise.all([
+        publishVerifiedDownload(session, {
+          ...transfer,
+          receipt: { status: 200, stagingPath: transfer.stagingPath, bytes: 512, sha256: version },
+        }),
+        removeDownloadedTrack(session, a.id),
+      ]);
+    });
+    await act(async () => { await jest.advanceTimersByTimeAsync(10); });
+    expect(view.commits).toEqual([new Set(['a']), new Set(['b'])]);
+  } finally {
+    jest.useRealTimers();
+    await view.close();
+  }
+});
+
+test.each([false, true])('a burst reads each ID once and retries a failed merged query (failure %s)', async fail => {
+  const session = await login('burst', { ...owner, userId: 'burst-' + fail });
+  const tracks = [{ id: 'a' }, { id: 'b' }];
+  const view = await renderProgress(session, tracks);
+  const db = await offlineDatabase();
+  const reads = jest.spyOn(db, 'getAllSync');
+  try {
+    if (fail) reads.mockImplementationOnce(() => { throw new Error('temporary read error'); });
+    await act(async () => {
+      for (const trackId of ['a', 'b', 'a', 'b']) {
+        notifyOfflineIndex({ session, type: 'published', mediaKey: { trackId } });
+      }
+    });
+    const queries = reads.mock.calls.filter(([sql]) => sql.includes('FROM media m'));
+    expect(queries.map(args => args.slice(2))).toEqual(fail ? [['a', 'b'], ['a', 'b']] : [['a', 'b']]);
+    expect(view.commits).toEqual([new Set()]);
+  } finally {
+    reads.mockRestore();
+    await view.close();
+  }
+});
+
+test('closing the watcher during SQLite open cancels verification and cleanup', async () => {
+  const session = await login('closed-view', { ...owner, userId: 'closed-view' });
+  const other = { id: 'other' };
+  await publishTrack(session, track);
+  await publishTrack(session, other);
+  const old = await acquirePlayable(session, other.id);
+  old.release();
+  mockFiles.delete(old.uri);
+  const ids = [track.id, other.id];
+  const files = watchPlayableFiles(session, new Set(ids));
+  const pending = readPlayableIds(session, ids, files);
+  files.close();
+  expect(await pending).toEqual(new Set());
+  expect(files.rows.size).toBe(0);
+  const db = await offlineDatabase();
+  expect(db.getFirstSync(
+    'SELECT state FROM job WHERE activation_id=? AND track_id=?', session.activationId, other.id,
+  )).toEqual({ state: 'ready' });
+});
+
+test('large collections recheck silent version changes and real losses in the same batch', async () => {
+  const session = await login('view-change', { ...owner, userId: 'view-change' });
+  const other = { id: 'other' };
+  await publishTrack(session, track);
+  await publishTrack(session, other);
+  const old = await acquirePlayable(session, other.id);
+  old.release();
+  const ids = [track.id, other.id, ...Array.from({ length: 30 }, (_, i) => String(i + 100))];
+  mockMediaMismatches = jest.fn(async paths => {
+    mockFiles.delete(old.uri);
+    await reserve(session, 'wave:reserve', 'b'.repeat(64));
+    return paths.flatMap((path, i) => offlineFile(path).uri === old.uri ? [i] : []);
+  });
+  expect(await readCollectionPlayableIds(session, ids)).toEqual(new Set());
+  expect(mockMediaMismatches).toHaveBeenCalledTimes(1);
+  const db = await offlineDatabase();
+  expect(db.getFirstSync(
+    'SELECT state FROM job WHERE activation_id=? AND track_id=?', session.activationId, other.id,
+  )).toEqual({ state: 'queued' });
+});
+
+test('a failed or invalid native library batch falls back to verified Expo files', async () => {
+  const session = await login('read-failed', { ...owner, userId: 'read-failed' });
+  await publishTrack(session, track);
+  const ids = Array.from({ length: 32 }, (_, i) => String(i));
+  mockMediaMismatches = jest.fn().mockRejectedValueOnce(new Error('io')).mockResolvedValueOnce(['bad']);
+  expect(await readCollectionPlayableIds(session, ids)).toEqual(new Set([track.id]));
+  const lease = await acquirePlayable(session, track.id);
+  lease.release();
+  mockFiles.set(lease.uri, 1);
+  expect(await readCollectionPlayableIds(session, ids)).toEqual(new Set());
+  expect(mockMediaMismatches).toHaveBeenCalledTimes(2);
+});
+
+test('native recheck uses bounded batches and reads SQLite only for supplied and suspect IDs', async () => {
+  const session = await login('batches', { ...owner, userId: 'batches' });
+  const ids = Array.from({ length: 301 }, (_, i) => String(i));
+  const files = watchPlayableFiles(session, new Set(ids));
+  const db = await offlineDatabase();
+  const key = JSON.stringify([session.owner.origin, session.owner.userId]);
+  const reads = jest.spyOn(db, 'getAllSync');
+  try {
+    for (const id of ids) {
+      const path = 'media/abc-' + id + '.mp3';
+      db.runSync('INSERT INTO media VALUES (?,?,?,?,?,?,?,?)',
+        key, id, version, path, 512, 'audio/mpeg', null, 1);
+      mockFiles.set(offlineFile(path).uri, 512);
+    }
+    mockMediaMismatches = jest.fn(async (paths, bytes) => {
+      return paths.flatMap((path, i) => mockFiles.get(offlineFile(path).uri) === bytes[i] ? [] : [i]);
+    });
+    const before = await readPlayableIds(session, ids.slice(1), files);
+    expect(before.size).toBe(300);
+    expect(mockMediaMismatches.mock.calls.map(([paths]) => paths.length)).toEqual([256, 44]);
+    expect(reads.mock.calls.filter(([sql]) => sql.includes('FROM media m'))).toHaveLength(2);
+    reads.mockClear();
+    mockMediaMismatches.mockClear();
+    mockFiles.delete(offlineFile('media/abc-260.mp3').uri);
+    const next = await refreshPlayableIds(session, before, [0, '0', null], files);
+    expect(mockMediaMismatches.mock.calls.map(([paths, bytes]) => [paths.length, bytes.length]))
+      .toEqual([[256, 256], [44, 44]]);
+    const media = reads.mock.calls.filter(([sql]) => sql.includes('FROM media m'));
+    expect(media.map(([, , ...batch]) => batch)).toEqual([['0', '260']]);
+    expect(next.changedIds).toEqual(new Set(['0', '260']));
+    expect(next.readyIds).toEqual(new Set(ids.filter(id => id !== '260')));
+    expect(before.has('260')).toBe(true);
+    expect(before.has('0')).toBe(false);
+  } finally {
+    files.close();
+    reads.mockRestore();
+  }
+});
+
+test('a native batch of new files leaves a concurrent exclusion queued for the hook', async () => {
+  const session = await login('new-files', { ...owner, userId: 'new-files' });
+  const fresh = Array.from({ length: 32 }, (_, i) => ({ id: String(i) }));
+  const old = { id: 'old' };
+  await publishTrack(session, old);
+  mockMediaMismatches = jest.fn(async () => []);
+  const view = await renderProgress(session, [old, ...fresh]);
+  jest.useFakeTimers({ doNotFake: ['setImmediate', 'performance'] });
+  try {
+    expect(view.current().ready).toBe(1);
+    const db = await offlineDatabase();
+    const key = JSON.stringify([session.owner.origin, session.owner.userId]);
+    mockMediaMismatches.mockImplementation(async paths => {
+      if (paths.length === fresh.length) {
+        mockMediaMismatches.mockResolvedValue([]);
+        await removeDownloadedTrack(session, old.id);
+      }
+      return [];
+    });
+    await act(async () => {
+      for (const { id } of fresh) {
+        const path = 'media/def-' + id + '.mp3';
+        db.runSync('INSERT INTO media VALUES (?,?,?,?,?,?,?,?)',
+          key, id, version, path, 512, 'audio/mpeg', null, 1);
+        mockFiles.set(offlineFile(path).uri, 512);
+        notifyOfflineIndex({ session, type: 'published', mediaKey: { trackId: id } });
+      }
+    });
+    expect(view.commits).toEqual([new Set([old.id]), new Set(fresh.map(item => item.id))]);
+  } finally {
+    jest.useRealTimers();
+    await view.close();
+  }
+});
+
+test('closing a large view during native verification skips its missing-file cleanup', async () => {
+  const session = await login('close-batch', { ...owner, userId: 'close-batch' });
+  await publishTrack(session, track);
+  const ids = [track.id, ...Array.from({ length: 31 }, (_, i) => 'other-' + i)];
+  const files = watchPlayableFiles(session, new Set(ids));
+  mockMediaMismatches = jest.fn(async paths => {
+    mockFiles.delete(offlineFile(paths[0]).uri);
+    files.close();
+    return [0];
+  });
+  try {
+    expect(await readPlayableIds(session, ids, files)).toEqual(new Set());
+    expect(mockMediaMismatches).toHaveBeenCalledTimes(1);
+    expect(files.rows.size).toBe(0);
+    const db = await offlineDatabase();
+    expect(db.getFirstSync(
+      'SELECT state FROM job WHERE activation_id=? AND track_id=?', session.activationId, track.id,
+    )).toEqual({ state: 'ready' });
+  } finally {
+    files.close();
+  }
+});
+
+test.each(['rejected', 'malformed'])('a %s native check still verifies retained files via Expo', async reason => {
+  const session = await login(reason, { ...owner, userId: reason });
+  const files = watchPlayableFiles(session, new Set([track.id, 'other']));
+  try {
+    await publishTrack(session, track);
+    const before = await readPlayableIds(session, [track.id], files);
+    const lease = await acquirePlayable(session, track.id);
+    lease.release();
+    mockFiles.set(lease.uri, 3);
+    mockMediaMismatches = jest.fn(async () => {
+      if (reason === 'rejected') throw new Error('unavailable');
+      return [-1];
+    });
+    const result = await refreshPlayableIds(session, before, ['other'], files);
+    expect(mockMediaMismatches).toHaveBeenCalledTimes(1);
+    expect(result.readyIds.size).toBe(0);
+    expect(await readMediaKey(session, track.id)).toBeNull();
+  } finally {
+    files.close();
+  }
+});
+
+test('a stale native mismatch cannot remove a replacement published during the check', async () => {
+  const session = await login('replaced', { ...owner, userId: 'replaced' });
+  const files = watchPlayableFiles(session, new Set([track.id, 'other']));
+  try {
+    await publishTrack(session, track);
+    const before = await readPlayableIds(session, [track.id], files);
+    const old = await acquirePlayable(session, track.id);
+    old.release();
+    let finish;
+    mockMediaMismatches = () => new Promise(resolve => { finish = resolve; });
+    const pending = refreshPlayableIds(session, before, ['other'], files);
+    mockFiles.delete(old.uri);
+    await publishTrack(session, track);
+    finish([0]);
+    const result = await pending;
+    expect(result.readyIds).toEqual(new Set([track.id]));
+    const updated = await acquirePlayable(session, track.id);
+    expect(updated.uri).not.toBe(old.uri);
+    updated.release();
+  } finally {
+    files.close();
+  }
+});
+
+test('closing the session during an incremental SQLite read never returns the old ready IDs', async () => {
+  const session = await login('switched', { ...owner, userId: 'switched' });
+  const files = watchPlayableFiles(session, new Set(['a', 'b']));
+  const db = await offlineDatabase();
+  const original = db.getAllSync.bind(db);
+  const reads = jest.spyOn(db, 'getAllSync');
+  try {
+    await publishTrack(session, { id: 'a' });
+    await publishTrack(session, { id: 'b' });
+    const before = await readPlayableIds(session, ['a', 'b'], files);
+    reads.mockImplementation((sql, ...args) => {
+      const rows = original(sql, ...args);
+      if (sql.includes('FROM media m')) closeOfflineSession();
+      return rows;
+    });
+    const result = await refreshPlayableIds(session, before, ['b'], files);
+    expect(result.readyIds.size).toBe(0);
+    expect(before).toEqual(new Set(['a', 'b']));
+  } finally {
+    reads.mockRestore();
+    files.close();
+  }
+});
+
 test('Wave cold restore reopens SQLite, retains exact queue position and excludes S4 pending dislike and recent repeats', async () => {
   const session = await login('wave-cold', { origin: 'https://wave.test', userId: '11' });
   const played = { id: 'past', title: 'Past', duration: 102 };
@@ -1446,4 +2014,59 @@ test('genre projection survives database reopen and remains isolated by account'
 
   const sessionB = await login('genre-owner-B', { ...ownerA, userId: 'B' });
   expect(await localGenreCatalog(sessionB, () => {})).toMatchObject({ version: '', families: [], styles: [], memberships: {} });
+});
+
+test('media scans preserve cursor ties, access and exact unknown lyrics semantics', async () => {
+  const { startMediaSync } = require('../mediaSync');
+  const network = require('../../utils/networkPolicy');
+  const user = { origin: 'https://scan.test', userId: 'scan' };
+  const session = await login('scan', user);
+  const db = await offlineDatabase();
+  const me = ownerKey(user);
+  const other = ownerKey({ ...user, userId: 'other' });
+  let path = 0;
+  const add = (owner, id, key = version, time = 3) => {
+    db.runSync('INSERT INTO media VALUES (?,?,?,?,?,?,?,?)',
+      owner, id, key, `media/scan-${++path}.mp3`, 5, 'audio/mpeg', null, time);
+    db.runSync('INSERT OR REPLACE INTO track_version VALUES (?,?,?)', owner, id, key);
+  };
+  const ids = Array.from({ length: 28 }, (_, i) => String(i).padStart(2, '0')).reverse();
+  db.withTransactionSync(() => {
+    for (const id of ids) add(me, id);
+    add(me, 'new', version, Number.MAX_SAFE_INTEGER - 1);
+    add(me, 'beyond', version, Number.MAX_SAFE_INTEGER);
+    add(other, 'foreign');
+    add(me, 'removed');
+    db.runSync('INSERT INTO download_exclusion VALUES (?,?,?)', me, 'removed', 0);
+    add(me, 'stale');
+    db.runSync('UPDATE track_version SET desired_version=? WHERE owner=? AND track_id=?',
+      'b'.repeat(64), me, 'stale');
+    for (const [id, result] of [
+      ['01', '{"state":"ready"}'], ['02', '{"state":"absent"}'], ['03', '{"state":"unknown"}'],
+      ['04', '{"state":'], ['05', '{"state":null}'], ['06', '{}'], ['07', '[]'], ['08', '{"state":1}'],
+    ]) db.runSync('INSERT INTO lyrics VALUES (?,?,?,?)', me, id, version, result);
+    db.runSync('INSERT INTO lyrics VALUES (?,?,?,?)', other, '09', version, '{"state":"ready"}');
+    db.runSync('INSERT INTO lyrics VALUES (?,?,?,?)', me, '10', 'b'.repeat(64), '{"state":"ready"}');
+  });
+  const get = jest.spyOn(network, 'getCurrentNetworkPolicy').mockReturnValue({ isConnected: true });
+  const scan = async lyrics => {
+    const found = [];
+    const stop = startMediaSync(async (s, key) => {
+      found.push([s, key.owner, key.trackId, key.contentVersion]);
+    }, { lyrics });
+    try { await new Promise(resolve => setImmediate(resolve)); } finally { stop(); }
+    return found;
+  };
+  const expected = ids => ids.map(id => [session, user, id, version]);
+  try {
+    expect(await scan(false)).toEqual(expected(['new', ...ids]));
+    expect(await scan(true)).toEqual(expected(['new', ...ids.filter(id =>
+      !['01', '02', '05', '06', '07', '08'].includes(id))]));
+    db.runSync('UPDATE activation SET activation_id=?', 'different');
+    expect(await scan(false)).toEqual([]);
+    expect(await scan(true)).toEqual([]);
+  } finally {
+    get.mockRestore();
+    db.runSync('UPDATE activation SET activation_id=?', session.activationId);
+  }
 });

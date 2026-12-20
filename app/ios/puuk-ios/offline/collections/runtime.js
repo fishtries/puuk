@@ -5,6 +5,7 @@ import {
   getOfflineSession,
   isOfflineSessionCurrent,
   readCollection,
+  readCollectionHeader,
   FAVORITES_COLLECTION,
   subscribeOfflineIndex,
 } from '..';
@@ -73,7 +74,7 @@ export function startCollectionSync() {
           ];
           for (const key of keys) {
             if (stopped || !isOfflineSessionCurrent(session)) break;
-            const before = await readCollection(session, key);
+            const before = await readCollectionHeader(session, key);
             const guard =
               key === FAVORITES_COLLECTION
                 ? captureFavoritesSnapshotGuard(session)
@@ -108,10 +109,7 @@ export function startCollectionSync() {
                     data?.playlist?.name ||
                     before?.title ||
                     '',
-                  tracks:
-                    key === FAVORITES_COLLECTION
-                      ? overlayFavorites(tracks, overlay)
-                      : tracks,
+                  tracks: overlay.length ? overlayFavorites(tracks, overlay) : tracks,
                 },
                 {
                   snapshotTracks: tracks,
@@ -132,15 +130,16 @@ export function startCollectionSync() {
         const snapshot = await readCollection(session, FAVORITES_COLLECTION);
         const overlay = await getRatingOverlay(session);
         if (isOfflineSessionCurrent(session)) {
+          const tracks = snapshot?.tracks || [];
           await saveOfflineCollection(
             session,
             FAVORITES_COLLECTION,
             {
               title: snapshot?.title || '',
-              tracks: overlayFavorites(snapshot?.tracks || [], overlay),
+              tracks: overlay.length ? overlayFavorites(tracks, overlay) : tracks,
             },
             {
-              snapshotTracks: snapshot?.tracks || [],
+              snapshotTracks: tracks,
               expectedUpdatedAt: snapshot?.updatedAt ?? null,
               guard,
             },

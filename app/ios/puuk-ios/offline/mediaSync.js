@@ -136,14 +136,20 @@ export function createMediaSync({ getSession, isCurrent, listUnknown, refresh, s
 async function listPublished(session, after, limit, lyrics) {
   const db = await offlineDatabase();
   if (!isOfflineSessionCurrent(session)) return [];
+  // Keep the first cursor's upper bound on every page. Only this scan
+  // should use media_recent, never the point lookups for playback.
   const rows = await db.getAllAsync(
     `SELECT m.track_id, m.version, m.verified_at FROM media m
      JOIN track_version v ON v.owner=m.owner AND v.track_id=m.track_id AND v.desired_version=m.version
      JOIN activation a ON a.singleton=1 AND a.owner=m.owner AND a.activation_id=?
-     ${lyrics ? 'LEFT JOIN lyrics l ON l.owner=m.owner AND l.track_id=m.track_id AND l.version=m.version' : ''}
      WHERE m.owner=? AND (m.verified_at, m.track_id) < (?, ?)
+       AND m.verified_at < ${Number.MAX_SAFE_INTEGER}
        AND NOT EXISTS (SELECT 1 FROM download_exclusion e WHERE e.owner=m.owner AND e.track_id=m.track_id)
-       ${lyrics ? `AND (l.result IS NULL OR CASE WHEN json_valid(l.result) THEN json_extract(l.result, '$.state') = 'unknown' ELSE 1 END)` : ''}
+       ${lyrics ? `AND NOT EXISTS (
+         SELECT 1 FROM lyrics l
+         WHERE l.owner=m.owner AND l.track_id=m.track_id AND l.version=m.version
+           AND CASE WHEN json_valid(l.result) THEN json_extract(l.result, '$.state') IS NOT 'unknown' ELSE 0 END
+       )` : ''}
      ORDER BY m.verified_at DESC, m.track_id DESC LIMIT ?`,
     session.activationId, ownerKey(session.owner), after?.time ?? Number.MAX_SAFE_INTEGER, after?.id ?? '', limit,
   );

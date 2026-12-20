@@ -1,13 +1,14 @@
 import { nextCollectionRevision } from '../collectionRevision';
+import { notePlayableChange } from '../playableFiles';
 import { measureTabTraceSync } from '../../shared/diagnostics/tabTrace';
 import { getTrackId } from '../../shared/domain/trackAdapter';
 import {
   displayTrack,
   excludedDownloads,
   isOfflineSessionCurrent,
-  readCollection,
-  readMediaKey,
-  readPlayableIds,
+  readCollectionHeader,
+  withMediaKeyReader,
+  readCollectionPlayableIds,
   readDownloadStates,
   cancellableDownloadJobId,
   cleanupUnretainedMedia,
@@ -15,6 +16,7 @@ import {
 } from '..';
 import { ownerKey, notifyOfflineIndex } from '../session';
 import { offlineDatabase } from '../storage';
+import { retainedCollections } from '../schema';
 import {
   batchBackgroundDownloads,
   enqueueBackgroundDownload,
@@ -29,21 +31,11 @@ const serial = (work) => {
   return result;
 };
 const identity = (key) => [String(key.kind), String(key.collectionId)];
-function initialize(db) {
-  db.execSync(`CREATE TABLE IF NOT EXISTS retention_reason (
-    owner TEXT NOT NULL, track_id TEXT NOT NULL, kind TEXT NOT NULL, id TEXT NOT NULL,
-    track TEXT, PRIMARY KEY(owner, track_id, kind, id)
-  );
-  CREATE TABLE IF NOT EXISTS saved_collection (
-    owner TEXT NOT NULL, kind TEXT NOT NULL, id TEXT NOT NULL,
-    PRIMARY KEY(owner, kind, id)
-  );`);
-}
 async function database(session) {
   if (!isOfflineSessionCurrent(session)) return null;
   const db = await offlineDatabase();
   if (!isOfflineSessionCurrent(session)) return null;
-  initialize(db);
+  retainedCollections.ensure(db);
   const active = db.getFirstSync('SELECT * FROM activation WHERE singleton=1');
   return active?.owner === ownerKey(session.owner) &&
     active.activation_id === session.activationId
@@ -55,27 +47,64 @@ const idOf = (track) => {
   return id == null ? null : String(id);
 };
 
-function reconcile(session, db, owner, ids) {
-  return batchBackgroundDownloads(() => reconcileTracks(session, db, owner, ids));
+function reasonTrackIds(db, owner, kind, id) {
+  return db.getAllSync(
+    'SELECT track_id FROM retention_reason WHERE owner=? AND kind=? AND id=? ORDER BY track_id',
+    owner, kind, id,
+  ).map(row => row.track_id);
 }
 
-async function reconcileTracks(session, db, owner, ids) {
+function reconcile(session, db, owner, ids) {
+  return batchBackgroundDownloads(() =>
+    withMediaKeyReader(read => reconcileTracks(session, db, owner, ids, read)),
+  );
+}
+
+// Only budget cleanup can remove a reason outside the serial queue.
+let cleanupRevision = 0;
+const REASON_READ_SIZE = 64;
+
+function readReasons(db, owner, ids) {
+  // Keep the first reason in primary-key order, without loading every copy
+  // of a track shared by multiple playlists.
+  const rows = ids.length === 1
+    ? db.getAllSync(
+      'SELECT * FROM retention_reason WHERE owner=? AND track_id=? ORDER BY kind, id LIMIT 1',
+      owner, ids[0],
+    )
+    : db.getAllSync(
+      `WITH requested(track_id) AS (VALUES ${ids.map(() => '(?)').join(',')})
+       SELECT r.track_id, r.kind, r.id, r.track FROM requested
+       JOIN retention_reason r ON r.rowid=(
+         SELECT rowid FROM retention_reason WHERE owner=? AND track_id=requested.track_id
+         ORDER BY kind, id LIMIT 1
+       )`,
+      ...ids, owner,
+    );
+  return new Map(rows.map(row => [row.track_id, row]));
+}
+
+async function reconcileTracks(session, db, owner, ids, readMediaKey) {
   // Most operations below resume as microtasks around synchronous SQLite/file reads.
   // Give queued touches a turn while restoring a large library.
   const excluded = await excludedDownloads(session);
+  const all = Array.isArray(ids) ? ids : [...ids];
+  let reasons, revision, end = 0;
   let sliceStarted = Date.now();
-  for (const id of ids) {
+  for (let i = 0; i < all.length; i++) {
+    const id = all[i];
     if (Date.now() - sliceStarted >= 6) {
       await new Promise(resolve => setTimeout(resolve, 0));
       sliceStarted = Date.now();
     }
     if (!isOfflineSessionCurrent(session)) return;
     if (excluded.has(id)) continue;
-    const reason = db.getFirstSync(
-      'SELECT * FROM retention_reason WHERE owner=? AND track_id=? LIMIT 1',
-      owner,
-      id,
-    );
+    if (i >= end || revision !== cleanupRevision) {
+      end = i + REASON_READ_SIZE;
+      reasons = readReasons(db, owner, all.slice(i, end).filter(key => !excluded.has(key)));
+      revision = cleanupRevision;
+    }
+    const reason = reasons.get(id);
     if (reason) {
       if (!(await readMediaKey(session, id))) {
         await enqueueBackgroundDownload(
@@ -91,6 +120,66 @@ async function reconcileTracks(session, db, owner, ids) {
       if (isOfflineSessionCurrent(session))
         await cleanupUnretainedMedia(session, id);
     }
+  }
+}
+
+// The favorites overlay can return the same entries in a new array.
+function sameTracks(tracks, snapshot) {
+  if (tracks === snapshot) return true;
+  if (tracks.length !== snapshot.length) return false;
+  for (let i = 0; i < tracks.length; i++) {
+    if (tracks[i] == null || tracks[i] !== snapshot[i]) return false;
+  }
+  return true;
+}
+
+// Two parameters per track, plus the shared collection key, stay below 999.
+const REASON_WRITE_SIZE = 256;
+
+function removeReasons(db, owner, kind, id, previous, retained) {
+  if (!previous.length) return;
+  const removed = retained ? previous.filter(trackId => !retained.has(trackId)) : previous;
+  if (removed.length === previous.length) {
+    db.runSync('DELETE FROM retention_reason WHERE owner=? AND kind=? AND id=?', owner, kind, id);
+    return;
+  }
+  for (let i = 0; i < removed.length; i += REASON_WRITE_SIZE) {
+    const batch = removed.slice(i, i + REASON_WRITE_SIZE);
+    db.runSync(
+      `DELETE FROM retention_reason WHERE owner=? AND kind=? AND id=?
+       AND track_id IN (${batch.map(() => '?').join(',')})`,
+      owner, kind, id, ...batch,
+    );
+  }
+}
+
+function restoreExcluded(db, owner, batch) {
+  const rows = db.getAllSync(
+    `DELETE FROM download_exclusion WHERE owner=?
+     AND track_id IN (${batch.map(() => '?').join(',')}) RETURNING track_id`,
+    owner, ...batch,
+  );
+  if (!rows.length) return;
+  // RETURNING does not guarantee input order.
+  const restored = new Set(rows.map(row => row.track_id));
+  for (const trackId of batch) if (restored.has(trackId)) notePlayableChange(trackId);
+}
+
+function writeReasons(db, owner, kind, id, tracks, includeExcluded) {
+  const ids = [...tracks.keys()];
+  if (includeExcluded) {
+    for (let i = 0; i < ids.length; i += REASON_WRITE_SIZE)
+      restoreExcluded(db, owner, ids.slice(i, i + REASON_WRITE_SIZE));
+  }
+  for (let i = 0; i < ids.length; i += REASON_WRITE_SIZE) {
+    const batch = ids.slice(i, i + REASON_WRITE_SIZE);
+    db.runSync(
+      `INSERT INTO retention_reason (owner, track_id, kind, id, track)
+       SELECT ?, column1, ?, ?, column2 FROM (VALUES ${batch.map(() => '(?,?)').join(',')}) WHERE true
+       ON CONFLICT(owner, track_id, kind, id) DO UPDATE SET track=excluded.track
+       WHERE retention_reason.track IS NOT excluded.track`,
+      owner, kind, id, ...batch.flatMap(trackId => [trackId, JSON.stringify(tracks.get(trackId))]),
+    );
   }
 }
 
@@ -114,20 +203,12 @@ export function saveOfflineCollection(
   return serial(async () => {
     if (!Array.isArray(tracks) || !Array.isArray(snapshotTracks)) return false;
     const normalized = tracks.map(displayTrack);
-    const snapshot = snapshotTracks.map(displayTrack);
-    if (normalized.some((t) => !t) || snapshot.some((t) => !t)) return false;
+    const snapshot = sameTracks(tracks, snapshotTracks) ? normalized : snapshotTracks.map(displayTrack);
+    if (normalized.some((t) => !t) || (snapshot !== normalized && snapshot.some((t) => !t))) return false;
     const db = await database(session);
     if (!db) return false;
     const owner = ownerKey(session.owner),
       [kind, id] = identity(key);
-    const old = db
-      .getAllSync(
-        'SELECT track_id FROM retention_reason WHERE owner=? AND kind=? AND id=?',
-        owner,
-        kind,
-        id,
-      )
-      .map((r) => r.track_id);
     if (expectedUpdatedAt !== undefined) {
       const current = db.getFirstSync(
         'SELECT updated_at FROM collection WHERE owner=? AND kind=? AND id=?',
@@ -154,7 +235,9 @@ export function saveOfflineCollection(
       kind,
       id,
     ));
+    let affected;
     measureTabTraceSync('collections.write-snapshot-and-reasons', () => db.withTransactionSync(() => {
+      const old = reasonTrackIds(db, owner, kind, id);
       if (snapshotChanged)
         db.runSync(
           'INSERT OR REPLACE INTO collection VALUES (?, ?, ?, ?, ?, ?)',
@@ -165,12 +248,19 @@ export function saveOfflineCollection(
           JSON.stringify(snapshot),
           nextCollectionRevision(db, owner, kind, id),
         );
-      db.runSync(
-        'DELETE FROM retention_reason WHERE owner=? AND kind=? AND id=?',
-        owner,
-        kind,
-        id,
-      );
+      // The first occurrence determines scheduling order and the last supplies
+      // display data. Only keep serialized JSON for the current batch.
+      const byId = new Map();
+      affected = new Set(old);
+      for (const track of normalized) {
+        const trackId = idOf(track);
+        affected.add(trackId);
+        if (!selected) continue;
+        // A malformed duplicate must still abort the entire write.
+        if (byId.has(trackId)) JSON.stringify(byId.get(trackId));
+        byId.set(trackId, track);
+      }
+      removeReasons(db, owner, kind, id, old, selected ? byId : null);
       if (selected) {
         db.runSync(
           'INSERT OR IGNORE INTO saved_collection VALUES (?, ?, ?)',
@@ -178,19 +268,7 @@ export function saveOfflineCollection(
           kind,
           id,
         );
-        if (includeExcluded) {
-          for (const track of normalized) db.runSync(
-            'DELETE FROM download_exclusion WHERE owner=? AND track_id=?', owner, idOf(track),
-          );
-        }
-        // Keep each statement below SQLite's 999-parameter limit.
-        for (let start = 0; start < normalized.length; start += 100) {
-          const batch = normalized.slice(start, start + 100);
-          db.runSync(
-            `INSERT OR REPLACE INTO retention_reason VALUES ${batch.map(() => '(?,?,?,?,?)').join(',')}`,
-            ...batch.flatMap(track => [owner, idOf(track), kind, id, JSON.stringify(track)]),
-          );
-        }
+        writeReasons(db, owner, kind, id, byId, includeExcluded);
       } else
         db.runSync(
           'DELETE FROM saved_collection WHERE owner=? AND kind=? AND id=?',
@@ -206,12 +284,7 @@ export function saveOfflineCollection(
       collectionId: id,
       snapshotChanged,
     });
-    await reconcile(
-      session,
-      db,
-      owner,
-      new Set([...old, ...normalized.map(idOf)]),
-    );
+    await reconcile(session, db, owner, affected);
     return isOfflineSessionCurrent(session);
   });
 }
@@ -222,14 +295,7 @@ export function removeOfflineCollection(session, key) {
     if (!db) return false;
     const owner = ownerKey(session.owner),
       [kind, id] = identity(key);
-    const old = db
-      .getAllSync(
-        'SELECT track_id FROM retention_reason WHERE owner=? AND kind=? AND id=?',
-        owner,
-        kind,
-        id,
-      )
-      .map((r) => r.track_id);
+    const old = reasonTrackIds(db, owner, kind, id);
     db.withTransactionSync(() => {
       db.runSync(
         'DELETE FROM retention_reason WHERE owner=? AND kind=? AND id=?',
@@ -257,7 +323,7 @@ export function removeOfflineCollection(session, key) {
 }
 
 export async function refreshSavedCollection(session, key, collection) {
-  const snapshot = await readCollection(session, key);
+  const snapshot = await readCollectionHeader(session, key);
   if (!snapshot) return false;
   return saveOfflineCollection(session, key, collection, {
     requireSaved: true,
@@ -300,18 +366,16 @@ export function setRetentionReason(session, track, reason, enabled) {
 export async function releaseRetentionForCleanup(session, trackId, reason) {
   const db = await database(session);
   if (!db) return false;
-  db.runSync('DELETE FROM retention_reason WHERE owner=? AND track_id=? AND kind=? AND id=?',
+  const result = db.runSync('DELETE FROM retention_reason WHERE owner=? AND track_id=? AND kind=? AND id=?',
     ownerKey(session.owner), String(trackId), ...identity(reason));
+  if (result.changes) cleanupRevision++;
   return true;
 }
 
 export async function listReasonTracks(session, reason) {
   const db = await database(session);
   if (!db) return [];
-  return db.getAllSync(
-    'SELECT track_id FROM retention_reason WHERE owner=? AND kind=? AND id=?',
-    ownerKey(session.owner), ...identity(reason),
-  ).map((row) => row.track_id);
+  return reasonTrackIds(db, ownerKey(session.owner), ...identity(reason));
 }
 
 export async function listRetentionReasons(session, trackId) {
@@ -337,7 +401,7 @@ export async function isCollectionSaved(session, key) {
 export async function collectionProgress(session, tracks) {
   const ids = tracks.map(idOf);
   const [jobStates, ready] = await Promise.all([
-    readDownloadStates(session, ids), readPlayableIds(session, ids),
+    readDownloadStates(session, ids), readCollectionPlayableIds(session, ids),
   ]);
   const states = ids.map(trackId => ({
     trackId,
@@ -358,7 +422,7 @@ export function reconcileRetention(session) {
     if (!isOfflineSessionCurrent(session)) return false;
     const ids = db
       .getAllSync(
-        'SELECT DISTINCT track_id FROM retention_reason WHERE owner=?',
+        'SELECT DISTINCT track_id FROM retention_reason WHERE owner=? ORDER BY track_id',
         owner,
       )
       .map((r) => r.track_id);

@@ -844,11 +844,26 @@ export const fetchCatalogWithCache = async (endpoint, options = {}) => {
   return networkPromise;
 };
 
+// Копируем те же изменяемые поля, что и normalizeTrack, без повторной
+// проверки ID, вычисления обложек и подстановки полей старого формата.
+const copyTrackPage = (page) => {
+  if (!Array.isArray(page?.items)) return page;
+  return {
+    ...page,
+    items: page.items.map((track) => ({
+      ...track,
+      artists: track.artists.map((artist) => ({ ...artist })),
+      album_artists: track.album_artists.map((artist) => ({ ...artist })),
+    })),
+  };
+};
+
 /**
  * Загружает страницу треков с кэшированием каждой страницы.
  * @param {number} offset
  * @param {number} limit
  * @param {object} options
+ * @param {function} [options.onNetworkReady] Сигнал без данных вместо onNetworkSuccess(page).
  */
 export const fetchTracksPage = async (
   offset = 0,
@@ -859,19 +874,14 @@ export const fetchTracksPage = async (
   const endpoint = `/api/tracks?limit=${limit}&offset=${offset}`;
   const key = options.key || `tracks_page_${offset}`;
   const serverUrl = normalizeServerUrl(options.serverUrl || SERVER_URL || '');
+  const { onNetworkSuccess, onNetworkReady } = options;
+
+  const normalizeItems = (items) =>
+    items.map((track) => normalizeTrack(track, { serverUrl })).filter(Boolean);
 
   const transformPage = (raw) => {
-    let rawItems = [];
-    if (Array.isArray(raw)) {
-      rawItems = raw;
-    } else if (raw && Array.isArray(raw.items)) {
-      rawItems = raw.items;
-    }
-
-    const normalizedItems = rawItems
-      .map((t) => normalizeTrack(t, { serverUrl }))
-      .filter(Boolean);
-
+    const rows = Array.isArray(raw) ? raw : raw?.items;
+    const normalizedItems = normalizeItems(Array.isArray(rows) ? rows : []);
     return {
       page: pageIndex,
       limit,
@@ -881,56 +891,64 @@ export const fetchTracksPage = async (
     };
   };
 
+  // Только в пределах этого запроса. Устаревшая и новая страницы независимы,
+  // в том числе при возврате к старой странице после ошибки обновления.
+  const preparedPages = new Map();
+  const preparePage = (data) => {
+    if (preparedPages.has(data)) return preparedPages.get(data);
+    let page;
+    if (Array.isArray(data)) {
+      page = transformPage(data);
+    } else if (Array.isArray(data?.items)) {
+      page = { ...data, items: normalizeItems(data.items) };
+    } else {
+      return data;
+    }
+    preparedPages.set(data, page);
+    return page;
+  };
+
   const result = await fetchCatalogWithCache(endpoint, {
     ...options,
     serverUrl,
     key,
     ttlMs: options.ttlMs || DEFAULT_TTL_MS.tracks,
-    transform: transformPage,
+    transform: (raw) => {
+      const page = transformPage(raw);
+      const forCache = copyTrackPage(page);
+      preparedPages.set(forCache, page);
+      return forCache;
+    },
     onData: (data, meta) => {
-      let pageData = data;
-      if (Array.isArray(data)) {
-        pageData = transformPage(data);
-      } else if (Array.isArray(data?.items)) {
-        pageData = { ...data, items: data.items.map((track) => normalizeTrack(track, { serverUrl })).filter(Boolean) };
-      }
+      // Проверяем резервную страницу до обращения к сети даже без подписчиков.
+      const page = preparePage(data);
       if (typeof options.onData === 'function') {
-        options.onData(pageData, meta);
+        options.onData(copyTrackPage(page), meta);
       }
     },
     onFreshData: (data) => {
-      let pageData = data;
-      if (Array.isArray(data)) {
-        pageData = transformPage(data);
-      } else if (Array.isArray(data?.items)) {
-        pageData = { ...data, items: data.items.map((track) => normalizeTrack(track, { serverUrl })).filter(Boolean) };
-      }
       if (typeof options.onFreshData === 'function') {
-        options.onFreshData(pageData);
+        options.onFreshData(copyTrackPage(preparePage(data)));
       }
     },
     onCachedData: (data) => {
-      let pageData = data;
-      if (Array.isArray(data)) {
-        pageData = transformPage(data);
-      } else if (Array.isArray(data?.items)) {
-        pageData = { ...data, items: data.items.map((track) => normalizeTrack(track, { serverUrl })).filter(Boolean) };
-      }
       if (typeof options.onCachedData === 'function') {
-        options.onCachedData(pageData);
+        options.onCachedData(copyTrackPage(preparePage(data)));
+      }
+    },
+    onNetworkSuccess(data) {
+      if (typeof onNetworkSuccess === 'function') {
+        // Этот обработчик получает саму запись кэша и может её изменить.
+        preparedPages.delete(data);
+        onNetworkSuccess.call(this, data);
+      } else if (typeof onNetworkReady === 'function') {
+        onNetworkReady();
       }
     },
   });
 
-  let finalData = result?.data;
-  if (Array.isArray(finalData)) {
-    finalData = transformPage(finalData);
-  } else if (Array.isArray(finalData?.items)) {
-    finalData = { ...finalData, items: finalData.items.map((track) => normalizeTrack(track, { serverUrl })).filter(Boolean) };
-  }
-
   return {
     ...result,
-    data: finalData,
+    data: preparePage(result?.data),
   };
 };

@@ -9,6 +9,7 @@ import {
   FAVORITES_COLLECTION,
   getOfflineSession,
   isOfflineSessionCurrent,
+  LAST_PLAYED_COLLECTION,
   readCollection,
 } from '../../offline';
 import {
@@ -26,16 +27,45 @@ const trackEvents = new Set(['published', 'missing', 'version', 'download-state'
 const storageEvents = new Set(['budget', 'cache-cleared', 'wave-queue', 'wave-mode', 'lyrics', 'cover', 'download-status']);
 const storageSettings = new Set(['offlineBudgetBytes', 'waveReserveMinutes', 'allowCellularDownloads']);
 
-async function loadCollections(session) {
+function playbackOnly(event) {
+  if (!event?.session) return false;
+  if (event.type === 'collection') {
+    return event.kind === LAST_PLAYED_COLLECTION.kind &&
+      event.collectionId === LAST_PLAYED_COLLECTION.collectionId;
+  }
+  if (event.type !== 'outbox-settled' || !Array.isArray(event.settled) || !event.settled.length) return false;
+  for (const entry of event.settled) if (entry?.kind !== 'history') return false;
+  return true;
+}
+
+function sameStatus(previous, next) {
+  if (previous === next) return true;
+  if (!previous || !next) return false;
+  const keys = Object.keys(previous);
+  return keys.length === Object.keys(next).length &&
+    keys.every(key => key === 'readProgressUsedBytes' || previous[key] === next[key]);
+}
+
+function sameRatings(previous, next) {
+  // A new operation replaces the track projection. Settlement only updates its state.
+  return previous.length === next.length && next.every((entry, i) =>
+    previous[i].trackId === entry.trackId && previous[i].operationId === entry.operationId &&
+    previous[i].rating === entry.rating && previous[i].state === entry.state);
+}
+
+async function loadCollections(session, checkedRatings) {
   const keys = await listSavedCollections(session);
+  let ratings = null;
   const snapshots = await Promise.all([
     FAVORITES_COLLECTION, ...keys.filter(key => key.kind !== 'favorites'),
   ].map(async key => {
     const snapshot = await readCollection(session, key);
     if (!snapshot) return null;
-    const tracks = key.kind === 'favorites'
-      ? overlayFavorites(snapshot.tracks, await getRatingOverlay(session))
-      : snapshot.tracks;
+    let tracks = snapshot.tracks;
+    if (key.kind === 'favorites') {
+      ratings = checkedRatings ?? await getRatingOverlay(session);
+      tracks = overlayFavorites(tracks, ratings);
+    }
     return {
       ...snapshot,
       key,
@@ -51,7 +81,7 @@ async function loadCollections(session) {
       membership.get(id).add(index);
     }
   }
-  return { items, membership, states: new Map() };
+  return { items, membership, states: new Map(), ratings };
 }
 
 function collectionWithProgress(item, { states, excluded }) {
@@ -61,13 +91,17 @@ function collectionWithProgress(item, { states, excluded }) {
   return { ...item, tracks, progress: { ready, total: tracks.length, tracks: progress } };
 }
 
-async function updateCollections(session, index, previous, changedIds) {
-  const ids = previous ? changedIds : index.membership.keys();
+async function updateCollections(session, index, previous, { ids: changedIds, verify }) {
+  const ids = previous && !verify ? changedIds : index.membership.keys();
   const visible = [...ids].filter(id => index.membership.has(id) && !index.excluded.has(id));
   if (visible.length) {
     const progress = await collectionProgress(session, visible);
     if (!isOfflineSessionCurrent(session)) return [];
-    for (const entry of progress.tracks) index.states.set(entry.trackId, entry);
+    for (const entry of progress.tracks) {
+      if (index.states.get(entry.trackId)?.state === entry.state) continue;
+      index.states.set(entry.trackId, entry);
+      if (previous) changedIds.add(entry.trackId);
+    }
   }
   if (!previous) return index.items.map(item => collectionWithProgress(item, index));
 
@@ -84,7 +118,7 @@ async function updateCollections(session, index, previous, changedIds) {
 }
 
 function pendingChanges() {
-  return { full: false, storage: false, exclusions: false, ids: new Set() };
+  return { full: false, verify: false, storage: false, exclusions: false, ids: new Set() };
 }
 
 export default function useDownloaded(enabled = true, { includeStorageStatus = true } = {}) {
@@ -110,34 +144,45 @@ export default function useDownloaded(enabled = true, { includeStorageStatus = t
           owner = session;
           if (!owner) continue;
           const current = () => alive && owner === session && isOfflineSessionCurrent(owner);
-          const full = changes.full || !snapshot;
+          let full = changes.full || !snapshot;
+          let ratings;
+          if (changes.verify && !full && index.ratings) {
+            // The outbox can settle a rating before it finishes and announces the batch.
+            ratings = await getRatingOverlay(owner);
+            if (!current()) continue;
+            full = !sameRatings(index.ratings, ratings);
+          }
+          const checkAll = full || changes.verify;
           let collections = snapshot?.collections;
           let budget = snapshot?.budget ?? null;
           let wave = snapshot?.wave ?? null;
           let usedBytes = snapshot?.usedBytes;
           if (full) {
-            const loaded = await loadCollections(owner);
+            const loaded = await loadCollections(owner, ratings);
             if (!current()) continue;
             index = loaded;
           }
-          if (full || changes.exclusions) {
+          if (checkAll || changes.exclusions) {
             const excluded = await excludedDownloads(owner);
             if (!current()) continue;
             if (full) index.excluded = excluded;
             else {
-              for (const id of changes.ids) {
+              const ids = changes.verify ? index.membership.keys() : changes.ids;
+              for (const id of ids) {
+                if (excluded.has(id) === index.excluded.has(id)) continue;
+                changes.ids.add(id);
                 if (excluded.has(id)) index.excluded.add(id);
                 else index.excluded.delete(id);
               }
             }
           }
-          if (full || changes.ids.size) {
-            collections = await updateCollections(owner, index, full ? null : collections, changes.ids);
+          if (checkAll || changes.ids.size) {
+            collections = await updateCollections(owner, index, full ? null : collections, changes);
             if (!current()) continue;
           }
           if (includeStorageStatus) {
-            if (!full && !changes.storage) usedBytes = budget?.readProgressUsedBytes?.();
-            if (full || changes.storage || usedBytes == null) {
+            if (!checkAll && !changes.storage) usedBytes = budget?.readProgressUsedBytes?.();
+            if (checkAll || changes.storage || usedBytes == null) {
               budget = await readStorageBudget(owner, { trackProgress: true });
               if (!current()) continue;
               wave = await readOfflineWaveStatus(owner, budget);
@@ -146,9 +191,14 @@ export default function useDownloaded(enabled = true, { includeStorageStatus = t
             }
           }
           const downloadStatus = getBackgroundDownloadStatus();
-          if (changes.ids.size && snapshot?.collections === collections && !includeStorageStatus &&
-              downloadStatus === snapshot.downloadStatus) continue;
+          const previous = snapshot;
           snapshot = { session: owner, collections, budget, usedBytes, wave, downloadStatus };
+          if (previous && previous.collections === collections && previous.downloadStatus === downloadStatus) {
+            if (changes.ids.size && !includeStorageStatus) continue;
+            // Keep the new transfer reader even when its current values haven't changed.
+            if (changes.verify && !changes.storage && previous.usedBytes === usedBytes &&
+                sameStatus(previous.budget, budget) && sameStatus(previous.wave, wave)) continue;
+          }
           setData(snapshot);
         }
       } catch {
@@ -181,6 +231,8 @@ export default function useDownloaded(enabled = true, { includeStorageStatus = t
       const id = event?.mediaKey?.trackId ?? event?.trackId;
       if (changedOwner) changes.full = true;
       else if (event?.session && !isOfflineSessionCurrent(event.session)) return;
+      // Playback writes do not edit saved collections, but files can disappear independently.
+      else if (playbackOnly(event)) changes.verify = true;
       else if (event?.type === 'transfer-progress') {
         if (!includeStorageStatus) return;
       } else if (trackEvents.has(event?.type) && id != null) {

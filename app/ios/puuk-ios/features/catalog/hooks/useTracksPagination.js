@@ -87,7 +87,7 @@ export default function useTracksPagination({
               retryFn: () => refreshTracks(),
             });
           },
-          onNetworkSuccess: () => {
+          onNetworkReady: () => {
             syncStateManager.finishOperation('catalog', { success: true });
           },
           onNetworkError: (err) => {
@@ -283,7 +283,7 @@ export default function useTracksPagination({
             retryFn: () => refreshTracks(),
           });
         },
-        onNetworkSuccess: () => {
+        onNetworkReady: () => {
           syncStateManager.finishOperation('catalog', { success: true });
         },
         onNetworkError: (err) => {

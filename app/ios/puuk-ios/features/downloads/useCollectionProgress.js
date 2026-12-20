@@ -2,9 +2,60 @@ import { useEffect, useState } from 'react';
 import {
   isOfflineSessionCurrent,
   readPlayableIds,
+  refreshPlayableIds,
   subscribeOfflineIndex,
+  watchPlayableFiles,
 } from '../../offline';
 import { getTrackId } from '../../shared/domain/trackAdapter';
+
+const trackEvents = new Set([
+  'published',
+  'missing',
+  'version',
+  'download-excluded',
+  'download-restored',
+]);
+// These notifications do not report changes in playable media. A new event
+// without a known scope still needs a full reconciliation.
+const unrelatedEvents = new Set([
+  'transfer-progress',
+  'download-state',
+  'download-status',
+  'budget',
+  'cache-cleared',
+  'wave-queue',
+  'wave-mode',
+  'lyrics',
+  'cover',
+  'rating',
+  'rating-overlay',
+  'ratings-refreshed',
+  'interactions-drained',
+  'outbox-settled',
+]);
+
+function countOccurrences(tracks) {
+  const counts = new Map();
+  for (const track of tracks) {
+    const id = getTrackId(track);
+    if (id === null) continue;
+    const key = String(id);
+    counts.set(key, (counts.get(key) || 0) + 1);
+  }
+  return counts;
+}
+
+function sameProgress(previous, next) {
+  return (
+    previous?.session === next.session &&
+    previous.kind === next.kind &&
+    previous.collectionId === next.collectionId &&
+    previous.ready === next.ready &&
+    previous.total === next.total &&
+    previous.readyIds.size === next.readyIds.size &&
+    [...next.readyIds].every((id) => previous.readyIds.has(id))
+  );
+}
 
 export default function useCollectionProgress(session, key, tracks, enabled) {
   const { kind, collectionId } = key;
@@ -12,85 +63,101 @@ export default function useCollectionProgress(session, key, tracks, enabled) {
 
   useEffect(() => {
     if (!session || !enabled) return;
-    const ids = tracks.map((track) => {
-      const id = getTrackId(track);
-      return id === null ? null : String(id);
-    });
-    const trackIds = new Set(ids.filter((id) => id !== null));
-    const uniqueIds = [...trackIds];
+    const counts = countOccurrences(tracks);
+    const uniqueIds = [...counts.keys()];
+    // The index consumes notifications that arrive before it starts the SQL
+    // read. Later notifications stay in this same queue for the next pass.
+    const pending = new Set();
+    const files = watchPlayableFiles(session, counts, pending);
     let active = true;
     let running = false;
-    let pending = false;
+    let receivedDuringRead = false;
+    let full = false;
+    let snapshot = null;
+    let lastPublished = null;
     const current = () => active && isOfflineSessionCurrent(session);
 
-    const refresh = async () => {
+    const refresh = async (id) => {
       if (!current()) return;
+      if (id == null) full = true;
+      else pending.add(id);
       if (running) {
-        // A read can discover missing files and emit more index events.
-        pending = true;
+        receivedDuringRead = true;
         return;
       }
       running = true;
-      try {
-        const readyIds = await readPlayableIds(session, uniqueIds);
-        if (current()) {
-          const ready = ids.reduce(
-            (count, id) => count + Number(readyIds.has(id)),
-            0,
-          );
+      while (current() && (full || pending.size)) {
+        const base = full ? null : snapshot;
+        const ids = base ? [...pending] : uniqueIds;
+        // Reads can report missing files synchronously. Queue those separately.
+        full = false;
+        pending.clear();
+        receivedDuringRead = false;
+        try {
+          const { readyIds, changedIds } = base
+            ? await refreshPlayableIds(session, base.readyIds, ids, files)
+            : { readyIds: await readPlayableIds(session, ids, files) };
+          if (!current()) break;
+
+          let ready = base?.ready ?? 0;
+          for (const trackId of changedIds ?? readyIds) {
+            const wasReady = base?.readyIds.has(trackId) ?? false;
+            const nowReady = readyIds.has(trackId);
+            if (wasReady === nowReady) continue;
+            ready += (nowReady ? 1 : -1) * counts.get(trackId);
+          }
+          // Keep the latest file checks even if the visible progress is unchanged.
+          const next = {
+            session,
+            kind,
+            collectionId,
+            readyIds,
+            ready,
+            total: tracks.length,
+          };
+          snapshot = next;
+          // An exclusion can arrive between two SQL batches. Do not show
+          // a completed download until we have applied the queued changes.
+          if (ready === tracks.length && (full || pending.size)) continue;
+          if (lastPublished === readyIds) continue;
+          lastPublished = readyIds;
           setProgress((previous) =>
-            previous?.session === session &&
-            previous.kind === kind &&
-            previous.collectionId === collectionId &&
-            previous.ready === ready &&
-            previous.total === ids.length &&
-            previous.readyIds.size === readyIds.size &&
-            [...readyIds].every((id) => previous.readyIds.has(id))
-              ? previous
-              : {
-                  session,
-                  kind,
-                  collectionId,
-                  readyIds,
-                  ready,
-                  total: ids.length,
-                },
+            sameProgress(previous, next) ? previous : next,
           );
-        }
-      } catch {
-        // Retain the last known count until the index can be read again.
-      } finally {
-        running = false;
-        if (pending) {
-          pending = false;
-          void refresh();
+        } catch {
+          // Keep the displayed count. The next event must also retry failed IDs.
+          snapshot = null;
+          if (receivedDuringRead) full = true;
         }
       }
+      running = false;
     };
 
     const unsubscribe = subscribeOfflineIndex((event) => {
-      if (!isOfflineSessionCurrent(event.session)) return;
+      // refresh checks this session again before accepting any changes.
+      if (event?.session !== session && !isOfflineSessionCurrent(event?.session))
+        return;
       if (event.type === 'collection') {
         if (
-          event.kind === kind &&
-          String(event.collectionId) === String(collectionId)
+          event.kind == null ||
+          event.collectionId == null ||
+          (event.kind === kind &&
+            String(event.collectionId) === String(collectionId))
         )
           void refresh();
-      } else if (
-        event.type === 'published' ||
-        event.type === 'missing' ||
-        event.type === 'version' ||
-        event.type === 'download-excluded' ||
-        event.type === 'download-restored'
-      ) {
-        const trackId = event.mediaKey?.trackId ?? event.trackId;
-        if (trackId == null || trackIds.has(String(trackId))) void refresh();
-      }
+      } else if (trackEvents.has(event.type)) {
+        const trackId = getTrackId(event.mediaKey?.trackId ?? event.trackId);
+        if (trackId != null && !counts.has(String(trackId))) return;
+        if (trackId == null || event.type === 'download-restored')
+          void refresh();
+        else void refresh(String(trackId));
+      } else if (!unrelatedEvents.has(event.type)) void refresh();
     });
     void refresh();
     return () => {
       active = false;
       unsubscribe();
+      files.close();
     };
   }, [session, kind, collectionId, tracks, enabled]);
 

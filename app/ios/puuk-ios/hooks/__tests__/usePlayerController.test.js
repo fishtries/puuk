@@ -6,7 +6,7 @@ import TestRenderer, { act } from 'react-test-renderer';
 import usePlayerController, { normalizeTrackDto } from '../usePlayerController';
 import defaultPlaybackCoordinator from '../../utils/playbackCoordinator';
 import { authFetch } from '../../shared/api/api';
-import { updateSetting } from '../../shared/storage/settings';
+import { getSettings, updateSetting } from '../../shared/storage/settings';
 import { recordPlayStart } from '../../shared/api/artists';
 import { setLocalRating } from '../../offline/outbox/runtime';
 import { readMediaKey } from '../../offline';
@@ -17,7 +17,7 @@ import { queueKey } from '../../utils/queueIdentity';
 
 jest.mock('../../features/equalizer/equalizer', () => ({
   nativeEQ: {
-    bind: jest.fn(), unbind: jest.fn(), setReverb: jest.fn(),
+    bind: jest.fn(), unbind: jest.fn(), setReverb: jest.fn(), configureReverb: jest.fn(),
     addListener: jest.fn(() => ({ remove: jest.fn() })),
   },
 }));
@@ -283,6 +283,41 @@ describe('usePlayerController', () => {
     await act(async () => controller.playTrack({ id: 102 }));
     expect(nativeEQ.setReverb).toHaveBeenLastCalledWith(0);
     expect(controller.reverbControl.mix).toBe(0);
+  });
+
+  test('room settings restore after startup, preview live, and persist independently of track mix', async () => {
+    const defaults = { roomSize: 50, decayTenths: 9, brightness: 50, preDelayMs: 0 };
+    const custom = { roomSize: 72, decayTenths: 13, brightness: 25, preDelayMs: 19 };
+    expect(controller.reverbControl.settings).toEqual(defaults);
+    expect(nativeEQ.configureReverb).toHaveBeenCalledWith(50, 9, 50, 0);
+    try {
+      await act(async () => updateSetting('reverbSettings', { roomSize: -1, brightness: 'bad', decayTenths: 88, preDelayMs: 160 }));
+      expect(nativeEQ.configureReverb).toHaveBeenLastCalledWith(0, 40, 50, 120);
+      expect(controller.reverbControl.settings).toEqual({ roomSize: 0, decayTenths: 40, brightness: 50, preDelayMs: 120 });
+      await act(async () => controller.playTrack({ id: 101 }));
+      await act(async () => controller.reverbControl.onChange(36));
+      nativeEQ.configureReverb.mockClear();
+      nativeEQ.setReverb.mockClear();
+      const before = controller;
+      await act(async () => controller.reverbControl.onSettingsChange(custom, { commit: false }));
+      expect(controller).toBe(before);
+      expect(nativeEQ.configureReverb).toHaveBeenCalledWith(72, 13, 25, 19);
+      expect(getSettings().reverbSettings).not.toEqual(custom);
+      await act(async () => controller.reverbControl.onSettingsChange(custom));
+      expect(getSettings().reverbSettings).toEqual(custom);
+      expect(nativeEQ.configureReverb).toHaveBeenCalledTimes(1);
+      expect(nativeEQ.setReverb).not.toHaveBeenCalled();
+      await act(async () => controller.playTrack({ id: 102 }));
+      expect(controller.reverbControl.mix).toBe(0);
+      expect(controller.reverbControl.settings).toEqual(custom);
+      await act(async () => renderer.unmount());
+      nativeEQ.configureReverb.mockClear();
+      await act(async () => { renderer = TestRenderer.create(<HookHarness />); });
+      expect(nativeEQ.configureReverb).toHaveBeenCalledWith(72, 13, 25, 19);
+      expect(nativeEQ.setReverb).toHaveBeenLastCalledWith(0);
+    } finally {
+      await act(async () => updateSetting('reverbSettings', undefined));
+    }
   });
 
   test('preview applies 0.005 steps immediately and commits without another native update', async () => {

@@ -62,6 +62,7 @@ import defaultPlaybackCoordinator from '../utils/playbackCoordinator';
 import { getGenrePage } from '../shared/api/genreMixes';
 import { createGenrePass, readGenreBatch } from '../utils/genreMixPass';
 import { normalizeReverbMix } from '../utils/reverb';
+import useReverbSettings from './useReverbSettings';
 import { normalizePlaybackRate } from '../utils/playbackSpeed';
 import {
   clearSavedLastTrack,
@@ -700,6 +701,7 @@ export default function usePlayerController({ setTracks }) {
     return () => { unsubscribe(); appState.remove(); network?.(); };
   }, [player, setCurrentTrack, setUpNextQueue, setWaveMode]);
   const [reverbMix, setReverbMix] = useState(0);
+  const { settings: reverbSettings, onSettingsChange } = useReverbSettings();
   const [reverbUnavailable, setReverbUnavailable] = useState(false);
   const reverbMixRef = useRef(0);
   const changeReverbMix = useCallback((value, { commit = true } = {}) => {
@@ -715,7 +717,9 @@ export default function usePlayerController({ setTracks }) {
     mix: reverbMix,
     unavailable: reverbUnavailable,
     onChange: changeReverbMix,
-  } : null, [reverbMix, reverbUnavailable, changeReverbMix]);
+    settings: reverbSettings,
+    onSettingsChange,
+  } : null, [reverbMix, reverbUnavailable, changeReverbMix, reverbSettings, onSettingsChange]);
 
   useEffect(() => {
     if (!nativeEQ) return;
@@ -1170,8 +1174,13 @@ export default function usePlayerController({ setTracks }) {
 
   /** Делегируем воспроизведение координатору */
   const loadAndPlay = useCallback(
-    (track, context = isWaveSessionRef.current ? 'wave' : 'manual', { offlineOnly = false, startingRequest, opening = false } = {}) => {
+    (track, context, { offlineOnly = false, startingRequest, opening = false } = {}) => {
       if (!mountedRef.current) return Promise.resolve({ superseded: true });
+      if (context === undefined) {
+        // A genre mix can contain manual entries, even for the same track.
+        const fromGenre = genrePassRef.current && track?.queueOrigin === 'genre';
+        context = isWaveSessionRef.current ? 'wave' : fromGenre ? 'genre' : 'manual';
+      }
       track = projectRating(track);
       const trackId = getTrackId(track);
       if (lastPlayedTrackIdRef.current !== null && trackId !== null &&
@@ -1193,7 +1202,7 @@ export default function usePlayerController({ setTracks }) {
       completePlayback(playbackEpisodeRef.current, 'skip');
       playbackEpisodeRef.current = episode;
       currentRequestIdRef.current = null;
-      defaultPlaybackCoordinator.cancelCurrent('superseded', player);
+      const selectionRevision = defaultPlaybackCoordinator.cancelCurrent('superseded', player);
       currentRequestIdRef.current = requestId;
       offlineOnlyRef.current = offlineOnly;
       currentTimeRef.current = 0;
@@ -1238,6 +1247,7 @@ export default function usePlayerController({ setTracks }) {
           getHeadersAsync: getAuthHeaders,
           soundCheck: soundCheckRef.current,
           requestId,
+          selectionRevision,
           authEpoch,
           getHeaders: getAuthHeaders,
           ...(offlineOnly ? { offlineOnly: true } : {}),
@@ -1268,6 +1278,10 @@ export default function usePlayerController({ setTracks }) {
         })
         .catch((error) => {
           reportPlaybackError(error, 'start');
+          // A failed ticket must not turn a paused selection into an automatic skip.
+          const current = defaultPlaybackCoordinator.getState().current;
+          if (current?.requestId === requestId && current.intent === 'pause')
+            return { isLocal: false, uri: null, error, superseded: true };
           return { isLocal: false, uri: null, error };
         });
     },
@@ -1693,7 +1707,7 @@ export default function usePlayerController({ setTracks }) {
       if (!valid() || result?.error || result?.superseded) {
         if (valid()) {
           setCurrentTrack(previousTrack);
-          if (previousTrack) void loadAndPlay(previousTrack, 'genre');
+          if (previousTrack) void loadAndPlay(previousTrack);
           setGenreError({ code: 'playback', retryable: true });
         }
         return false;
@@ -1817,6 +1831,7 @@ export default function usePlayerController({ setTracks }) {
     const transition = transitionEpochRef.current;
     const timer = setTimeout(async () => {
       const pending = () => {
+        defaultPlaybackCoordinator.syncPendingPause?.();
         const state = defaultPlaybackCoordinator.getState().current;
         return mountedRef.current && isOfflineSessionCurrent(session) &&
           currentRequestIdRef.current === startingWaveId && transitionEpochRef.current === transition &&
@@ -2071,11 +2086,7 @@ export default function usePlayerController({ setTracks }) {
           if (durableWaveRef.current) setWaveMode('online');
           const genreOfflineOnly = Boolean(genrePassRef.current && session &&
             getCurrentNetworkPolicy()?.isConnected === false);
-          const playPromise = loadAndPlay(
-            nextTrack,
-            genrePassRef.current ? 'genre' : undefined,
-            { offlineOnly: genreOfflineOnly },
-          );
+          const playPromise = loadAndPlay(nextTrack, undefined, { offlineOnly: genreOfflineOnly });
 
           if (
             isWaveSessionRef.current &&
@@ -2177,7 +2188,7 @@ export default function usePlayerController({ setTracks }) {
       void retryCurrent(true);
       return;
     }
-    if (!durableWaveRef.current || waveModeRef.current === 'empty' || state.status !== 'error' ||
+    if (state.intent !== 'play' || !durableWaveRef.current || waveModeRef.current === 'empty' || state.status !== 'error' ||
         state.error.holdTrack || waveErrorRef.current === state.requestId ||
         isAdvancingRef.current || pendingWaveSelectionRef.current) return;
     waveErrorRef.current = state.requestId;
@@ -2296,7 +2307,7 @@ export default function usePlayerController({ setTracks }) {
         currentTrackRef.current = merged;
         setCurrentTrack(merged);
         if (getPlaybackSnapshot(player)?.playing) {
-          loadAndPlay(merged, isWaveSessionRef.current ? 'wave' : 'manual');
+          loadAndPlay(merged);
         } else {
           currentRequestIdRef.current = null;
           try {
@@ -2426,7 +2437,7 @@ export default function usePlayerController({ setTracks }) {
         setQueueUndo(null);
       }
       setCurrentTrack(track);
-      loadAndPlay(track, source === 'queue' && isWaveSessionRef.current ? 'wave' : 'manual');
+      loadAndPlay(track, source === 'queue' ? undefined : 'manual');
       // Инвалидируем ответы старой очереди до запуска нового запроса.
       // Иначе fetchQueue захватит уже устаревшую эпоху и сможет примешать
       // старый ответ к новой сессии воспроизведения.

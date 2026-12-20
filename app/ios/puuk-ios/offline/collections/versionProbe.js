@@ -1,15 +1,15 @@
 import { authFetch } from '../../shared/api/api';
 import {
-  captureDesiredVersion,
   confirmDesiredVersion,
+  createReadyVersionReader,
   isOfflineSessionCurrent,
   markMissing,
-  readMediaKey,
 } from '..';
 import { reconcileRetention } from '.';
 
 // A single bounded queue spans refreshes. A track is checked once while in flight.
 const pending = new Map();
+let reader;
 let active = 0;
 const limit = 3;
 function pump() {
@@ -21,17 +21,24 @@ function pump() {
     void probe(item.session, item.id).finally(() => {
       pending.delete(key);
       active -= 1;
-      pump();
+      if (pending.size) return pump();
+      const finished = reader;
+      reader = null;
+      try {
+        finished?.close();
+      } catch {
+        // Finalization failed after the last probe. The next queue starts fresh.
+      }
     });
   }
 }
 async function probe(session, id) {
   try {
     if (!isOfflineSessionCurrent(session)) return;
-    const media = await readMediaKey(session, id);
-    if (!media) return;
-    const expected = await captureDesiredVersion(session, id);
-    if (!expected || !isOfflineSessionCurrent(session)) return;
+    reader ??= createReadyVersionReader();
+    const ready = await reader.capture(session, id);
+    if (!ready || !isOfflineSessionCurrent(session)) return;
+    const { media, expected } = ready;
     const response = await authFetch(
       `/api/tracks/${encodeURIComponent(id)}?credits_only=true`,
       {

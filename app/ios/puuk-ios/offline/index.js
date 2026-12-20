@@ -6,6 +6,10 @@ import { nextCollectionRevision } from './collectionRevision';
 import { getTrackId } from '../shared/domain/trackAdapter';
 import { measureTabTraceSync } from '../shared/diagnostics/tabTrace';
 import { getOfflineRootUri, offlineDatabase, offlineFile } from './storage';
+import { retainedCollections, versionRevisions } from './schema';
+import {
+  MEDIA_BATCH_SIZE, mediaFileChecker, notePlayableChange, recheckPlayableFiles, watchPlayableFiles,
+} from './playableFiles';
 import {
   createOfflineId,
   getOfflineSession as getCurrentSession,
@@ -14,7 +18,7 @@ import {
   ownerKey,
 } from './session';
 
-export { getOfflineRootUri };
+export { getOfflineRootUri, watchPlayableFiles };
 export {
   getOfflineSession,
   isOfflineSessionCurrent,
@@ -36,12 +40,18 @@ const MAX_OBJECT_BYTES = 1024 * 1024 * 1024;
 const leases = new Map();
 const foregroundOperations = new Set();
 
-async function useIndex(session, fallback, action) {
+async function withOfflineIndex(session, fallback, action) {
   if (!isOfflineSessionCurrent(session)) return fallback;
   const db = await offlineDatabase();
   return isOfflineSessionCurrent(session)
     ? action(db, ownerKey(session.owner))
     : fallback;
+}
+
+// A second file may change while a native size check is outstanding.
+function notifyTrackChange(event) {
+  notePlayableChange(event.mediaKey?.trackId ?? event.trackId);
+  notifyOfflineIndex(event);
 }
 
 const keyMatches = (session, key) =>
@@ -95,7 +105,7 @@ export function displayTrack(track) {
 }
 
 export function readCollection(session, { kind, collectionId }) {
-  return useIndex(session, null, (db, owner) => measureTabTraceSync('collections.read-snapshot', () => {
+  return withOfflineIndex(session, null, (db, owner) => measureTabTraceSync('collections.read-snapshot', () => {
     const row = db.getFirstSync(
       'SELECT * FROM collection WHERE owner=? AND kind=? AND id=?',
       owner,
@@ -112,12 +122,26 @@ export function readCollection(session, { kind, collectionId }) {
   }));
 }
 
+// Refreshes need only the title and revision. Keep the old parse failure for
+// damaged snapshots without copying every valid track into JS.
+export function readCollectionHeader(session, { kind, collectionId }) {
+  return withOfflineIndex(session, null, (db, owner) => {
+    const row = db.getFirstSync(
+      `SELECT title, updated_at, CASE WHEN NOT json_valid(tracks) THEN tracks END AS invalidTracks
+       FROM collection WHERE owner=? AND kind=? AND id=?`,
+      owner, kind, String(collectionId),
+    );
+    if (row?.invalidTracks != null) JSON.parse(row.invalidTracks);
+    return row && { title: row.title, updatedAt: row.updated_at };
+  });
+}
+
 export function saveCollection(
   session,
   { kind, collectionId },
   { title, tracks },
 ) {
-  return useIndex(session, false, (db, owner) => {
+  return withOfflineIndex(session, false, (db, owner) => {
     const snapshot = tracks.map(displayTrack);
     if (snapshot.some((track) => track === null)) return false;
     db.withTransactionSync(() => db.runSync(
@@ -137,36 +161,43 @@ export function saveCollection(
 
 // A monotonic token fences delayed metadata probes, including an A → B → A change.
 function bumpVersionRevision(db, owner, trackId) {
-  db.runSync('CREATE TABLE IF NOT EXISTS track_version_revision (owner TEXT NOT NULL, track_id TEXT NOT NULL, revision INTEGER NOT NULL, PRIMARY KEY(owner,track_id))');
   db.runSync(`INSERT INTO track_version_revision VALUES (?, ?, 1)
     ON CONFLICT(owner,track_id) DO UPDATE SET revision=revision+1`, owner, trackId);
 }
 
+function readDesiredVersion(db, owner, id) {
+  const row = db.getFirstSync(
+    `SELECT v.desired_version AS version, COALESCE(r.revision, 0) AS revision
+     FROM track_version v LEFT JOIN track_version_revision r USING (owner, track_id)
+     WHERE v.owner=? AND v.track_id=?`,
+    owner, id,
+  );
+  return row?.version ? row : null;
+}
+
 export function captureDesiredVersion(session, trackId) {
-  return useIndex(session, null, (db, owner) => {
-    db.runSync('CREATE TABLE IF NOT EXISTS track_version_revision (owner TEXT NOT NULL, track_id TEXT NOT NULL, revision INTEGER NOT NULL, PRIMARY KEY(owner,track_id))');
-    const id = String(trackId);
-    const row = db.getFirstSync('SELECT desired_version FROM track_version WHERE owner=? AND track_id=?', owner, id);
-    const revision = db.getFirstSync('SELECT revision FROM track_version_revision WHERE owner=? AND track_id=?', owner, id)?.revision || 0;
-    return row?.desired_version ? { version: row.desired_version, revision } : null;
+  return withOfflineIndex(session, null, (db, owner) => {
+    versionRevisions.ensure(db);
+    return readDesiredVersion(db, owner, String(trackId));
   });
 }
 
 export function confirmDesiredVersion(session, trackId, expected, version) {
   if (!SHA256.test(version) || !expected || version === expected.version) return Promise.resolve(false);
-  return useIndex(session, false, (db, owner) => {
+  return withOfflineIndex(session, false, (db, owner) => {
     const id = String(trackId);
     let changed = false;
+    retainedCollections.ensure(db);
+    versionRevisions.ensure(db);
     db.withTransactionSync(() => {
-      const row = db.getFirstSync('SELECT desired_version FROM track_version WHERE owner=? AND track_id=?', owner, id);
-      const revision = db.getFirstSync('SELECT revision FROM track_version_revision WHERE owner=? AND track_id=?', owner, id)?.revision || 0;
+      const current = readDesiredVersion(db, owner, id);
       const retained = db.getFirstSync('SELECT 1 FROM retention_reason WHERE owner=? AND track_id=? LIMIT 1', owner, id);
-      if (!retained || row?.desired_version !== expected.version || revision !== expected.revision) return;
+      if (!retained || !current || current.version !== expected.version || current.revision !== expected.revision) return;
       db.runSync('UPDATE track_version SET desired_version=? WHERE owner=? AND track_id=?', version, owner, id);
       bumpVersionRevision(db, owner, id);
       changed = true;
     });
-    if (changed) notifyOfflineIndex({ type: 'version', session, trackId: id });
+    if (changed) notifyTrackChange({ type: 'version', session, trackId: id });
     return changed;
   });
 }
@@ -188,13 +219,13 @@ function scheduleDownloadCleanup(session, deadline) {
 }
 
 export function excludedDownloads(session) {
-  return useIndex(session, new Set(), (db, owner) => new Set(db.getAllSync(
+  return withOfflineIndex(session, new Set(), (db, owner) => new Set(db.getAllSync(
     'SELECT track_id FROM download_exclusion WHERE owner=?', owner,
   ).map(row => row.track_id)));
 }
 
 export function removeDownloadedTrack(session, trackId) {
-  return useIndex(session, null, (db, owner) => {
+  return withOfflineIndex(session, null, (db, owner) => {
     const id = String(trackId);
     if (!findMedia(db, owner, id)) return null;
     // Keep the bytes through the notice so Undo works in airplane mode, too.
@@ -204,38 +235,86 @@ export function removeDownloadedTrack(session, trackId) {
       db.runSync('CREATE TABLE IF NOT EXISTS media_cleanup_pending (owner TEXT NOT NULL, track_id TEXT NOT NULL, PRIMARY KEY(owner,track_id))');
       db.runSync('INSERT OR IGNORE INTO media_cleanup_pending VALUES (?,?)', owner, id);
     });
-    notifyOfflineIndex({ type: 'download-excluded', session, trackId: id });
+    notifyTrackChange({ type: 'download-excluded', session, trackId: id });
     scheduleDownloadCleanup(session, deadline);
-    return () => useIndex(session, false, (currentDb, currentOwner) => {
+    return () => withOfflineIndex(session, false, (currentDb, currentOwner) => {
       const undone = currentDb.runSync(
         'DELETE FROM download_exclusion WHERE owner=? AND track_id=? AND cleanup_after=?', currentOwner, id, deadline,
       ).changes;
       if (undone) {
         currentDb.runSync('DELETE FROM media_cleanup_pending WHERE owner=? AND track_id=?', currentOwner, id);
-        notifyOfflineIndex({ type: 'download-restored', session, trackId: id });
+        notifyTrackChange({ type: 'download-restored', session, trackId: id });
       }
       return !!undone;
     });
   });
 }
 
+// File checks never need the stored track JSON. Read the exclusion in the
+// same statement as the file, including for a pinned, older version.
+const mediaFields = 'm.track_id, m.owner, m.path, m.version, m.bytes';
+const visibleMedia = `NOT EXISTS (
+  SELECT 1 FROM download_exclusion e WHERE e.owner=m.owner AND e.track_id=m.track_id
+)`;
+const currentMedia = `FROM media m LEFT JOIN track_version v USING (owner, track_id)
+  WHERE m.owner=? AND m.track_id=? AND ${visibleMedia}
+    AND (v.desired_version IS NULL OR m.version=v.desired_version)
+  ORDER BY m.verified_at DESC LIMIT 1`;
+const mediaLookup = `SELECT ${mediaFields} ${currentMedia}`;
+const versionLookup = `SELECT ${mediaFields}, v.desired_version,
+  (SELECT revision FROM track_version_revision r WHERE r.owner=m.owner AND r.track_id=m.track_id) AS revision
+  ${currentMedia}`;
+
 function findMedia(db, owner, trackId, contentVersion) {
-  if (exclusion(db, owner, trackId)) return null;
-  if (contentVersion)
-    return db.getFirstSync(
-      'SELECT * FROM media WHERE owner=? AND track_id=? AND version=?',
-      owner,
-      trackId,
-      contentVersion,
-    );
+  if (!contentVersion) return db.getFirstSync(mediaLookup, owner, trackId);
   return db.getFirstSync(
-    `SELECT media.* FROM media
-    LEFT JOIN track_version USING (owner, track_id)
-    WHERE owner=? AND track_id=? AND (desired_version IS NULL OR version=desired_version)
-    ORDER BY verified_at DESC LIMIT 1`,
+    `SELECT ${mediaFields} FROM media m
+     WHERE m.owner=? AND m.track_id=? AND m.version=? AND ${visibleMedia}`,
     owner,
     trackId,
+    contentVersion,
   );
+}
+
+// Reuse the statement for one pass, always binding the current owner and ID.
+function prepareMediaLookup(query, schema) {
+  let statement;
+  function close() {
+    const current = statement;
+    statement = null;
+    current?.finalizeSync();
+  }
+  function find(db, owner, trackId) {
+    try {
+      if (!statement) {
+        schema?.ensure(db);
+        statement = db.prepareSync(query);
+      }
+      // Consume LIMIT 1 to completion so no cursor spans a network request or yield.
+      return statement.executeSync(owner, trackId).getAllSync()[0];
+    } catch (error) {
+      close();
+      throw error;
+    }
+  }
+  return { find, close };
+}
+
+// The probe queue closes this reader when it drains.
+export function createReadyVersionReader() {
+  const { find, close } = prepareMediaLookup(versionLookup, versionRevisions);
+  function capture(session, trackId) {
+    return withOfflineIndex(session, null, (db, owner) => {
+      const row = find(db, owner, String(trackId));
+      // Missing files still need cleanup, even without a desired version.
+      if (!verifiedMedia(db, session, row) || !row.desired_version) return null;
+      return {
+        media: mediaKey(session, row.track_id, row.version),
+        expected: { version: row.desired_version, revision: row.revision || 0 },
+      };
+    });
+  }
+  return { capture, close };
 }
 
 function removeMissing(db, session, row) {
@@ -252,7 +331,7 @@ function removeMissing(db, session, row) {
       row.version,
     );
   });
-  notifyOfflineIndex({
+  notifyTrackChange({
     type: 'missing',
     session,
     mediaKey: mediaKey(session, row.track_id, row.version),
@@ -266,7 +345,7 @@ function matchesFile(file, bytes) {
 
 export function markMissing(session, key, _reason) {
   if (!keyMatches(session, key)) return Promise.resolve(false);
-  return useIndex(session, false, (db, owner) => {
+  return withOfflineIndex(session, false, (db, owner) => {
     const row = findMedia(db, owner, String(key.trackId), key.contentVersion);
     if (!row) return false;
     removeMissing(db, session, row);
@@ -283,7 +362,7 @@ function verifiedMedia(db, session, row) {
 }
 
 export function acquirePlayable(session, trackId, contentVersion) {
-  return useIndex(session, null, (db, owner) => {
+  return withOfflineIndex(session, null, (db, owner) => {
     const row = findMedia(db, owner, String(trackId), contentVersion);
     const file = verifiedMedia(db, session, row);
     if (!file) return null;
@@ -304,41 +383,162 @@ export function acquirePlayable(session, trackId, contentVersion) {
   });
 }
 
-export async function readMediaKey(session, trackId, contentVersion) {
-  const key = await useIndex(session, null, (db, owner) => {
-    const row = findMedia(db, owner, String(trackId), contentVersion);
+async function checkedMediaKey(find, session, trackId, contentVersion) {
+  const key = await withOfflineIndex(session, null, (db, owner) => {
+    const row = find(db, owner, String(trackId), contentVersion);
     return verifiedMedia(db, session, row) ? mediaKey(session, row.track_id, row.version) : null;
   });
   return isOfflineSessionCurrent(session) ? key : null;
 }
 
+export function readMediaKey(session, trackId, contentVersion) {
+  return checkedMediaKey(findMedia, session, trackId, contentVersion);
+}
+
+export async function withMediaKeyReader(work) {
+  const { find, close } = prepareMediaLookup(mediaLookup);
+  const read = (session, trackId, contentVersion) => contentVersion
+    ? readMediaKey(session, trackId, contentVersion)
+    : checkedMediaKey(find, session, trackId);
+  try {
+    return await work(read);
+  } finally {
+    close();
+  }
+}
+
+const uniqueTrackIds = ids => new Set(ids.filter(id => id != null).map(String));
+
+function playableRows(db, owner, batch) {
+  const rows = db.getAllSync(
+    `SELECT ${mediaFields} FROM media m
+     LEFT JOIN track_version USING (owner, track_id)
+     WHERE m.owner=? AND m.track_id IN (${batch.map(() => '?').join(',')})
+       AND ${visibleMedia}
+       AND (desired_version IS NULL OR m.version=desired_version)
+     ORDER BY m.verified_at DESC`, owner, ...batch,
+  );
+  const seen = new Set();
+  return rows.filter(row => {
+    if (seen.has(row.track_id)) return false;
+    seen.add(row.track_id);
+    return true;
+  });
+}
+
 // Check only the displayed collection or reserve, yielding between batches on large libraries.
-export async function readPlayableIds(session, trackIds) {
-  const ids = [...new Set(trackIds.filter(id => id != null).map(String))];
+export async function readPlayableIds(session, trackIds, files) {
+  if (files && (!files.current() || !isOfflineSessionCurrent(session))) return new Set();
+  files?.rows.clear();
+  files?.dirty.clear();
+  const ids = uniqueTrackIds(trackIds);
+  return files ? readProgressIds(session, ids, files) : readSelectedIds(session, ids);
+}
+
+function rememberFile(files, row) {
+  files?.rows.set(row.track_id, { track_id: row.track_id, path: row.path, bytes: row.bytes });
+}
+
+async function readSelectedIds(session, selected, files) {
+  const ids = [...selected];
   const ready = new Set();
   const batchSize = 32;
   for (let start = 0; start < ids.length; start += batchSize) {
     if (start) await new Promise(resolve => setTimeout(resolve, 0));
-    if (!isOfflineSessionCurrent(session)) return new Set();
+    if (!isOfflineSessionCurrent(session) || (files && !files.current())) return new Set();
     const batch = ids.slice(start, start + batchSize);
-    await useIndex(session, null, (db, owner) => {
-      const rows = db.getAllSync(
-        `SELECT m.track_id, m.owner, m.path, m.version, m.bytes FROM media m
-         LEFT JOIN track_version USING (owner, track_id)
-         WHERE m.owner=? AND m.track_id IN (${batch.map(() => '?').join(',')})
-           AND NOT EXISTS (SELECT 1 FROM download_exclusion e WHERE e.owner=m.owner AND e.track_id=m.track_id)
-           AND (desired_version IS NULL OR m.version=desired_version)
-         ORDER BY m.verified_at DESC`, owner, ...batch,
-      );
-      const seen = new Set();
-      for (const row of rows) {
-        if (seen.has(row.track_id)) continue;
-        seen.add(row.track_id);
-        if (verifiedMedia(db, session, row)) ready.add(row.track_id);
+    await withOfflineIndex(session, null, (db, owner) => {
+      if (files && !files.current()) return;
+      for (const row of playableRows(db, owner, batch)) {
+        if (verifiedMedia(db, session, row)) {
+          ready.add(row.track_id);
+          rememberFile(files, row);
+        }
       }
     });
   }
-  return isOfflineSessionCurrent(session) ? ready : new Set();
+  return isOfflineSessionCurrent(session) && (!files || files.current()) ? ready : new Set();
+}
+
+// A whole library can be thousands of files. Re-read the index and check
+// individual files only for uncertain results or concurrent version changes.
+export async function readCollectionPlayableIds(session, trackIds) {
+  return readProgressIds(session, uniqueTrackIds(trackIds));
+}
+
+async function readProgressIds(session, ids, files) {
+  const check = ids.size >= 32 && mediaFileChecker();
+  if (!check) return readSelectedIds(session, ids, files);
+  const ready = new Set();
+  const all = [...ids];
+  // Open playlists already queue concurrent changes in the hook. A one-shot
+  // library read needs its own watcher until all native batches have returned.
+  const watcher = files ?? watchPlayableFiles(session, ids);
+  const retry = files ? new Set() : watcher.dirty;
+  try {
+    for (let start = 0; start < all.length; start += MEDIA_BATCH_SIZE) {
+      if (!watcher.current()) return new Set();
+      const batch = all.slice(start, start + MEDIA_BATCH_SIZE);
+      const rows = await withOfflineIndex(session, null, (db, owner) =>
+        watcher.current() ? playableRows(db, owner, batch) : null,
+      );
+      if (!rows || !watcher.current()) return new Set();
+      if (!rows.length) {
+        if (start + MEDIA_BATCH_SIZE < all.length) await new Promise(resolve => setTimeout(resolve, 0));
+        continue;
+      }
+      const invalid = await check(rows);
+      if (!watcher.current()) return new Set();
+      if (!invalid) {
+        for (const id of batch) retry.add(id);
+        continue;
+      }
+      for (const row of rows) {
+        ready.add(row.track_id);
+        rememberFile(files, row);
+      }
+      for (const row of invalid) retry.add(row.track_id);
+    }
+    // A reservation can finish while the previous group is being looked up.
+    while (retry.size && watcher.current()) {
+      const dirty = [...retry];
+      retry.clear();
+      for (const id of dirty) {
+        ready.delete(id);
+        files?.rows.delete(id);
+      }
+      for (const id of await readSelectedIds(session, dirty, files)) ready.add(id);
+    }
+    return watcher.current() ? ready : new Set();
+  } finally {
+    if (!files) watcher.close();
+  }
+}
+
+// A progress update must also notice files deleted or truncated outside Puuk.
+// Recheck their size, but load SQLite rows only for changes or suspect paths.
+export async function refreshPlayableIds(session, previous, trackIds, files) {
+  const changedIds = uniqueTrackIds(trackIds);
+  const active = () => isOfflineSessionCurrent(session) && files.current();
+  if (!active()) return { readyIds: new Set(), changedIds };
+  for (const id of files.dirty) changedIds.add(id);
+  await recheckPlayableFiles(files, changedIds);
+  if (!active()) return { readyIds: new Set(), changedIds };
+  // A reservation or a restore in another collection may have completed
+  // while the file checks were on the native queue.
+  for (const id of files.dirty) changedIds.add(id);
+  files.dirty.clear();
+  for (const id of changedIds) files.rows.delete(id);
+  const selected = await readProgressIds(session, changedIds, files);
+  if (!active()) return { readyIds: new Set(), changedIds };
+  let readyIds = previous;
+  for (const id of changedIds) {
+    if (selected.has(id) === previous.has(id)) continue;
+    if (readyIds === previous) readyIds = new Set(previous);
+    if (selected.has(id)) readyIds.add(id);
+    else readyIds.delete(id);
+  }
+  return { readyIds, changedIds };
 }
 
 function indexedMedia(db, owner) {
@@ -355,14 +555,14 @@ const mediaTrack = row => (row.track && JSON.parse(row.track)) || { id: row.trac
 // Rank the published rows first. Wave verifies only the proposed queue against
 // the filesystem, then acquirePlayable checks the selected file again at play.
 export function listIndexedTracks(session) {
-  return useIndex(session, [], async (db, owner) => {
+  return withOfflineIndex(session, [], async (db, owner) => {
     const rows = await indexedMedia(db, owner);
     return isOfflineSessionCurrent(session) ? rows.map(mediaTrack) : [];
   });
 }
 
 export function listPlayableTracks(session) {
-  return useIndex(session, [], async (db, owner) => {
+  return withOfflineIndex(session, [], async (db, owner) => {
     const rows = await indexedMedia(db, owner);
     const tracks = [];
     let sliceStart = Date.now();
@@ -386,7 +586,7 @@ export function listPlayableTracks(session) {
 export function readLyrics(session, key) {
   const unknown = { state: 'unknown' };
   if (!keyMatches(session, key)) return Promise.resolve(unknown);
-  return useIndex(session, unknown, (db, owner) => {
+  return withOfflineIndex(session, unknown, (db, owner) => {
     const row = db.getFirstSync(
       'SELECT result FROM lyrics WHERE owner=? AND track_id=? AND version=?',
       owner,
@@ -404,7 +604,7 @@ export function saveLyricsResult(session, key, result) {
     (result.state === 'ready' && !result.payload)
   )
     return Promise.resolve(false);
-  return useIndex(session, false, (db, owner) => {
+  return withOfflineIndex(session, false, (db, owner) => {
     const previous = db.getFirstSync(
       'SELECT result FROM lyrics WHERE owner=? AND track_id=? AND version=?',
       owner,
@@ -438,13 +638,13 @@ const findJob = (db, session, owner, jobId) =>
   );
 
 export function queueDownload(session, trackId, reason, track) {
-  return useIndex(session, null, (db, owner) => {
+  return withOfflineIndex(session, null, (db, owner) => {
     const id = String(trackId);
     const transport =
       reason === 'foreground-favorites' ? 'foreground' : 'background';
     if (transport === 'foreground') {
       const restored = db.runSync('DELETE FROM download_exclusion WHERE owner=? AND track_id=?', owner, id).changes;
-      if (restored) notifyOfflineIndex({ type: 'download-restored', session, trackId: id });
+      if (restored) notifyTrackChange({ type: 'download-restored', session, trackId: id });
     } else if (exclusion(db, owner, id)) return null;
     db.runSync(
       `INSERT OR IGNORE INTO job (id, owner, activation_id, track_id, reason, transport)
@@ -507,20 +707,23 @@ export function reserveTransfer(session, jobId, descriptor, { localCopy = false 
       return { waitingForTransfer: true };
     const existing = findMedia(db, owner, String(trackId), contentVersion);
     if (!existing || !matchesFile(offlineFile(existing.path), contentLength)) return null;
+    versionRevisions.ensure(db);
     db.withTransactionSync(() => {
       bumpVersionRevision(db, owner, String(trackId));
       db.runSync('INSERT OR REPLACE INTO track_version VALUES (?, ?, ?)', owner, String(trackId), contentVersion);
       db.runSync("UPDATE job SET state='ready', schedule_state='ready', version=? WHERE id=?", contentVersion, jobId);
     });
+    notePlayableChange(trackId);
     return { mediaKey: mediaKey(session, String(trackId), contentVersion) };
   };
-  return useIndex(session, null, (db) => {
+  return withOfflineIndex(session, null, (db) => {
     if (!eligible(db)) return null;
     const job = findJob(db, session, owner, jobId);
     return withStorageAdmission(session, contentLength, () => {
     const operationId = createOfflineId();
     const stagingPath = `staging/${operationId}.part`;
     const finalPath = `media/${operationId}.mp3`;
+    versionRevisions.ensure(db);
     db.withTransactionSync(() => {
       bumpVersionRevision(db, owner, job.track_id);
       db.runSync(
@@ -542,6 +745,7 @@ export function reserveTransfer(session, jobId, descriptor, { localCopy = false 
         jobId,
       );
     });
+    notePlayableChange(job.track_id);
     if (job.transport === 'foreground') foregroundOperations.add(operationId);
     return {
       jobId,
@@ -559,7 +763,7 @@ export function attachNativeTask(
   operationId,
   { nativeSessionId, nativeTaskId },
 ) {
-  return useIndex(session, false, (db, owner) =>
+  return withOfflineIndex(session, false, (db, owner) =>
     Boolean(
       db.runSync(
         `UPDATE job SET native_session_id=?, native_task_id=? WHERE id=? AND operation_id=? AND owner=?
@@ -622,7 +826,7 @@ function finishPublication(db, session, job) {
   }
   foregroundOperations.delete(job.operation_id);
   const key = mediaKey(session, job.track_id, job.version);
-  notifyOfflineIndex({ type: 'published', session, mediaKey: key });
+  notifyTrackChange({ type: 'published', session, mediaKey: key });
   void pruneSupersededMedia(session, job.track_id).then(() => retryMediaCleanupFiles(session)).catch(() => {});
   void retryMediaCleanup(session).catch(() => {});
   return key;
@@ -632,7 +836,7 @@ export function publishVerifiedDownload(
   session,
   { jobId, operationId, receipt },
 ) {
-  return useIndex(session, null, (db, owner) => {
+  return withOfflineIndex(session, null, (db, owner) => {
     const job = findJob(db, session, owner, jobId);
     if (
       !job ||
@@ -674,7 +878,7 @@ export function resetTransfer(session, jobId, operationId) {
       void reapInactiveTransfers(active, [], { foregroundOnly: true }).catch(() => {});
     }
   }
-  return useIndex(session, false, (db, owner) => {
+  return withOfflineIndex(session, false, (db, owner) => {
     const job = findJob(db, session, owner, jobId);
     if (
       !job ||
@@ -708,7 +912,7 @@ export async function reconcileTransfers(
 ) {
   for (const completion of receipts)
     await publishVerifiedDownload(session, completion);
-  const jobs = await useIndex(session, [], (db, owner) =>
+  const jobs = await withOfflineIndex(session, [], (db, owner) =>
     db.getAllSync(
       "SELECT * FROM job WHERE owner=? AND activation_id=? AND state IN ('transferring','verifying')",
       owner,
@@ -727,7 +931,7 @@ export async function reconcileTransfers(
       continue;
     if (
       job.schedule_state !== 'cancelled' && job.verified &&
-      (await useIndex(session, null, (db) => {
+      (await withOfflineIndex(session, null, (db) => {
         const current = findJob(db, session, job.owner, job.id);
         return current?.state === 'verifying' &&
           current.operation_id === job.operation_id
@@ -774,7 +978,7 @@ export async function readDownloadStates(session, ids) {
   const states = new Map();
   for (let start = 0; start < unique.length; start += 256) {
     const batch = unique.slice(start, start + 256);
-    await useIndex(session, null, (db, owner) => {
+    await withOfflineIndex(session, null, (db, owner) => {
       const rows = db.getAllSync(
         `SELECT track_id, schedule_state FROM job WHERE owner=? AND activation_id=?
          AND transport='background' AND track_id IN (${batch.map(() => '?').join(',')})`,
@@ -802,14 +1006,14 @@ function downloadJob(row) {
 
 export function readDownloadJob(session, jobId) {
   if (typeof jobId !== 'string') return Promise.resolve(null);
-  return useIndex(session, null, (db, owner) => {
+  return withOfflineIndex(session, null, (db, owner) => {
     const row = findJob(db, session, owner, jobId);
     return row?.transport === 'background' ? downloadJob(row) : null;
   });
 }
 
 export function cancellableDownloadJobId(session, trackId) {
-  return useIndex(session, null, (db, owner) => db.getFirstSync(
+  return withOfflineIndex(session, null, (db, owner) => db.getFirstSync(
     `SELECT id FROM job WHERE owner=? AND activation_id=? AND track_id=?
      AND transport='background' AND schedule_state<>'ready'`,
     owner, session.activationId, String(trackId),
@@ -817,7 +1021,7 @@ export function cancellableDownloadJobId(session, trackId) {
 }
 
 export function listDownloadJobs(session) {
-  return useIndex(session, [], (db, owner) => measureTabTraceSync('downloads.read-jobs', () =>
+  return withOfflineIndex(session, [], (db, owner) => measureTabTraceSync('downloads.read-jobs', () =>
     db.getAllSync(
       "SELECT * FROM job WHERE owner=? AND activation_id=? AND transport='background'",
       owner, session.activationId,
@@ -829,7 +1033,7 @@ export function saveDownloadSchedule(
   session,
   { jobId, state, attempt, nextAttemptAt, handledOperation },
 ) {
-  return useIndex(session, false, (db, owner) => {
+  return withOfflineIndex(session, false, (db, owner) => {
     let changed = false;
     db.withTransactionSync(() => {
       if (state === 'cancelled') {
@@ -857,7 +1061,7 @@ export function saveDownloadSchedule(
 
 // Once the desired version is published, retire older copies, deferring leased files.
 export function pruneSupersededMedia(session, trackId) {
-  return useIndex(session, false, (db, owner) => {
+  return withOfflineIndex(session, false, (db, owner) => {
     db.runSync('CREATE TABLE IF NOT EXISTS media_cleanup (path TEXT PRIMARY KEY, owner TEXT NOT NULL)');
     db.runSync('CREATE TABLE IF NOT EXISTS media_superseded_pending (owner TEXT NOT NULL, track_id TEXT NOT NULL, PRIMARY KEY(owner,track_id))');
     let pending = false;
@@ -880,7 +1084,7 @@ export function pruneSupersededMedia(session, trackId) {
 // S3 may call this only after its own durable reason has been removed. A tombstone
 // is committed before unlink so a crash can finish cleanup without reusing a path.
 export function cleanupUnretainedMedia(session, trackId) {
-  return useIndex(session, false, (db, owner) => {
+  return withOfflineIndex(session, false, (db, owner) => {
     db.runSync(`CREATE TABLE IF NOT EXISTS media_cleanup (
       path TEXT PRIMARY KEY, owner TEXT NOT NULL
     )`);
@@ -917,14 +1121,14 @@ export function cleanupUnretainedMedia(session, trackId) {
           db.runSync('DELETE FROM media_cleanup WHERE path=? AND owner=?', row.path, owner);
         } catch { /* Retry this unique path on the next cleanup. */ }
       }
-      notifyOfflineIndex({ type: 'missing', session, trackId: String(trackId) });
+      notifyTrackChange({ type: 'missing', session, trackId: String(trackId) });
     }
     return allowed;
   });
 }
 
 export async function retryMediaCleanup(session) {
-  const pending = await useIndex(session, [], (db, owner) => {
+  const pending = await withOfflineIndex(session, [], (db, owner) => {
     db.runSync('CREATE TABLE IF NOT EXISTS media_cleanup_pending (owner TEXT NOT NULL, track_id TEXT NOT NULL, PRIMARY KEY(owner,track_id))');
     db.runSync('CREATE TABLE IF NOT EXISTS media_superseded_pending (owner TEXT NOT NULL, track_id TEXT NOT NULL, PRIMARY KEY(owner,track_id))');
     db.runSync('CREATE TABLE IF NOT EXISTS media_cleanup (path TEXT PRIMARY KEY, owner TEXT NOT NULL)');
@@ -938,7 +1142,7 @@ export async function retryMediaCleanup(session) {
 }
 
 async function retryMediaCleanupFiles(session) {
-  return useIndex(session, false, (db, owner) => {
+  return withOfflineIndex(session, false, (db, owner) => {
     cleanupMediaFiles(db, owner, session);
     return true;
   });

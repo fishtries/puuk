@@ -67,3 +67,111 @@ test('Expo Go keeps the existing development index when native modules are absen
   expect(mockCreate).toHaveBeenCalledWith('file:///Documents/puuk-offline');
   expect(openDatabaseAsync).toHaveBeenCalledWith('index.sqlite', {}, 'file:///Documents/puuk-offline');
 });
+
+test('an optional index build can fail without blocking offline access', async () => {
+  const db = {
+    getFirstAsync: async () => ({ user_version: 1 }),
+    execAsync: jest.fn(async sql => {
+      if (sql.includes('CREATE INDEX')) throw Error('SQLITE_FULL');
+    }),
+  };
+  openDatabaseAsync.mockResolvedValue(db);
+  expect(await storage.offlineDatabase()).toBe(db);
+  expect(db.execAsync.mock.calls.some(([sql]) => sql.includes('CREATE INDEX'))).toBe(true);
+});
+
+test('the offline index still rejects a failed required migration', async () => {
+  openDatabaseAsync.mockResolvedValue({
+    getFirstAsync: async () => ({ user_version: 1 }),
+    execAsync: async sql => {
+      if (sql.includes('CREATE TABLE')) throw Error('SQLITE_FULL');
+    },
+  });
+  await expect(storage.offlineDatabase()).rejects.toThrow('SQLITE_FULL');
+});
+
+test('existing version 1 downloads and saved collections survive opening and reopening', async () => {
+  const { DatabaseSync } = process.getBuiltinModule('node:sqlite');
+  const raw = new DatabaseSync(':memory:');
+  const open = async () => {
+    jest.isolateModules(() => { storage = require('../storage'); });
+    await storage.offlineDatabase();
+  };
+  openDatabaseAsync.mockResolvedValue({
+    getFirstAsync: async sql => raw.prepare(sql).get(),
+    execAsync: async sql => raw.exec(sql),
+    withTransactionAsync: async work => work(),
+  });
+  try {
+    await open();
+    raw.exec(`
+      DROP TABLE track_version_revision;
+      DROP INDEX reason_collection;
+      DROP INDEX media_recent;
+      INSERT INTO media VALUES ('me','7','v','media/ff.mp3',512,'audio/mpeg',NULL,42);
+      INSERT INTO retention_reason VALUES ('me','7','album','3',NULL);
+      INSERT INTO saved_collection VALUES ('me','album','3');
+    `);
+    await open();
+    raw.exec("INSERT INTO track_version_revision VALUES ('me','7',17)");
+    await open();
+    expect(raw.prepare('PRAGMA user_version').get().user_version).toBe(1);
+    expect(raw.prepare('PRAGMA integrity_check').get().integrity_check).toBe('ok');
+    expect(raw.prepare(`
+      SELECT path, revision, kind, id FROM media
+      JOIN track_version_revision USING(owner,track_id)
+      JOIN retention_reason USING(owner,track_id)
+      JOIN saved_collection USING(owner,kind,id)
+    `).all()).toEqual([{ path: 'media/ff.mp3', revision: 17, kind: 'album', id: '3' }]);
+    expect(raw.prepare("SELECT count(*) n FROM sqlite_schema WHERE name IN ('media_recent','reason_collection')").get().n).toBe(2);
+  } finally {
+    raw.close();
+  }
+});
+
+test('an old database can still play media when creating previously lazy tables hits SQLITE_FULL', async () => {
+  const { DatabaseSync } = process.getBuiltinModule('node:sqlite');
+  const raw = new DatabaseSync(':memory:');
+  const db = {
+    getFirstAsync: async sql => raw.prepare(sql).get(),
+    execAsync: async sql => raw.exec(sql),
+    execSync: jest.fn(sql => raw.exec(sql)),
+    withTransactionAsync: async work => work(),
+  };
+  openDatabaseAsync.mockResolvedValue(db);
+  try {
+    await storage.offlineDatabase();
+    raw.exec(`
+      DROP TABLE track_version_revision;
+      DROP TABLE retention_reason;
+      DROP TABLE saved_collection;
+      DROP INDEX media_recent;
+      INSERT INTO activation VALUES (1,'me','current');
+      INSERT INTO media VALUES ('me','7','v','media/ff.mp3',512,'audio/mpeg',NULL,42);
+      VACUUM;
+    `);
+    const pages = raw.prepare('PRAGMA page_count').get().page_count;
+    raw.exec(`PRAGMA max_page_count=${pages}`);
+    let schema;
+    jest.isolateModules(() => {
+      storage = require('../storage');
+      schema = require('../schema');
+    });
+    expect(await storage.offlineDatabase()).toBe(db);
+    expect(raw.prepare('SELECT path FROM media JOIN activation USING(owner)').get().path).toBe('media/ff.mp3');
+    expect(() => schema.retainedCollections.ensure(db)).toThrow(/full/i);
+    expect(() => schema.versionRevisions.ensure(db)).toThrow(/full/i);
+    raw.exec(`PRAGMA max_page_count=${pages + 12}`);
+    db.execSync.mockClear();
+    for (let i = 0; i < 2; i++) {
+      schema.retainedCollections.ensure(db);
+      schema.versionRevisions.ensure(db);
+    }
+    expect(db.execSync).toHaveBeenCalledTimes(2);
+    expect(raw.prepare(`SELECT count(*) n FROM sqlite_schema WHERE name IN
+      ('track_version_revision','retention_reason','saved_collection')`).get().n).toBe(3);
+    expect(raw.prepare('PRAGMA integrity_check').get().integrity_check).toBe('ok');
+  } finally {
+    raw.close();
+  }
+});

@@ -4,7 +4,7 @@ import { FlatList, TouchableOpacity } from 'react-native';
 import AlbumScreen from '../AlbumScreen';
 import CollectionOptions from '../../../shared/components/CollectionOptions';
 import { authFetch } from '../../../shared/api/api';
-import { readPlayableIds } from '../../../offline';
+import { readPlayableIds, refreshPlayableIds } from '../../../offline';
 import { isCollectionSaved, removeOfflineCollection, saveOfflineCollection } from '../../../offline/collections';
 
 jest.mock('../../../shared/api/api', () => ({
@@ -28,6 +28,8 @@ jest.mock('../../../offline', () => ({
   isOfflineSessionCurrent: value => value === mockSession,
   readCollection: async () => mockSnapshot,
   readPlayableIds: jest.fn(async (_, ids) => new Set(ids)),
+  refreshPlayableIds: jest.fn(),
+  watchPlayableFiles: () => ({ close() {} }),
   subscribeOfflineIndex: listener => {
     mockListeners.add(listener);
     return () => mockListeners.delete(listener);
@@ -81,31 +83,35 @@ test('album skips unrelated offline events and coalesces updates during a read',
   });
   try {
     readPlayableIds.mockClear();
+    refreshPlayableIds.mockClear();
     await act(async () => {
       emit({ type: 'published', mediaKey: { trackId: 'other' } });
       emit({ type: 'collection', kind: 'playlist', collectionId: 'saved' });
       emit({ type: 'missing', session: {}, mediaKey: { trackId: '0' } });
     });
     expect(readPlayableIds).not.toHaveBeenCalled();
+    expect(refreshPlayableIds).not.toHaveBeenCalled();
 
     let finishRead;
-    readPlayableIds
-      .mockImplementationOnce(
-        () => new Promise((resolve) => { finishRead = resolve; }),
-      )
-      .mockResolvedValueOnce(new Set(['0']));
+    refreshPlayableIds.mockImplementationOnce(
+      () => new Promise((resolve) => { finishRead = resolve; }),
+    );
+    readPlayableIds.mockResolvedValueOnce(new Set(['0']));
     await act(async () => {
       emit({ type: 'published', mediaKey: { trackId: '0' } });
       emit({ type: 'version', trackId: '0' });
       emit({ type: 'missing' });
     });
-    expect(readPlayableIds).toHaveBeenCalledTimes(1);
-    expect(readPlayableIds).toHaveBeenCalledWith(mockSession, ['0']);
+    expect(refreshPlayableIds).toHaveBeenCalledTimes(1);
+    expect(refreshPlayableIds).toHaveBeenCalledWith(mockSession, new Set(['0']), ['0'], expect.any(Object));
+    expect(readPlayableIds).not.toHaveBeenCalled();
 
     await act(async () => {
-      finishRead(new Set());
+      finishRead({ readyIds: new Set(), changedIds: ['0'] });
     });
-    expect(readPlayableIds).toHaveBeenCalledTimes(2);
+    expect(refreshPlayableIds).toHaveBeenCalledTimes(1);
+    expect(readPlayableIds).toHaveBeenCalledTimes(1);
+    expect(readPlayableIds).toHaveBeenCalledWith(mockSession, ['0'], expect.any(Object));
     const downloaded = renderer.root.findAllByType(TouchableOpacity)
       .find(({ props }) => props.accessibilityLabel === 'Album downloaded');
     expect(downloaded.props.disabled).toBe(true);
@@ -150,7 +156,7 @@ test('download button saves the whole album and removal is available in its menu
     const menu = renderer.root.findByType(CollectionOptions);
     expect(menu.props.actions.map(({ id }) => id)).toContain('remove_download');
 
-    readPlayableIds.mockResolvedValue(new Set(['1', '2']));
+    refreshPlayableIds.mockResolvedValueOnce({ readyIds: new Set(['1', '2']), changedIds: ['2'] });
     await act(async () => {
       mockListeners.forEach((listener) => listener({
         type: 'published', session: mockSession, trackId: '2',

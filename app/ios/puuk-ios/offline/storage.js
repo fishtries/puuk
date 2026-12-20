@@ -1,5 +1,6 @@
 import { Directory, File, Paths } from 'expo-file-system';
 import { Platform } from 'react-native';
+import { retainedCollections, versionRevisions } from './schema';
 
 export const getOfflineRootUri = () =>
   new Directory(Paths.document, 'puuk-offline').uri;
@@ -97,6 +98,22 @@ export function offlineDatabase() {
         owner TEXT NOT NULL, track_id TEXT NOT NULL, cleanup_after INTEGER NOT NULL,
         PRIMARY KEY(owner, track_id)
       )`);
+      try {
+        await db.execAsync(`${versionRevisions.sql}; ${retainedCollections.sql}`);
+      } catch {
+        versionRevisions.defer(db);
+        retainedCollections.defer(db);
+        return db;
+      }
+      // Build once, off the JS thread. A failed index build (e.g. low disk
+      // space) must leave existing downloads accessible via the primary keys.
+      try {
+        await db.execAsync(`CREATE INDEX IF NOT EXISTS reason_collection
+          ON retention_reason(owner, kind, id, track_id);
+        CREATE INDEX IF NOT EXISTS media_recent
+          ON media(owner, verified_at, track_id)
+          WHERE verified_at < ${Number.MAX_SAFE_INTEGER}`);
+      } catch { /* Retry on the next open. */ }
       return db;
     })().catch((error) => {
       connection = null;

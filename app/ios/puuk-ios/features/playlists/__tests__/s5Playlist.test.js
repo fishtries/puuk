@@ -3,7 +3,7 @@ import TestRenderer, { act } from 'react-test-renderer';
 import { FlatList, Alert, TouchableOpacity } from 'react-native';
 import PlaylistScreen from '../PlaylistScreen';
 import { authFetch } from '../../../shared/api/api';
-import { readPlayableIds } from '../../../offline';
+import { readPlayableIds, refreshPlayableIds } from '../../../offline';
 import { isCollectionSaved, removeOfflineCollection, saveOfflineCollection } from '../../../offline/collections';
 import { TrackCardContext } from '../../../shared/components/TrackCard';
 import CollectionDownloadIcon from '../../../shared/components/CollectionDownloadIcon';
@@ -30,6 +30,8 @@ jest.mock('../../../offline', () => ({
   isOfflineSessionCurrent: value => value === mockSession,
   readCollection: async () => mockSnapshot,
   readPlayableIds: jest.fn(async () => new Set()),
+  refreshPlayableIds: jest.fn(),
+  watchPlayableFiles: () => ({ close() {} }),
   subscribeOfflineIndex: listener => {
     mockListeners.add(listener);
     return () => mockListeners.delete(listener);
@@ -91,7 +93,7 @@ test('favorites download the entire list and only highlight when all tracks are 
     const button = (label) => renderer.root.findAllByType(TouchableOpacity)
       .find((node) => node.props.accessibilityLabel === label);
     expect(readPlayableIds).toHaveBeenCalledTimes(1);
-    expect(readPlayableIds).toHaveBeenCalledWith(mockSession, ['0', '1', '2']);
+    expect(readPlayableIds).toHaveBeenCalledWith(mockSession, ['0', '1', '2'], expect.any(Object));
     for (const title of ['Ready', 'Pending', 'Unchanged']) {
       expect(button(`${title} downloaded`)).toBeUndefined();
       expect(button(`Download ${title}`)).toBeUndefined();
@@ -109,7 +111,7 @@ test('favorites download the entire list and only highlight when all tracks are 
     );
     expect(icon().props.complete).toBe(false);
 
-    readPlayableIds.mockResolvedValueOnce(new Set(['0', '1', '2']));
+    refreshPlayableIds.mockResolvedValueOnce({ readyIds: new Set(['0', '1', '2']), changedIds: ['1', '2'] });
     await act(async () => {
       mockListeners.forEach((listener) =>
         listener({ type: 'published', session: mockSession, trackId: '2' }),
@@ -118,7 +120,7 @@ test('favorites download the entire list and only highlight when all tracks are 
     expect(icon().props.complete).toBe(true);
     expect(button('Playlist downloaded').props.disabled).toBe(true);
 
-    readPlayableIds.mockResolvedValueOnce(new Set(['1', '2']));
+    refreshPlayableIds.mockResolvedValueOnce({ readyIds: new Set(['1', '2']), changedIds: ['0'] });
     await act(async () => {
       mockListeners.forEach((listener) =>
         listener({ type: 'download-excluded', session: mockSession, trackId: '0' }),
@@ -164,7 +166,7 @@ test('ordinary playlists expose download removal in the header menu after saving
     );
     expect(options().actions.map(({ id }) => id)).toEqual(['edit', 'delete', 'remove_download']);
     expect(renderer.root.findByType(CollectionDownloadIcon).props.complete).toBe(false);
-    readPlayableIds.mockResolvedValueOnce(new Set(['1', '2']));
+    refreshPlayableIds.mockResolvedValueOnce({ readyIds: new Set(['1', '2']), changedIds: ['1', '2'] });
     await act(async () => {
       mockListeners.forEach((listener) => listener({ type: 'published', session: mockSession, trackId: '2' }));
     });

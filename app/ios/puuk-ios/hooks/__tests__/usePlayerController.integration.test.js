@@ -10,6 +10,7 @@ import {
 } from '../../shared/api/api';
 import { recordPlayStart } from '../../shared/api/artists';
 import { resolveLockScreenCover } from '../../shared/media/CoverImage';
+import { createOfflineOutbox } from '../../offline/outbox';
 import { recordOutcome, recordStarted } from '../../offline/outbox/runtime';
 import { createOfflineId } from '../../offline/session';
 import { selectLocalWaveTracks } from '../../offline/wave';
@@ -741,6 +742,99 @@ describe('usePlayerController with accepted real coordinator', () => {
     expect(mockPlayer.intent).toBe('pause');
   });
 
+  test.each(['route loss', 'interruption', 'no event', 'button', 'no pause'])(
+    'next ticket arrives after %s between sources',
+    async (action) => {
+      await select('A');
+      await progress();
+      let release;
+      mockCoordinator.resolveMedia = () => new Promise(resolve => { release = resolve; });
+      await select('B');
+      expect(mockPlayer.attempt).toBeNull();
+      mockPlayer.playForAttempt.mockClear();
+      await act(async () => {
+        if (action === 'route loss') mockPlayer.pause();
+        if (action === 'interruption') {
+          mockPlayer.intent = 'interrupted';
+          mockPlayer.revision++;
+          mockPlayer.emit({ nativeEvent: 'intent' });
+        }
+        if (action === 'no event') {
+          // Older native binaries drop all events when there is no AVPlayerItem.
+          mockPlayer.intent = 'pause';
+          mockPlayer.revision++;
+        }
+        if (action === 'button') await controller.togglePlayPause();
+      });
+      if (action === 'route loss' || action === 'interruption')
+        expect(controller.currentPlayback.intent).toBe('pause');
+      await act(async () => {
+        release({ uri: 'https://puuk.app/api/stream/B', headers: {} });
+        await flush();
+      });
+      expect(controller.currentTrack.id).toBe('B');
+      expect(mockPlayer.attempt).toBe(controller.currentPlayback.sourceAttemptId);
+      expect(recordPlayStart).toHaveBeenCalledTimes(1);
+      if (action !== 'no pause') {
+        expect(mockPlayer.playForAttempt).not.toHaveBeenCalled();
+        expect(mockPlayer.play).not.toHaveBeenCalled();
+        expect(controller.currentPlayback).toMatchObject({ intent: 'pause', error: null });
+        expect(scheduler.setPlaybackPressure).toHaveBeenLastCalledWith(
+          expect.objectContaining({ phase: 'suspended' }),
+        );
+        await act(async () => controller.togglePlayPause());
+      }
+      expect(mockPlayer.playForAttempt).toHaveBeenCalledTimes(1);
+      await progress();
+      expect(controller.currentPlayback.status).toBe('playing');
+      expect(recordPlayStart).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  test('explicit Play while the ticket is pending supersedes the previous native pause', async () => {
+    await select('A');
+    let release;
+    mockCoordinator.resolveMedia = () => new Promise(resolve => { release = resolve; });
+    await select('B');
+    mockPlayer.playForAttempt.mockClear();
+    let oldPause;
+    await act(async () => {
+      mockPlayer.pause();
+      oldPause = mockPlayer.event({ nativeEvent: 'intent' });
+    });
+    await act(async () => controller.togglePlayPause());
+    expect(mockPlayer.playForAttempt).not.toHaveBeenCalled();
+    await act(async () => {
+      mockPlayer.emit(oldPause);
+      release({ uri: 'https://puuk.app/api/stream/B', headers: {} });
+      await flush();
+    });
+    expect(mockPlayer.playForAttempt).toHaveBeenCalledTimes(1);
+    expect(mockPlayer.intent).toBe('play');
+    expect(controller.currentPlayback.status).toBe('starting');
+  });
+
+  test('native pause during a Wave ticket stops the automatic switch to a download', async () => {
+    authFetch.mockResolvedValueOnce({ ok: true, json: async () => [track('A'), track('B')] });
+    selectLocalWaveTracks.mockResolvedValue({ tracks: [track('C')], reserveIds: new Set(['C']) });
+    mockAcquirePlayable.mockImplementation(async (_session, id) =>
+      id === 'C' ? { uri: 'file:///C', release() {} } : null,
+    );
+    let release, start;
+    mockCoordinator.resolveMedia = () => new Promise(resolve => { release = resolve; });
+    await act(async () => { start = controller.startWave(); await flush(); });
+    expect(mockPlayer.attempt).toBeNull();
+    await act(async () => mockPlayer.pause());
+    await advance(700);
+    expect(controller.currentTrack.id).toBe('A');
+    await act(async () => {
+      release({ uri: 'https://puuk.app/api/stream/A', headers: {} });
+      await start;
+    });
+    expect(mockPlayer.playForAttempt).not.toHaveBeenCalled();
+    expect(controller.currentPlayback.intent).toBe('pause');
+  });
+
   test('applies only the latest seek when a pending source loads and honors pause', async () => {
     let resolveTicket;
     mockCoordinator.resolveMedia = () => new Promise(resolve => { resolveTicket = resolve; });
@@ -1244,6 +1338,37 @@ describe('usePlayerController with accepted real coordinator', () => {
     expect(recordStarted).not.toHaveBeenCalled();
   });
 
+  it('passes a genre episode through outbox validation once at progress and once at finish', async () => {
+    const enqueuePlayback = jest.fn().mockResolvedValue(true);
+    const outbox = createOfflineOutbox({
+      storage: { enqueuePlayback },
+      isSessionCurrent: session => session === mockActiveSession,
+    });
+    recordStarted.mockImplementationOnce(outbox.recordStarted);
+    recordOutcome.mockImplementationOnce(outbox.recordOutcome);
+    authFetch.mockResolvedValue({ ok: true, json: async () => ({
+      tracks: [track('A')], exhausted: true, next_cursor: null,
+    }) });
+    await act(async () => { await controller.startGenreMix({ kind: 'family', id: 'electronic' }); await flush(); });
+    expect(recordStarted).not.toHaveBeenCalled();
+    await progress(0.1);
+    await progress(0.2);
+    await act(async () => {
+      mockPlayer.emit({ nativeEvent: 'finish', playing: false, didJustFinish: true, currentTime: 100 });
+      await flush();
+    });
+    expect(recordStarted).toHaveBeenCalledTimes(1);
+    expect(recordOutcome).toHaveBeenCalledTimes(1);
+    const identity = { playback_id: 'play-1', context: 'genre', occurred_at: recordStarted.mock.calls[0][1].occurredAt };
+    expect(enqueuePlayback.mock.calls).toEqual([
+      [mockSession, { kind: 'history', trackId: 'A', eventId: 'play-1', body: identity }],
+      [mockSession, { kind: 'feedback', trackId: 'A', eventId: 'play-1', body: {
+        ...identity, event_id: 'play-1', track_id: 'A', event_type: 'finish',
+        listen_duration_ms: 200, track_duration_ms: 100000, client: 'ios',
+      } }],
+    ]);
+  });
+
   it('continues a genre mix by cursor after manual queue entries and does not request the general wave', async () => {
     const pages = [
       { tracks: [track('A'), track('B')], exhausted: false, next_cursor: 'cursor-1' },
@@ -1285,11 +1410,17 @@ describe('usePlayerController with accepted real coordinator', () => {
     expect(controller.queueControls.autoplayEnabled).toBe(false);
     expect(authFetch.mock.calls[0][1].body.exclude_ids).toEqual([]);
     const observed = [controller.currentTrack.id];
+    await progress(0.1);
     await act(async () => { await controller.fetchNextTrack({ finished: true }); await flush(); });
     observed.push(controller.currentTrack.id);
+    await progress(0.1);
     await act(async () => { await controller.fetchNextTrack({ finished: true }); await flush(); });
     observed.push(controller.currentTrack.id);
+    await progress(0.1);
     expect(observed).toEqual(['A', 'D', 'B']);
+    expect(recordStarted.mock.calls.map(([, play]) => [play.trackId, play.context])).toEqual([
+      ['A', 'genre'], ['D', 'manual'], ['B', 'genre'],
+    ]);
   });
 
   it('keeps parent cursor across a failed page retry and excludes played manual IDs', async () => {
@@ -1453,6 +1584,10 @@ describe('usePlayerController with accepted real coordinator', () => {
     expect(mockReadMediaKey).toHaveBeenCalledWith(mockSession, 'D');
     expect(mockReadMediaKey).toHaveBeenCalledWith(mockSession, 'B');
     expect(mockCoordinator.getState().current.source).toBe('local');
+    await progress(0.1);
+    expect(recordStarted).toHaveBeenCalledWith(mockSession, expect.objectContaining({
+      trackId: 'B', context: 'genre', playbackId: 'play-1',
+    }));
   });
 
   it('clears loading and rejects a late initial page after queue clear or source replacement', async () => {

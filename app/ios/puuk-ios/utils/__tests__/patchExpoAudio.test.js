@@ -1289,7 +1289,8 @@ function withoutPitchInheritance(source) {
 function installHistoricalGeneration(ios, generation) {
   const previousScript = path.join(path.dirname(ios), 'historical-patch.cjs');
   let source = fs.readFileSync(script, 'utf8')
-    .replace('  patchPlaybackReliability();', '');
+    .replace('  patchSelectionIntent();', '');
+  if (generation < 14) source = source.replace('  if (!hasPlaybackReliability) patchPlaybackReliability();', '');
   if (generation < 13) source = source.replace('  if (!hasLyricsClock) patchLyricsClock();', '');
   if (generation < 12) source = source.replace('  if (!hasFavoriteTitles) patchFavoriteTitles();', '');
   if (generation < 11) source = source.replace('    patchLockScreenHandoff();', '');

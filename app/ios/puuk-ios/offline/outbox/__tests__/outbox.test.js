@@ -242,6 +242,64 @@ test('keeps immutable playback payloads and original occurrence across response 
   ).toThrow('Invalid');
 });
 
+test('genre plays survive an older Brain, a database reopen and a lost feedback receipt', async () => {
+  const outbox = instance();
+  const start = { ...play, context: 'genre' };
+  const finish = { ...outcome, context: 'genre' };
+  await outbox.recordStarted(alice, start);
+  await outbox.recordOutcome(alice, finish);
+  expect(await outbox.recordStarted(alice, start)).toBe(false);
+  expect(await outbox.recordOutcome(alice, finish)).toBe(false);
+  await outbox.recordStarted(alice, { ...play, context: 'manual', playbackId: 'play-2' });
+  await outbox.recordOutcome(alice, { ...outcome, context: 'manual', playbackId: 'play-2' });
+
+  const oldBrain = () => response(422, {
+    detail: [{ type: 'literal_error', loc: ['body', 'context'], input: 'genre' }],
+  });
+  authFetch.mockResolvedValueOnce(oldBrain()).mockResolvedValueOnce(oldBrain());
+  const pending = await outbox.drain(alice);
+  expect(pending).toMatchObject({ state: 'pending', settled: [
+    { eventId: 'play-2', kind: 'history', state: 'synced' },
+    { eventId: 'play-2', kind: 'feedback', state: 'synced' },
+  ] });
+  const sent = () => authFetch.mock.calls.map(([url, { method, body }]) => ({ url, method, body }));
+  const firstBatch = sent();
+  const pair = firstBatch.slice(0, 2);
+  const identity = { playback_id: play.playbackId, occurred_at: play.occurredAt, context: 'genre' };
+  expect(pair).toEqual([
+    { url: 'https://one.test/api/tracks/track/history', method: 'PUT', body: identity },
+    { url: 'https://one.test/api/wave/feedback', method: 'PUT', body: {
+      ...identity, event_id: play.playbackId, track_id: 'track', event_type: 'finish',
+      listen_duration_ms: 2000, track_duration_ms: 2000, client: 'ios',
+    } },
+  ]);
+
+  db.close();
+  db = new DatabaseSync(join(tempDir, 'index.sqlite'));
+  now = pending.nextDueAt;
+  const restarted = instance();
+  authFetch.mockImplementationOnce(authFetch.getMockImplementation())
+    .mockRejectedValueOnce(new Error('response lost'));
+  const retried = await restarted.drain(alice);
+  expect(retried).toMatchObject({ state: 'pending', settled: [{ kind: 'history', state: 'synced' }] });
+  now = retried.nextDueAt;
+  expect(await restarted.drain(alice)).toMatchObject({
+    state: 'drained', settled: [{ kind: 'feedback', state: 'synced' }],
+  });
+  expect(sent()).toEqual([...firstBatch, ...pair, pair[1]]);
+});
+
+test('other genre validation errors remain terminal', async () => {
+  const outbox = instance();
+  await outbox.recordOutcome(alice, { ...outcome, context: 'genre' });
+  authFetch.mockResolvedValueOnce(response(422, {
+    detail: [{ type: 'literal_error', loc: ['body', 'event_type'] }],
+  }));
+  expect(await outbox.drain(alice)).toMatchObject({
+    state: 'drained', settled: [{ kind: 'feedback', state: 'failed' }],
+  });
+});
+
 test('a Wave restart keeps its search and opening markers through offline replay', async () => {
   await instance().recordOutcome(alice, {
     ...outcome, outcome: 'skip', waveSearchId: 'search-1', waveOpening: true, waveRestarted: true,

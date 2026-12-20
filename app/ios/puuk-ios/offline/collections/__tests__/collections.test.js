@@ -1,6 +1,9 @@
 import {
   saveOfflineCollection,
   removeOfflineCollection,
+  releaseRetentionForCleanup,
+  reconcileRetention,
+  listReasonTracks,
   setRetentionReason,
   listRetentionReasons,
   collectionProgress,
@@ -10,12 +13,16 @@ import {
   cancelBackgroundDownload,
 } from '../../downloads/runtime';
 import { overlayFavorites } from '../runtime';
+import { cleanupUnretainedMedia, displayTrack, readMediaKey } from '../..';
+import { notePlayableChange } from '../../playableFiles';
+import { notifyOfflineIndex, ownerKey } from '../../session';
 
 let mockDb,
   mockCurrent = true,
   mockJobs = [],
   mockReady = new Set();
 jest.mock('../../storage', () => ({ offlineDatabase: async () => mockDb }));
+jest.mock('../../playableFiles', () => ({ notePlayableChange: jest.fn() }));
 jest.mock('../../session', () => ({
   ownerKey: (o) => JSON.stringify([o.origin, o.userId]),
   notifyOfflineIndex: jest.fn(),
@@ -26,18 +33,22 @@ jest.mock('../../downloads/runtime', () => ({
   cancelBackgroundDownload: jest.fn(async () => true),
 }));
 jest.mock('../..', () => ({
-  excludedDownloads: async () => new Set(),
+  excludedDownloads: async (session) => new Set(mockDb.getAllSync(
+    'SELECT track_id FROM download_exclusion WHERE owner=?',
+    JSON.stringify([session.owner.origin, session.owner.userId]),
+  ).map(row => row.track_id)),
   isOfflineSessionCurrent: () => mockCurrent,
-  displayTrack: (track) =>
-    track && track.id != null ? { id: track.id, title: track.title } : null,
+  displayTrack: jest.fn((track) =>
+    track && track.id != null ? { id: track.id, title: track.title } : null),
   cancellableDownloadJobId: async (_, id) =>
     mockJobs.find(job => job.trackId === id && job.state !== 'ready')?.jobId ?? null,
   readDownloadStates: async () => new Map(mockJobs.map(job => [String(job.trackId), job.state])),
   cleanupUnretainedMedia: jest.fn(async () => true),
   retryMediaCleanup: jest.fn(async () => {}),
-  readPlayableIds: async (_session, ids) => new Set(ids.filter(id => mockReady.has(id))),
-  readMediaKey: async (_session, id) =>
-    mockReady.has(String(id)) ? { trackId: id } : null,
+  readCollectionPlayableIds: async (_session, ids) => new Set(ids.filter(id => mockReady.has(id))),
+  withMediaKeyReader: work => work(jest.requireMock('../..').readMediaKey),
+  readMediaKey: jest.fn(async (_session, id) =>
+    mockReady.has(String(id)) ? { trackId: id } : null),
 }));
 jest.mock('../../outbox/runtime', () => ({
   getRatingOverlay: jest.fn(),
@@ -57,6 +68,16 @@ beforeEach(() => {
   db.exec(
     'CREATE TABLE activation(singleton INTEGER, owner TEXT, activation_id TEXT); CREATE TABLE collection(owner TEXT, kind TEXT, id TEXT, title TEXT, tracks TEXT, updated_at INTEGER, PRIMARY KEY(owner,kind,id));',
   );
+  db.exec('CREATE TABLE download_exclusion(owner TEXT, track_id TEXT, cleanup_after INTEGER, PRIMARY KEY(owner,track_id))');
+  db.exec(`CREATE TABLE retention_reason (
+    owner TEXT NOT NULL, track_id TEXT NOT NULL, kind TEXT NOT NULL, id TEXT NOT NULL,
+    track TEXT, PRIMARY KEY(owner, track_id, kind, id)
+  );
+  CREATE TABLE saved_collection (
+    owner TEXT NOT NULL, kind TEXT NOT NULL, id TEXT NOT NULL,
+    PRIMARY KEY(owner, kind, id)
+  );
+  CREATE INDEX reason_collection ON retention_reason(owner, kind, id, track_id);`);
   db.prepare('INSERT INTO activation VALUES (1, ?, ?)').run(
     JSON.stringify(['https://test', '1']),
     'a',
@@ -186,16 +207,21 @@ test('stale collection response cannot replace a newer snapshot or resurrect a r
 });
 
 test('restores a large collection in batches and preserves repeated entries across batches', async () => {
-  const tracks = Array.from({ length: 212 }, (_, index) => ({ id: index, title: String(index) }));
+  const tracks = Array.from({ length: 513 }, (_, index) => ({ id: index, title: String(index) }));
   tracks.push({ id: 0, title: 'Updated' });
   mockReady = new Set(tracks.map(track => String(track.id)));
   const write = jest.spyOn(mockDb, 'runSync');
-  await saveOfflineCollection(session, a, { title: 'Favorites', tracks });
+  const reads = jest.spyOn(mockDb, 'getAllSync');
+  await saveOfflineCollection(session, a, { title: 'Favorites', tracks }, { includeExcluded: true });
+  expect(displayTrack).toHaveBeenCalledTimes(tracks.length);
+  expect(readMediaKey).toHaveBeenCalledTimes(513);
+  expect(reads.mock.calls.filter(([sql]) => sql.includes('FROM retention_reason') && sql.includes('LIMIT 1'))).toHaveLength(9);
+  expect(reads.mock.calls.filter(([sql]) => sql.includes('DELETE FROM download_exclusion'))).toHaveLength(3);
   const retained = mockDb.getAllSync('SELECT track_id, track FROM retention_reason');
-  expect(retained).toHaveLength(212);
+  expect(retained).toHaveLength(513);
   expect(JSON.parse(retained.find(row => row.track_id === '0').track).title).toBe('Updated');
   expect(JSON.parse(mockDb.getFirstSync('SELECT tracks FROM collection').tracks)).toEqual(tracks);
-  expect(write.mock.calls.filter(([sql]) => sql.startsWith('INSERT OR REPLACE INTO retention_reason'))).toHaveLength(3);
+  expect(write.mock.calls.filter(([sql]) => sql.startsWith('INSERT INTO retention_reason'))).toHaveLength(3);
 });
 
 test('an explicit download can seed a missing snapshot without overwriting a newer one', async () => {
@@ -209,4 +235,157 @@ test('an explicit download can seed a missing snapshot without overwriting a new
   const newer = read();
   await saveOfflineCollection(session, a, { title: 'Favorites', tracks: [one, two] }, options);
   expect(read()).toEqual(newer);
+});
+
+test('equal snapshots advance the revision and still recover a lost file', async () => {
+  const collection = { title: 'A', tracks: [one, two] };
+  const revision = () => mockDb.getFirstSync('SELECT updated_at FROM collection').updated_at;
+  mockReady = new Set(['1', '2']);
+  await saveOfflineCollection(session, a, collection);
+  const before = revision();
+  mockReady.delete('2');
+  const options = { expectedUpdatedAt: before, replaceSnapshot: true, requireSaved: true };
+  expect(await saveOfflineCollection(session, a, collection, options)).toBe(true);
+  expect(revision()).toBeGreaterThan(before);
+  expect(await saveOfflineCollection(session, a, collection, options)).toBe(false);
+  expect(notifyOfflineIndex).toHaveBeenCalledTimes(2);
+  expect(notifyOfflineIndex).toHaveBeenLastCalledWith({
+    type: 'collection', session, ...a, snapshotChanged: true,
+  });
+  expect(enqueueBackgroundDownload).toHaveBeenCalledTimes(1);
+  expect(enqueueBackgroundDownload).toHaveBeenCalledWith(session, two, 'playlist:a');
+});
+
+test('a local overlay validates the separate snapshot and can change only reasons', async () => {
+  await saveOfflineCollection(session, a, { title: 'A', tracks: [one] });
+  const read = () => mockDb.getFirstSync('SELECT * FROM collection');
+  const before = read();
+  const options = { expectedUpdatedAt: before.updated_at, snapshotTracks: [one] };
+  const collection = { title: 'B', tracks: [two] };
+  expect(await saveOfflineCollection(session, a, collection, { ...options, snapshotTracks: [{}] })).toBe(false);
+  expect(await saveOfflineCollection(session, a, collection, { ...options, guard: () => false })).toBe(false);
+  expect(await listRetentionReasons(session, '1')).toEqual([a]);
+  expect(notifyOfflineIndex).toHaveBeenCalledTimes(1);
+  expect(await saveOfflineCollection(session, a, collection, options)).toBe(true);
+  expect(read()).toEqual(before);
+  expect(await listRetentionReasons(session, '1')).toEqual([]);
+  expect(await listRetentionReasons(session, '2')).toEqual([a]);
+  expect(notifyOfflineIndex).toHaveBeenLastCalledWith({
+    type: 'collection', session, ...a, snapshotChanged: false,
+  });
+});
+
+test('restoring exclusions respects owner and input order, including repeats and ID zero', async () => {
+  const tracks = [two, { id: 0 }, one, two];
+  const owner = ownerKey(session.owner);
+  for (const id of ['0', '2', '3']) mockDb.runSync('INSERT INTO download_exclusion VALUES (?,?,0)', owner, id);
+  mockDb.runSync("INSERT INTO download_exclusion VALUES ('other','2',0)");
+  await saveOfflineCollection(session, a, { tracks });
+  expect(readMediaKey.mock.calls.map(([, id]) => id)).toEqual(['1']);
+  expect(notePlayableChange).not.toHaveBeenCalled();
+  readMediaKey.mockClear();
+  await saveOfflineCollection(session, a, { tracks }, { includeExcluded: true });
+  expect(notePlayableChange.mock.calls).toEqual([['2'], ['0']]);
+  expect(readMediaKey.mock.calls.map(([, id]) => id)).toEqual(['0', '1', '2']);
+  expect(mockDb.getAllSync('SELECT owner, track_id FROM download_exclusion ORDER BY owner')).toEqual([
+    { owner, track_id: '3' }, { owner: 'other', track_id: '2' },
+  ]);
+});
+
+test('release during reconciliation is visible before the next track, even for shared reasons', async () => {
+  await saveOfflineCollection(session, b, { tracks: [two] });
+  mockJobs = [{ trackId: '3', jobId: 'j3', state: 'transferring' }];
+  enqueueBackgroundDownload.mockClear();
+  enqueueBackgroundDownload.mockImplementationOnce(async () => {
+    await releaseRetentionForCleanup(session, '2', b);
+    await releaseRetentionForCleanup(session, '3', a);
+  });
+  await saveOfflineCollection(session, a, { tracks: [one, two, { id: '3' }] });
+  expect(enqueueBackgroundDownload.mock.calls).toEqual([
+    [session, one, 'playlist:a'], [session, two, 'playlist:a'],
+  ]);
+  expect(cancelBackgroundDownload).toHaveBeenCalledWith(session, 'j3');
+  expect(cleanupUnretainedMedia).toHaveBeenCalledWith(session, '3');
+});
+
+test('a late write failure rolls back the snapshot, reasons, revision and exclusions together', async () => {
+  await saveOfflineCollection(session, a, { tracks: [one] });
+  const read = () => mockDb.getFirstSync('SELECT * FROM collection');
+  const before = read();
+  mockDb.runSync("INSERT INTO download_exclusion VALUES (?,'2',0)", ownerKey(session.owner));
+  mockDb.execSync(`CREATE TRIGGER reject_insert BEFORE INSERT ON retention_reason
+    WHEN NEW.track_id='2' BEGIN SELECT RAISE(ABORT, 'write failed'); END;`);
+  await expect(saveOfflineCollection(session, a, { tracks: [two] }, { includeExcluded: true }))
+    .rejects.toThrow('write failed');
+  expect(read()).toEqual(before);
+  expect(mockDb.getFirstSync('SELECT revision FROM collection_revision').revision).toBe(before.updated_at);
+  expect(mockDb.getFirstSync('SELECT track_id FROM download_exclusion').track_id).toBe('2');
+  expect(await listRetentionReasons(session, '1')).toEqual([a]);
+  expect(await listRetentionReasons(session, '2')).toEqual([]);
+  expect(notifyOfflineIndex).toHaveBeenCalledTimes(1);
+});
+
+test('only final per-ID changes touch reasons, even when a duplicate changed before the final entry', async () => {
+  const tracks = [one, two, { id: 1, title: 'last' }];
+  const options = { snapshotTracks: tracks.slice() };
+  await saveOfflineCollection(session, a, { tracks }, options);
+  expect(displayTrack).toHaveBeenCalledTimes(tracks.length);
+  mockDb.execSync(`CREATE TABLE writes(kind TEXT, track_id TEXT);
+    CREATE TRIGGER record_insert AFTER INSERT ON retention_reason BEGIN INSERT INTO writes VALUES ('insert',NEW.track_id); END;
+    CREATE TRIGGER record_update AFTER UPDATE ON retention_reason BEGIN INSERT INTO writes VALUES ('update',NEW.track_id); END;
+    CREATE TRIGGER record_delete AFTER DELETE ON retention_reason BEGIN INSERT INTO writes VALUES ('delete',OLD.track_id); END;`);
+  const writes = () => mockDb.getAllSync('SELECT * FROM writes ORDER BY track_id');
+  const read = () => JSON.parse(mockDb.getFirstSync('SELECT tracks FROM collection').tracks);
+  await saveOfflineCollection(session, a, { tracks: [{ ...one, title: 'changed' }, two, tracks[2]] });
+  expect(read()[0].title).toBe('changed');
+  expect(writes()).toEqual([]);
+  await saveOfflineCollection(session, a, { tracks: [one, { id: '3' }] }, options);
+  expect(read()).toEqual(tracks);
+  expect(writes()).toEqual([
+    { kind: 'update', track_id: '1' },
+    { kind: 'delete', track_id: '2' },
+    { kind: 'insert', track_id: '3' },
+  ]);
+});
+
+test('shared reasons preserve queue order on initial save, refresh, recovery and removal', async () => {
+  const ten = { id: '10' };
+  await saveOfflineCollection(session, b, { tracks: [two] });
+  const queue = () => enqueueBackgroundDownload.mock.calls.map(([, track, reason]) => [track.id, reason]);
+  enqueueBackgroundDownload.mockClear();
+  const tracks = [two, ten, one, two];
+  await saveOfflineCollection(session, a, { tracks });
+  expect(queue()).toEqual([['2', 'album:b'], ['10', 'playlist:a'], ['1', 'playlist:a']]);
+  expect(await listReasonTracks(session, a)).toEqual(['1', '10', '2']);
+  const expected = [['1', 'playlist:a'], ['10', 'playlist:a'], ['2', 'album:b']];
+  enqueueBackgroundDownload.mockClear();
+  await saveOfflineCollection(session, a, { tracks });
+  expect(queue()).toEqual(expected);
+  enqueueBackgroundDownload.mockClear();
+  await reconcileRetention(session);
+  expect(queue()).toEqual(expected);
+  enqueueBackgroundDownload.mockClear();
+  await removeOfflineCollection(session, a);
+  expect(queue()).toEqual([['2', 'album:b']]);
+  expect(cleanupUnretainedMedia.mock.calls.map(([, id]) => id)).toEqual(['1', '10']);
+});
+
+test('a session change interrupts the current batch before touching another track', async () => {
+  enqueueBackgroundDownload.mockImplementationOnce(async () => { mockCurrent = false; });
+  expect(await saveOfflineCollection(session, a, { tracks: [one, two] })).toBe(false);
+  expect(readMediaKey.mock.calls).toEqual([[session, '1']]);
+  expect(enqueueBackgroundDownload.mock.calls).toEqual([[session, one, 'playlist:a']]);
+});
+
+test('a malformed duplicate cannot be hidden by a valid final entry in a local overlay', async () => {
+  await saveOfflineCollection(session, a, { tracks: [one] });
+  const before = mockDb.getFirstSync('SELECT * FROM collection');
+  const invalid = { ...two };
+  invalid.title = invalid;
+  await expect(saveOfflineCollection(session, a, { tracks: [invalid, two] }, {
+    snapshotTracks: [one], expectedUpdatedAt: before.updated_at,
+  })).rejects.toThrow();
+  expect(mockDb.getFirstSync('SELECT * FROM collection')).toEqual(before);
+  expect(await listReasonTracks(session, a)).toEqual(['1']);
+  expect(notifyOfflineIndex).toHaveBeenCalledTimes(1);
 });

@@ -4,7 +4,7 @@ export { createOutboxTransport } from './transport';
 const MAX_BATCH = 50;
 const MAX_DURATION_MS = 86400000;
 const ratings = new Set(['like', 'dislike', 'neutral']);
-const contexts = new Set(['manual', 'wave', 'unknown']);
+const contexts = new Set(['manual', 'wave', 'genre', 'unknown']);
 
 function validateTrackId(trackId) {
   if (

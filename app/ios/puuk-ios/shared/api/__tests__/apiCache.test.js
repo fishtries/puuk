@@ -141,6 +141,7 @@ import {
   hashString,
 } from '../apiCache';
 import { authFetch } from '../api';
+import * as trackAdapter from '../../domain/trackAdapter';
 import { Paths } from 'expo-file-system';
 
 describe('utils/apiCache - Local catalog cache & SWR', () => {
@@ -928,6 +929,167 @@ describe('utils/apiCache - Local catalog cache & SWR', () => {
   });
 
   describe('fetchTracksPage & кэширование страниц', () => {
+    it('нормализует каждую строку один раз на страницу сети или кэша', async () => {
+      const rows = Array.from({ length: 30 }, (_, id) => ({ id }));
+      const owner = { userId: 10, onData: jest.fn(), onNetworkReady: jest.fn() };
+      const response = { ok: true, json: async () => rows };
+      const normalize = jest.spyOn(trackAdapter, 'normalizeTrack');
+      try {
+        authFetch.mockResolvedValueOnce(response);
+        await fetchTracksPage(0, 30, owner);
+        expect(normalize).toHaveBeenCalledTimes(30);
+
+        normalize.mockClear();
+        await fetchTracksPage(0, 30, owner);
+        expect(normalize).toHaveBeenCalledTimes(30);
+        expect(authFetch).toHaveBeenCalledTimes(1);
+        expect(owner.onNetworkReady).toHaveBeenCalledTimes(1);
+        expect(owner.onNetworkReady).toHaveBeenCalledWith();
+
+        normalize.mockClear();
+        authFetch.mockResolvedValueOnce(response);
+        await fetchTracksPage(0, 30, { ...owner, ttlMs: -1 });
+        expect(normalize).toHaveBeenCalledTimes(60);
+        expect(owner.onData).toHaveBeenCalledTimes(4);
+        expect(owner.onNetworkReady).toHaveBeenCalledTimes(2);
+      } finally {
+        normalize.mockRestore();
+      }
+    });
+
+    it('проверяет идентификаторы старого кэша до запроса даже без обработчиков', async () => {
+      await setCachedCatalog('tracks_page_0', [{ id: '\ud800' }], { userId: 10, savedAt: 0 });
+      await expect(fetchTracksPage(0, 30, { userId: 10 })).rejects.toThrow(URIError);
+      expect(authFetch).not.toHaveBeenCalled();
+    });
+
+    it('повторно проверяет данные, если обработчик onNetworkSuccess меняет страницу', async () => {
+      authFetch.mockResolvedValueOnce({
+        ok: true, json: async () => [{ id: 'before' }],
+      });
+      const onData = jest.fn();
+      const result = await fetchTracksPage(0, 30, {
+        userId: 10,
+        onData,
+        onNetworkSuccess(page) {
+          page.items = [null, { track_id: ' after ' }];
+        },
+      });
+      expect(onData.mock.calls[0][0].items[0].id).toBe('before');
+      expect(result.data.items).toMatchObject([
+        { id: 'after', track_id: 'after', title: 'Unknown Track' },
+      ]);
+    });
+
+    it('при общем сетевом запросе сохраняет независимость подписчиков и разделение пользователей', async () => {
+      authFetch
+        .mockResolvedValueOnce({ ok: true, json: async () => [{ id: 'same', is_liked: true }] })
+        .mockResolvedValueOnce({ ok: true, json: async () => [{ id: 'same', is_liked: false }] });
+      const onNetworkReady = jest.fn();
+      const owner = { userId: 10, onNetworkReady };
+      const [first, second, other] = await Promise.all([
+        fetchTracksPage(0, 30, owner),
+        fetchTracksPage(0, 30, {
+          ...owner,
+          onData: (page) => { page.items[0].is_liked = false; },
+        }),
+        fetchTracksPage(0, 30, { userId: 11 }),
+      ]);
+      expect(authFetch).toHaveBeenCalledTimes(2);
+      expect(onNetworkReady).toHaveBeenCalledTimes(1);
+      expect(second.data.items[0].is_liked).toBe(true);
+      second.data.items[0].is_liked = false;
+      expect(first.data.items[0].is_liked).toBe(true);
+      expect(other.data.items[0].is_liked).toBe(false);
+    });
+
+    it('сохраняет порядок SWR и изолирует треки и исполнителей у каждого получателя', async () => {
+      const owner = { userId: 10, serverUrl: 'https://one.test' };
+      const row = {
+        track_id: 0, artist_id: 'a', artist: 'Artist',
+        album_artists: [{ id: 'b', name: 'Album Artist' }],
+      };
+      await setCachedCatalog('tracks_page_0', [null, { ...row, is_liked: false }], {
+        ...owner, savedAt: 0,
+      });
+      authFetch.mockResolvedValueOnce({
+        ok: true, json: async () => ({ items: [{ ...row, is_liked: true }] }),
+      });
+
+      const calls = [];
+      const receive = (label, page) => {
+        const track = page.items[0];
+        calls.push([label, page.offset, track.is_liked, track.artists[0].name, track.album_artists[0].name]);
+        page.offset = 100;
+        track.is_liked = null;
+        track.artists[0].name = 'changed';
+        track.album_artists[0].name = 'changed';
+        page.items.pop();
+      };
+      const result = await fetchTracksPage(0, 1, {
+        ...owner,
+        onData: (page, meta) => receive(meta, page),
+        onCachedData: (page) => receive('cached', page),
+        onFreshData: (page) => receive('fresh', page),
+        onNetworkSuccess: () => calls.push('success'),
+      });
+
+      const stale = [0, false, 'Artist', 'Album Artist'];
+      const fresh = [0, true, 'Artist', 'Album Artist'];
+      expect(calls).toEqual([
+        [{ fromCache: true, isStale: true }, ...stale],
+        ['cached', ...stale],
+        [{ fromCache: false, isStale: false }, ...fresh],
+        ['fresh', ...fresh],
+        'success',
+      ]);
+      expect(result.data).toMatchObject({
+        offset: 0, hasMore: true,
+        items: [{ id: 0, coverArt: 'https://one.test/api/cover/0', is_liked: true }],
+      });
+      const cached = await getCachedCatalog('tracks_page_0', owner);
+      expect(cached.data).toEqual(result.data);
+      receive('result', result.data);
+      expect(cached.data.items[0]).toMatchObject({
+        is_liked: true,
+        artists: [{ name: 'Artist' }],
+        album_artists: [{ name: 'Album Artist' }],
+      });
+    });
+
+    it('при ошибке обновления сохраняет метаданные старой страницы и заново проверяет записи следующего запроса', async () => {
+      const owner = { userId: 10, serverUrl: 'https://one.test' };
+      const old = {
+        page: 7, offset: 45, hasMore: false, custom: 'preserved',
+        items: [
+          null, {}, { id: ' ' },
+          { id: ' ', track_id: ' x/y ', artist: 'A', artist_id: 'a', artists: [], artists_revision: -1 },
+        ],
+      };
+      await setCachedCatalog('tracks_page_0', old, { ...owner, savedAt: 0 });
+      const failure = new Error('offline');
+      authFetch.mockRejectedValueOnce(failure);
+      const result = await fetchTracksPage(0, 1, {
+        ...owner,
+        onData: (page) => { page.items[0].title = 'changed'; },
+      });
+      expect(result).toMatchObject({
+        fromCache: true, isStale: true, error: failure,
+        data: {
+          ...old,
+          items: [{
+            id: 'x/y', track_id: 'x/y', title: 'Unknown Track',
+            coverArt: 'https://one.test/api/cover/x%2Fy', artists: [], artists_revision: 0,
+          }],
+        },
+      });
+
+      old.items[3].track_id = 'another';
+      const next = await fetchTracksPage(0, 1, { ...owner, ttlMs: Infinity });
+      expect(next.data.items[0].id).toBe('another');
+      expect(result.data.items[0].id).toBe('x/y');
+    });
+
     it('первый запрос использует limit=30&offset=0 и формирует правильную структуру страницы', async () => {
       authFetch.mockResolvedValueOnce({
         ok: true,

@@ -2303,6 +2303,67 @@ for (const [name, hashes] of Object.entries(acceptedInputs)) {
   );
 }
 
+// Generation 15 carries player intent across an empty source during a handoff.
+for (const [name, hashes] of Object.entries(acceptedInputs)) {
+  hashes.push(
+    name === 'AudioPlayer.swift'
+      ? '2c946f67cc5991d0fbe6ea80a48e2ebc59b3ccdd362eac42c39e8a7d3c87abe5'
+      : name === 'AudioModule.swift'
+        ? 'e00e01d3eec7048037b912e69760fa973719116b0e882c202c8d07ef4c44531e'
+        : hashes[14],
+  );
+}
+
+function patchSelectionIntent() {
+  const playerFile = path.join(iosDir, 'AudioPlayer.swift');
+  let player = fs.readFileSync(playerFile, 'utf8');
+  const playAnchor = '  func canPlayAttempt(_ attemptId: String, expectedIntentRevision: Int?) -> Bool {';
+  player = replaceOnce(player, playAnchor, `  // A new selection may start from an existing pause, but never over a newer pause.
+  func playForSelection(_ attemptId: String, expectedIntentRevision: Int) -> Bool {
+    sourceLock.lock(); defer { sourceLock.unlock() }
+    guard intentRevision == expectedIntentRevision else { return false }
+    return playForAttempt(attemptId, expectedIntentRevision: nil)
+  }
+
+  // Only synchronous intent commands can emit without an item. Asynchronous
+  // readiness, progress, failure and completion still require their source.
+  private func emitIntentBetweenItems() {
+    guard !released, sourceAttemptId == nil, ref.currentItem == nil else { return }
+    var status = currentStatus()
+    status["nativeEvent"] = "intent"
+    self.emit(event: AudioConstants.playbackStatus, payload: status)
+  }
+
+` + playAnchor);
+  player = replaceOnce(player,
+    '    updateStatus(with: ["nativeEvent": "intent"], context: context)',
+    `    if context == nil { emitIntentBetweenItems() }
+    updateStatus(with: ["nativeEvent": "intent"], context: context)`);
+  player = replaceOnce(player,
+    '    updateStatus(with: ["playing": false, "nativeEvent": "intent"], context: sourceContext())',
+    `    if ref.currentItem == nil { emitIntentBetweenItems() }
+    updateStatus(with: ["playing": false, "nativeEvent": "intent"], context: sourceContext())`);
+  player = replaceOnce(player,
+    '    if shouldPause && nativeIntent == "play" { setPausedIntent("interrupted") }',
+    `    if shouldPause && nativeIntent == "play" { setPausedIntent("interrupted") }
+    else if shouldPause && ref.currentItem == nil {
+      // Even a first selection (no prior Play) must see the new blocker.
+      setPausedIntent(nativeIntent)
+    }`);
+  fs.writeFileSync(playerFile, player);
+
+  const moduleFile = path.join(iosDir, 'AudioModule.swift');
+  const anchor = '      Function("playForAttempt") { (player: AudioPlayer, attemptId: String, expectedIntentRevision: Int?) -> Bool in';
+  fs.writeFileSync(moduleFile, replaceOnce(fs.readFileSync(moduleFile, 'utf8'), anchor,
+    `      Function("playForSelection") { (player: AudioPlayer, attemptId: String, expectedIntentRevision: Int) -> Bool in
+        guard self.canStartPlayback(), player.canPlayAttempt(attemptId, expectedIntentRevision: nil) else { return false }
+        self.ensureSessionActiveSync(for: player)
+        return player.playForSelection(attemptId, expectedIntentRevision: expectedIntentRevision)
+      }
+
+` + anchor));
+}
+
 function patchLyricsClock() {
   const file = path.join(iosDir, 'AudioPlayer.swift');
   const anchor = '  private func sourceContext() -> SourceContext? {';
@@ -3031,7 +3092,10 @@ function run() {
   const hasLyricsClock = [...before].every(([file, content]) =>
     acceptedInputs[path.basename(file)].slice(13).includes(digest(content)));
   if (!hasLyricsClock) patchLyricsClock();
-  patchPlaybackReliability();
+  const hasPlaybackReliability = [...before].every(([file, content]) =>
+    digest(content) === acceptedInputs[path.basename(file)][14]);
+  if (!hasPlaybackReliability) patchPlaybackReliability();
+  patchSelectionIntent();
   // Verify complete outputs too: a missing legacy transform must not produce partial success.
   for (const name of Object.keys(acceptedInputs)) {
     const file = path.join(iosDir, name);
