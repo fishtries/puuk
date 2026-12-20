@@ -6,12 +6,14 @@
 #include <stdlib.h>
 #include <string.h>
 
-// One atomic word publishes the seven gains together. The render thread owns
+// One atomic word per group of parameters. The render thread owns
 // its filter histories and never calls Swift, JavaScript, or a lock.
+_Static_assert(__atomic_always_lock_free(sizeof(PUReverbSettings), 0), "Reverb settings must be lock-free");
 typedef struct {
   void *owner;
   atomic_uint_fast64_t *settings;
   atomic_uint *reverbPercent;
+  _Atomic(PUReverbSettings) *reverbSettings;
   PUReverb **reverbs;
   uint64_t applied;
   double rate;
@@ -24,6 +26,7 @@ typedef struct {
 @implementation PUEqualizerMix {
   atomic_uint_fast64_t _settings;
   atomic_uint _reverbPercent;
+  _Atomic(PUReverbSettings) _reverbSettings;
 }
 
 - (instancetype)init {
@@ -33,12 +36,24 @@ typedef struct {
     for (unsigned i = 0; i < PU_EQ_BANDS; ++i) flat |= (uint64_t)12 << (5 * i);
     atomic_init(&_settings, flat);
     atomic_init(&_reverbPercent, 0);
+    atomic_init(&_reverbSettings, PUReverbDefaults);
   }
   return self;
 }
 
 - (void)setReverbMix:(NSInteger)percent {
   atomic_store_explicit(&_reverbPercent, (unsigned)MAX(0, MIN(100, percent)), memory_order_relaxed);
+}
+
+- (void)setRoomSize:(NSInteger)size decayTenths:(NSInteger)decay
+         brightness:(NSInteger)brightness preDelayMs:(NSInteger)preDelay {
+  PUReverbSettings settings = {
+    .roomSize = (uint8_t)MAX(0, MIN(100, size)),
+    .decayTenths = (uint8_t)MAX(2, MIN(40, decay)),
+    .brightness = (uint8_t)MAX(0, MIN(100, brightness)),
+    .preDelayMs = (uint8_t)MAX(0, MIN(120, preDelay)),
+  };
+  atomic_store_explicit(&_reverbSettings, settings, memory_order_relaxed);
 }
 
 - (void)setGains:(NSArray<NSNumber *> *)gains {
@@ -59,6 +74,7 @@ static void initialize(MTAudioProcessingTapRef tap, void *client, void **storage
   state->owner = (__bridge_retained void *)mix;
   state->settings = &mix->_settings;
   state->reverbPercent = &mix->_reverbPercent;
+  state->reverbSettings = &mix->_reverbSettings;
 }
 
 static void unprepare(MTAudioProcessingTapRef tap) {
@@ -125,6 +141,7 @@ static void process(MTAudioProcessingTapRef tap, CMItemCount requested,
   const BOOL startOfStream = ((flags | *outFlags) & kMTAudioProcessingTapFlag_StartOfStream) != 0;
   UInt32 channel = 0;
   unsigned reverbPercent = atomic_load_explicit(s->reverbPercent, memory_order_relaxed);
+  PUReverbSettings room = atomic_load_explicit(s->reverbSettings, memory_order_relaxed);
   for (UInt32 i = 0; i < buffers->mNumberBuffers; ++i) {
     AudioBuffer b = buffers->mBuffers[i];
     if (!b.mData || !b.mNumberChannels || channel + b.mNumberChannels > s->channels) return;
@@ -140,7 +157,7 @@ static void process(MTAudioProcessingTapRef tap, CMItemCount requested,
       if (s->reverbs) {
         PUReverb *reverb = s->reverbs[channel];
         if (startOfStream) PUReverbReset(reverb);
-        PUReverbProcess(reverb, (float *)b.mData + c, count, b.mNumberChannels, reverbPercent);
+        PUReverbProcess(reverb, (float *)b.mData + c, count, b.mNumberChannels, reverbPercent, room);
       }
     }
   }

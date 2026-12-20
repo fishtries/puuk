@@ -45,6 +45,7 @@ jest.mock('@react-native-menu/menu', () => {
 });
 
 jest.mock('react-native-safe-area-context', () => ({
+  SafeAreaInsetsContext: require('react').createContext({ top: 47, bottom: 34 }),
   initialWindowMetrics: {
     insets: { top: 47, bottom: 34, left: 0, right: 0 },
   },

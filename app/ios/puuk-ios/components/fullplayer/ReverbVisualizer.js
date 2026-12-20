@@ -1,90 +1,103 @@
-import React from 'react';
+import React, { useEffect } from 'react';
 import { StyleSheet, View } from 'react-native';
+import Animated, {
+  cancelAnimation,
+  Easing,
+  useAnimatedProps,
+  useDerivedValue,
+  useReducedMotion,
+  useSharedValue,
+  withRepeat,
+  withTiming,
+} from 'react-native-reanimated';
 import Svg, {
   Circle,
   Defs,
+  Ellipse,
   Path,
   RadialGradient,
   Rect,
   Stop,
 } from 'react-native-svg';
+import { DEFAULT_REVERB_SETTINGS } from '../../utils/reverb';
 
 export const REVERB_VISUAL_HEIGHT = 132;
 const WIDTH = 280;
-const FLOOR_Y = 94;
-const CAMERA_DISTANCE = 190;
-const TILT = Math.PI / 7;
-const PITCH_SIN = Math.sin(TILT);
-const PITCH_COS = Math.cos(TILT);
+const CAMERA_DISTANCE = 205;
+const PITCH_SIN = Math.sin(Math.PI / 7);
+const PITCH_COS = Math.cos(Math.PI / 7);
 const TAU = 2 * Math.PI;
-const SIDES = 14;
-const LEVELS = [0, 0.25, 0.5, 0.75, 1];
-const REFLECTIONS = [0.55, 0.8, 1];
+const SIDES = 18;
+const AnimatedPath = Animated.createAnimatedComponent(Path);
 
-function project(x, y, z) {
+function project(radius, y, angle, floor) {
+  'worklet';
+  const z = radius * Math.sin(angle);
   const depth = y * PITCH_SIN + z * PITCH_COS;
   const scale = CAMERA_DISTANCE / (CAMERA_DISTANCE - depth);
-  return {
-    x: WIDTH / 2 + x * scale,
-    y: FLOOR_Y - (y * PITCH_COS - z * PITCH_SIN) * scale,
-    depth,
-  };
+  const x = WIDTH / 2 + radius * Math.cos(angle) * scale;
+  const screenY = floor - (y * PITCH_COS - z * PITCH_SIN) * scale;
+  return `${x.toFixed(2)} ${screenY.toFixed(2)}`;
 }
 
-function ring(radius, y, angle, count) {
-  return Array.from({ length: count }, (_, index) => {
-    const theta = angle + (index / count) * TAU;
-    return project(radius * Math.cos(theta), y, radius * Math.sin(theta));
-  });
+// Project a slightly oval room around its vertical axis. Group struts by depth
+// so the whole mesh needs just three native path updates per frame.
+function chamber(angle, radius, height, floor, twist) {
+  'worklet';
+  let rims = '',
+    base = '',
+    front = '',
+    back = '';
+  for (let i = 0; i < SIDES; i++) {
+    const theta = (i / SIDES) * TAU;
+    const r = radius * (1 + 0.09 * Math.cos(2 * theta));
+    const a = angle + theta;
+    const top = project(r, height, a + twist, floor);
+    const bottom = project(r * 0.78, 0, a, floor);
+    const command = i === 0 ? 'M' : 'L';
+    rims += command + top;
+    base += command + bottom;
+    const strut = 'M' + bottom + 'L' + top;
+    if (Math.sin(a + twist / 2) >= 0) front += strut;
+    else back += strut;
+  }
+  return { rims: rims + 'Z' + base + 'Z', front, back };
 }
 
-function path(points) {
-  return points
-    .map(
-      ({ x, y }, index) =>
-        `${index === 0 ? 'M' : 'L'}${x.toFixed(2)} ${y.toFixed(2)}`,
-    )
-    .join('');
-}
+const ReverbVisualizer = React.memo(function ReverbVisualizer({
+  mix,
+  settings = DEFAULT_REVERB_SETTINGS,
+  disabled,
+}) {
+  const reducedMotion = useReducedMotion();
+  const angle = useSharedValue(0);
+  useEffect(() => {
+    if (disabled || reducedMotion) return;
+    angle.value = 0;
+    angle.value = withRepeat(
+      withTiming(TAU, { duration: 18000, easing: Easing.linear }),
+      -1,
+      false,
+    );
+    return () => cancelAnimation(angle);
+  }, [angle, disabled, reducedMotion]);
 
-function chamber(spread) {
-  const angle = -0.3 + 1.25 * spread;
-  const rings = LEVELS.map((level) =>
-    ring(
-      9 + spread * (13 + 30 * level ** 1.4),
-      level * (12 + 47 * spread),
-      angle,
-      SIDES,
-    ),
-  );
-  const panels = rings[0]
-    .map((base, side) => {
-      const next = (side + 1) % SIDES;
-      return {
-        side,
-        depth: (base.depth + rings[0][next].depth) / 2,
-        outline:
-          path([
-            ...rings.map((vertices) => vertices[side]),
-            ...rings.map((vertices) => vertices[next]).reverse(),
-          ]) + 'Z',
-      };
-    })
-    .sort((a, b) => a.depth - b.depth);
-
-  return {
-    panels,
-    grid: rings
-      .slice(1, -1)
-      .map((vertices) => path(vertices) + 'Z')
-      .join(''),
-    rim: path(rings.at(-1)) + 'Z',
-  };
-}
-
-const ReverbVisualizer = React.memo(function ReverbVisualizer({ mix }) {
   const spread = Math.sqrt(mix / 100);
-  const geometry = spread > 0 ? chamber(spread) : null;
+  const radius = (32 + 0.34 * settings.roomSize) * (0.7 + 0.3 * spread);
+  const height =
+    (42 + 30 * Math.sqrt((settings.decayTenths - 2) / 38)) *
+    (0.78 + 0.22 * spread);
+  const floor = REVERB_VISUAL_HEIGHT / 2 + height * 0.4;
+  const light =
+    (0.48 + 0.52 * spread) * (0.55 + (0.45 * settings.brightness) / 100);
+  const gap = settings.preDelayMs / 120;
+  const reflection = 6 + gap * radius * 0.55;
+  const mesh = useDerivedValue(() =>
+    chamber(angle.value, radius, height, floor, gap * 0.48),
+  );
+  const rimProps = useAnimatedProps(() => ({ d: mesh.value.rims }));
+  const frontProps = useAnimatedProps(() => ({ d: mesh.value.front }));
+  const backProps = useAnimatedProps(() => ({ d: mesh.value.back }));
 
   return (
     <View
@@ -103,11 +116,11 @@ const ReverbVisualizer = React.memo(function ReverbVisualizer({ mix }) {
           <RadialGradient
             id="reverb-room-light"
             cx="50%"
-            cy="71%"
-            rx="48%"
-            ry="70%"
+            cy="50%"
+            rx="45%"
+            ry="74%"
           >
-            <Stop offset="0" stopColor="#6550ba" stopOpacity={spread * 0.45} />
+            <Stop offset="0" stopColor="#9c78ff" stopOpacity={light * 0.65} />
             <Stop offset="1" stopColor="#6550ba" stopOpacity={0} />
           </RadialGradient>
         </Defs>
@@ -116,58 +129,50 @@ const ReverbVisualizer = React.memo(function ReverbVisualizer({ mix }) {
           height={REVERB_VISUAL_HEIGHT}
           fill="url(#reverb-room-light)"
         />
-        {geometry &&
-          REFLECTIONS.map((radius) => (
-            <Path
-              key={radius}
-              d={path(ring(radius * (17 + 41 * spread), 0, 0, 40)) + 'Z'}
-              fill="none"
-              stroke="#9c86f8"
-              strokeWidth={1}
-              strokeOpacity={spread * (0.7 - radius * 0.46)}
-            />
-          ))}
-        <Circle
-          cx={WIDTH / 2}
-          cy={FLOOR_Y}
-          r={5 + 4 * spread}
-          fill="#a992ff"
-          opacity={0.13 + spread * 0.16}
-        />
-        <Circle cx={WIDTH / 2} cy={FLOOR_Y} r={2.6} fill="#f3edff" />
-        {geometry && (
+        {!disabled && (
           <>
-            {geometry.panels.map(({ side, depth, outline }) => {
-              const light = Math.max(0, depth / 22);
-              return (
-                <Path
-                  key={side}
-                  d={outline}
-                  fill="#906ff1"
-                  fillOpacity={spread * (0.04 + light * 0.18)}
-                  stroke="#c9b8ff"
-                  strokeOpacity={spread * (0.27 + light * 0.42)}
-                  strokeWidth={0.75}
-                />
-              );
-            })}
-            <Path
-              d={geometry.grid}
+            <AnimatedPath
+              animatedProps={backProps}
               fill="none"
-              stroke="#bfa7ff"
-              strokeWidth={0.7}
-              strokeOpacity={spread * 0.46}
+              stroke="#bca7fe"
+              strokeOpacity={light * 0.52}
+              strokeWidth={1}
             />
-            <Path
-              testID="reverb-chamber-rim"
-              d={geometry.rim}
+            <Ellipse
+              cx={WIDTH / 2}
+              cy={floor}
+              rx={reflection}
+              ry={reflection * PITCH_SIN}
               fill="none"
-              stroke="#e4d9ff"
-              strokeWidth={1.3}
-              strokeOpacity={spread}
+              stroke="#c8b9ff"
+              strokeOpacity={light * 0.8}
+            />
+            <AnimatedPath
+              animatedProps={frontProps}
+              fill="none"
+              stroke="#e7ddff"
+              strokeOpacity={light}
+              strokeWidth={1.25}
+            />
+            <AnimatedPath
+              testID="reverb-chamber-rim"
+              animatedProps={rimProps}
+              fill="none"
+              stroke="#f4eeff"
+              strokeOpacity={light}
+              strokeWidth={1.5}
+              strokeLinejoin="round"
             />
           </>
         )}
+        <Circle
+          cx={WIDTH / 2}
+          cy={floor}
+          r={5 + 4 * spread}
+          fill="#a992ff"
+          opacity={0.13 + light * 0.18}
+        />
+        <Circle cx={WIDTH / 2} cy={floor} r={2.6} fill="#f3edff" />
       </Svg>
     </View>
   );

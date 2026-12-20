@@ -1,13 +1,15 @@
 import { useTranslation } from '../../shared/localization/useLanguage';
 import React, { useEffect, useRef, useState } from 'react';
 import {
-  Dimensions,
   Modal,
   Pressable,
+  ScrollView,
   StyleSheet,
   Text,
+  useWindowDimensions,
   View,
 } from 'react-native';
+import { SafeAreaInsetsContext } from 'react-native-safe-area-context';
 import Slider from '@react-native-community/slider';
 import Svg, { Path } from 'react-native-svg';
 import Animated, {
@@ -26,13 +28,18 @@ import {
   formatPlaybackRate,
   normalizePlaybackRate,
 } from '../../utils/playbackSpeed';
-import { normalizeReverbMix } from '../../utils/reverb';
+import {
+  DEFAULT_REVERB_SETTINGS,
+  normalizeReverbMix,
+  normalizeReverbSettings,
+} from '../../utils/reverb';
+import ReverbSettings from './ReverbSettings';
 import ReverbVisualizer, { REVERB_VISUAL_HEIGHT } from './ReverbVisualizer';
 
 const PANEL_WIDTH = 320;
 const PANEL_HEIGHT = 200 + REVERB_VISUAL_HEIGHT;
 
-function useLiveValue(value, normalize, onChange) {
+function useLiveValue(value, normalize, onChange, persistOnUnmount = false) {
   const [display, setDisplay] = useState(value);
   const latest = useRef(value);
   const previewPending = useRef(false);
@@ -42,8 +49,18 @@ function useLiveValue(value, normalize, onChange) {
     setDisplay(value);
   }, [value]);
 
+  // The player remounts the controls when the track changes mid-gesture.
+  useEffect(
+    () => () => {
+      if (persistOnUnmount && previewPending.current) onChange(latest.current);
+    },
+    [persistOnUnmount, onChange],
+  );
+
   const change = (input, commit = true) => {
-    const next = normalize(input);
+    const next = normalize(
+      typeof input === 'function' ? input(latest.current) : input,
+    );
     if (next === null || !onChange) return;
     latest.current = next;
     previewPending.current = !commit;
@@ -168,22 +185,34 @@ const PlaybackSpeedControl = React.memo(function PlaybackSpeedControl({
     normalizeReverbMix,
     reverbControl?.onChange,
   );
+  const room = useLiveValue(
+    reverbControl?.settings ?? DEFAULT_REVERB_SETTINGS,
+    normalizeReverbSettings,
+    reverbControl?.onSettingsChange,
+    true,
+  );
+  const [expanded, setExpanded] = useState(false);
   let reverbHint;
   if (!reverbControl) reverbHint = translate('reverbBuildRequired');
   else if (reverbControl.unavailable)
     reverbHint = translate('reverbUnavailable');
-  const panelHeight = PANEL_HEIGHT + (reverbHint ? 44 : 0);
+  const canConfigure = !reverbHint && !!reverbControl?.onSettingsChange;
+  const window = useWindowDimensions();
+  const insets = React.useContext(SafeAreaInsetsContext);
+  const minTop = (insets?.top ?? 0) + 12;
+  const maxBottom = window.height - (insets?.bottom ?? 0) - 12;
+  const [measuredHeight, setMeasuredHeight] = useState(0);
+  const panelHeight = measuredHeight || PANEL_HEIGHT + 44;
   const buttonRef = useRef(null);
   const [anchor, setAnchor] = useState(null);
+  const above = anchor?.y >= minTop + PANEL_HEIGHT + 44 + 8;
   const popoverProgress = useSharedValue(0);
   const popoverOpacity = useSharedValue(0);
   const popoverStyle = useAnimatedStyle(() => ({
     opacity: popoverOpacity.value,
     transform: [
       {
-        translateY:
-          (1 - popoverProgress.value) *
-          (anchor?.y >= panelHeight + 20 ? 6 : -6),
+        translateY: (1 - popoverProgress.value) * (above ? 6 : -6),
       },
       { scale: 0.94 + 0.06 * popoverProgress.value },
     ],
@@ -201,6 +230,8 @@ const PlaybackSpeedControl = React.memo(function PlaybackSpeedControl({
   const finishClose = () => {
     if (!mountedRef.current) return;
     setVisible(false);
+    setExpanded(false);
+    setMeasuredHeight(0);
     setClosing(false);
     closingRef.current = false;
   };
@@ -210,6 +241,7 @@ const PlaybackSpeedControl = React.memo(function PlaybackSpeedControl({
     setClosing(true);
     speed.commit();
     reverb.commit();
+    room.commit();
     runOnUI(() => {
       'worklet';
       popoverProgress.value = withTiming(0, {
@@ -225,14 +257,15 @@ const PlaybackSpeedControl = React.memo(function PlaybackSpeedControl({
       );
     })();
   };
-  const window = Dimensions.get('window');
   const panelWidth = Math.min(PANEL_WIDTH, window.width - 24);
   return (
     <>
       <View ref={buttonRef} collapsable={false}>
         <Pressable
           accessibilityRole="button"
-          accessibilityLabel={translate('playbackSpeedValue', { rate: formatPlaybackRate(speed.display) })}
+          accessibilityLabel={translate('playbackSpeedValue', {
+            rate: formatPlaybackRate(speed.display),
+          })}
           accessibilityHint={translate('audioControlsHint')}
           onPress={() => {
             onOpen?.();
@@ -293,11 +326,14 @@ const PlaybackSpeedControl = React.memo(function PlaybackSpeedControl({
               accessibilityRole="button"
             />
             <Animated.View
+              onLayout={({ nativeEvent }) =>
+                setMeasuredHeight(nativeEvent.layout.height)
+              }
               style={[
                 styles.panel,
                 {
                   width: panelWidth,
-                  height: panelHeight,
+                  maxHeight: maxBottom - minTop,
                   left: Math.max(
                     12,
                     Math.min(
@@ -305,54 +341,78 @@ const PlaybackSpeedControl = React.memo(function PlaybackSpeedControl({
                       window.width - panelWidth - 12,
                     ),
                   ),
-                  top:
-                    anchor.y >= panelHeight + 20
-                      ? anchor.y - panelHeight - 8
-                      : Math.max(
-                          12,
-                          Math.min(
-                            anchor.y + anchor.height + 8,
-                            window.height - panelHeight - 12,
-                          ),
-                        ),
+                  top: Math.max(
+                    minTop,
+                    Math.min(
+                      above
+                        ? anchor.y - panelHeight - 8
+                        : anchor.y + anchor.height + 8,
+                      maxBottom - panelHeight,
+                    ),
+                  ),
                 },
                 popoverStyle,
               ]}
               accessibilityViewIsModal
               pointerEvents={closing ? 'none' : 'auto'}
             >
-              <AdjustmentSlider
-                control={speed}
-                min={MIN_PLAYBACK_RATE}
-                max={MAX_PLAYBACK_RATE}
-                step={PLAYBACK_RATE_STEP}
-                reset={1}
-                title={translate('speed')}
-                formatted={formatPlaybackRate(speed.display)}
-                sliderLabel={translate('playbackSpeed')}
-                decreaseLabel={translate('decreaseSpeed')}
-                increaseLabel={translate('increaseSpeed')}
-                resetLabel={translate('resetSpeed', { rate: formatPlaybackRate(speed.display) })}
-              />
-              <AdjustmentSlider
-                control={reverb}
-                min={0}
-                max={100}
-                step={1}
-                reset={0}
-                title={translate('reverb')}
-                formatted={`${reverb.display}%`}
-                sliderLabel={translate('reverb')}
-                decreaseLabel={translate('decreaseReverb')}
-                increaseLabel={translate('increaseReverb')}
-                resetLabel={translate('resetReverb', { amount: reverb.display })}
-                disabled={Boolean(reverbHint)}
+              <ScrollView
+                bounces={false}
+                contentInsetAdjustmentBehavior="never"
               >
-                <ReverbVisualizer mix={reverbHint ? 0 : reverb.display} />
-              </AdjustmentSlider>
-              {reverbHint && (
-                <Text style={styles.unavailableText}>{reverbHint}</Text>
-              )}
+                <AdjustmentSlider
+                  control={speed}
+                  min={MIN_PLAYBACK_RATE}
+                  max={MAX_PLAYBACK_RATE}
+                  step={PLAYBACK_RATE_STEP}
+                  reset={1}
+                  title={translate('speed')}
+                  formatted={formatPlaybackRate(speed.display)}
+                  sliderLabel={translate('playbackSpeed')}
+                  decreaseLabel={translate('decreaseSpeed')}
+                  increaseLabel={translate('increaseSpeed')}
+                  resetLabel={translate('resetSpeed', {
+                    rate: formatPlaybackRate(speed.display),
+                  })}
+                />
+                <AdjustmentSlider
+                  control={reverb}
+                  min={0}
+                  max={100}
+                  step={1}
+                  reset={0}
+                  title={translate('reverb')}
+                  formatted={`${reverb.display}%`}
+                  sliderLabel={translate('reverb')}
+                  decreaseLabel={translate('decreaseReverb')}
+                  increaseLabel={translate('increaseReverb')}
+                  resetLabel={translate('resetReverb', {
+                    amount: reverb.display,
+                  })}
+                  disabled={Boolean(reverbHint)}
+                >
+                  <ReverbVisualizer
+                    mix={reverbHint ? 0 : reverb.display}
+                    settings={room.display}
+                    disabled={Boolean(reverbHint)}
+                  />
+                </AdjustmentSlider>
+                {canConfigure ? (
+                  <ReverbSettings
+                    control={room}
+                    expanded={expanded}
+                    muted={!reverb.display}
+                    onToggle={() => {
+                      room.commit();
+                      setExpanded(!expanded);
+                    }}
+                  />
+                ) : (
+                  <Text style={styles.unavailableText}>
+                    {reverbHint || translate('reverbSettingsBuildRequired')}
+                  </Text>
+                )}
+              </ScrollView>
             </Animated.View>
           </View>
         </Modal>
@@ -380,13 +440,19 @@ const styles = StyleSheet.create({
     backgroundColor: '#29292b',
     paddingHorizontal: 8,
     paddingTop: 4,
+    paddingBottom: 4,
     shadowColor: '#000000',
     shadowOpacity: 0.25,
     shadowRadius: 12,
     shadowOffset: { width: 0, height: 4 },
     elevation: 8,
   },
-  unavailableText: { color: '#ddd', textAlign: 'center', paddingHorizontal: 8 },
+  unavailableText: {
+    color: '#ddd',
+    textAlign: 'center',
+    paddingHorizontal: 8,
+    paddingBottom: 8,
+  },
   heading: {
     flexDirection: 'row',
     alignItems: 'center',

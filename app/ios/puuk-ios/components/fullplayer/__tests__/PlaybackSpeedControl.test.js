@@ -1,18 +1,26 @@
 import React from 'react';
 import TestRenderer, { act } from 'react-test-renderer';
 import { Modal, StyleSheet, Text } from 'react-native';
+import { cancelAnimation, useReducedMotion, withRepeat } from 'react-native-reanimated';
 import PlaybackSpeedControl from '../PlaybackSpeedControl';
+import { DEFAULT_REVERB_SETTINGS } from '../../../utils/reverb';
 
 let mockCloseCompletion;
 
 jest.mock('@react-native-community/slider', () => 'SpeedSlider');
 jest.mock('react-native-reanimated', () => ({
   __esModule: true,
-  default: { View: require('react-native').View },
+  default: { View: require('react-native').View, createAnimatedComponent: (component) => component },
+  Easing: { linear: (value) => value },
+  useReducedMotion: jest.fn(() => false),
+  withRepeat: jest.fn((animation) => animation),
+  cancelAnimation: jest.fn(),
+  useDerivedValue: (fn) => ({ value: fn() }),
+  useAnimatedProps: (fn) => fn(),
   ReduceMotion: { System: 'system' },
   runOnUI: (fn) => fn,
   runOnJS: (fn) => fn,
-  useSharedValue: (value) => ({ value }),
+  useSharedValue: (value) => require('react').useRef({ value }).current,
   useAnimatedStyle: (factory) => factory(),
   withSpring: (value) => value,
   withTiming: (value, _config, callback) => {
@@ -182,13 +190,14 @@ test('reverb slider previews, commits, resets and closes independently of speed'
   const visual = renderer.root.findByProps({ testID: 'reverb-visualizer' });
   const rims = () => visual.findAllByProps({ testID: 'reverb-chamber-rim' });
   const rimWidth = () => {
-    const path = rims().find((node) => node.props.d).props.d;
+    const path = rims().find((node) => node.props.animatedProps).props.animatedProps.d;
     const xs = [...path.matchAll(/[ML]([\d.]+)/g)].map((match) =>
       Number(match[1]),
     );
     return Math.max(...xs) - Math.min(...xs);
   };
-  expect(rims()).toHaveLength(0);
+  const mutedWidth = rimWidth();
+  expect(mutedWidth).toBeGreaterThan(0);
   expect(slider.props).toMatchObject({
     minimumValue: 0,
     maximumValue: 100,
@@ -199,16 +208,109 @@ test('reverb slider previews, commits, resets and closes independently of speed'
   expect(reverbChange).toHaveBeenLastCalledWith(42, { commit: false });
   expect(slider.props.accessibilityValue.text).toBe('42%');
   const previewWidth = rimWidth();
-  expect(previewWidth).toBeGreaterThan(0);
+  expect(previewWidth).toBeGreaterThan(mutedWidth);
   await act(async () => slider.props.onSlidingComplete(42));
   expect(reverbChange).toHaveBeenLastCalledWith(42);
   await act(async () => byLabel('Reverb 42%. Turn off').props.onPress());
   expect(reverbChange).toHaveBeenLastCalledWith(0);
-  expect(rims()).toHaveLength(0);
+  expect(rimWidth()).toBeCloseTo(mutedWidth);
   await act(async () => slider.props.onValueChange(100));
   expect(rimWidth()).toBeGreaterThan(previewWidth);
   await act(async () => byLabel('Close audio settings').props.onPress());
   expect(reverbChange).toHaveBeenLastCalledWith(100);
   expect(speedChange).not.toHaveBeenCalled();
+  await act(async () => renderer.unmount());
+});
+
+async function openReverbControl(props = {}) {
+  const reverbControl = {
+    mix: 35,
+    settings: DEFAULT_REVERB_SETTINGS,
+    onChange: jest.fn(),
+    onSettingsChange: jest.fn(),
+    ...props,
+  };
+  const speed = jest.fn();
+  let renderer;
+  await act(async () => {
+    renderer = TestRenderer.create(
+      <PlaybackSpeedControl rate={1} onChange={speed} reverbControl={reverbControl} />,
+    );
+  });
+  renderer.root.findByProps({ collapsable: false }).instance.measureInWindow = (
+    callback,
+  ) => callback(240, 500, 44, 44);
+  const byLabel = (label) => renderer.root.findByProps({ accessibilityLabel: label });
+  const press = (label) => act(async () => byLabel(label).props.onPress());
+  await press('Playback speed 1×');
+  return { renderer, byLabel, press, speed, ...reverbControl };
+}
+
+test('four room sliders adjust the spinning mesh, preview, save and reset independently of mix', async () => {
+  withRepeat.mockClear();
+  cancelAnimation.mockClear();
+  const { renderer, byLabel, press, onSettingsChange, onChange, speed } = await openReverbControl();
+  const rim = () => renderer.root.findByProps({ testID: 'reverb-chamber-rim' }).props;
+  expect(withRepeat).toHaveBeenCalledWith(Math.PI * 2, -1, false);
+  expect(renderer.root.findAllByType('SpeedSlider')).toHaveLength(2);
+  await press('Reverb settings');
+  expect(renderer.root.findAllByType('SpeedSlider')).toHaveLength(6);
+  expect(byLabel('Reverb settings').props.accessibilityState.expanded).toBe(true);
+  expect(byLabel('Reset reverb settings').props.disabled).toBe(true);
+  let current = DEFAULT_REVERB_SETTINGS;
+  for (const [label, key, value, text] of [
+    ['Room size', 'roomSize', 85, '85%'],
+    ['Decay time', 'decayTenths', 30, '3.0 s'],
+    ['Brightness', 'brightness', 95, '95%'],
+    ['Pre-delay', 'preDelayMs', 80, '80 ms'],
+  ]) {
+    const before = rim();
+    current = { ...current, [key]: value };
+    await act(async () => byLabel(label).props.onValueChange(value));
+    expect(byLabel(label).props.accessibilityValue.text).toBe(text);
+    expect(onSettingsChange).toHaveBeenLastCalledWith(current, { commit: false });
+    if (key === 'brightness') expect(rim().strokeOpacity).toBeGreaterThan(before.strokeOpacity);
+    else expect(rim().animatedProps.d).not.toBe(before.animatedProps.d);
+    await act(async () => byLabel(label).props.onSlidingComplete(value));
+    expect(onSettingsChange).toHaveBeenLastCalledWith(current);
+  }
+  expect(withRepeat).toHaveBeenCalledTimes(1);
+  await press('Reset reverb settings');
+  expect(onSettingsChange).toHaveBeenLastCalledWith(DEFAULT_REVERB_SETTINGS);
+  expect(byLabel('Decay time').props.accessibilityValue.text).toBe('0.9 s');
+  await act(async () => byLabel('Room size').props.onValueChange(20));
+  await press('Close audio settings');
+  expect(onSettingsChange).toHaveBeenLastCalledWith({ ...DEFAULT_REVERB_SETTINGS, roomSize: 20 });
+  expect(onChange).not.toHaveBeenCalled();
+  expect(speed).not.toHaveBeenCalled();
+  await act(async () => mockCloseCompletion(true));
+  expect(cancelAnimation).toHaveBeenCalled();
+  await act(async () => renderer.unmount());
+});
+
+test('a static room remains adjustable with reduced motion and a track switch saves the last preview', async () => {
+  useReducedMotion.mockReturnValue(true);
+  withRepeat.mockClear();
+  const { renderer, press, byLabel, onSettingsChange } = await openReverbControl({ mix: 0 });
+  try {
+    await press('Reverb settings');
+    await act(async () => byLabel('Pre-delay').props.onValueChange(44));
+    expect(renderer.root.findByProps({ testID: 'reverb-chamber-rim' }).props.animatedProps.d).toContain('M');
+    expect(withRepeat).not.toHaveBeenCalled();
+  } finally {
+    await act(async () => renderer.unmount());
+    useReducedMotion.mockReturnValue(false);
+  }
+  expect(onSettingsChange).toHaveBeenLastCalledWith({ ...DEFAULT_REVERB_SETTINGS, preDelayMs: 44 });
+});
+
+test.each([
+  [{ unavailable: true }, true, 'Reverb is unavailable for this track.'],
+  [{ onSettingsChange: null }, false, 'Update puuk to adjust the reverb settings.'],
+])('unavailable controls and older builds explain limits without exposing inert sliders', async (props, disabled, hint) => {
+  const { renderer, byLabel } = await openReverbControl(props);
+  expect(renderer.root.findAllByType('SpeedSlider')).toHaveLength(2);
+  expect(byLabel('Reverb').props.disabled).toBe(disabled);
+  expect(renderer.root.findAllByProps({ children: hint }).length).toBeGreaterThan(0);
   await act(async () => renderer.unmount());
 });

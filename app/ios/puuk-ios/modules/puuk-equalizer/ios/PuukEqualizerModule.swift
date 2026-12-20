@@ -50,6 +50,10 @@ public final class PuukEqualizerModule: Module {
       self.mix.update(reverbPercent: clamped)
       self.updateActivation(reverb: clamped)
     }
+    Function("configureReverb") { (roomSize: Int, decayTenths: Int, brightness: Int, preDelayMs: Int) in
+      self.mix.update(roomSize: roomSize, decayTenths: decayTenths,
+                      brightness: brightness, preDelayMs: preDelayMs)
+    }
     Function("unbind") {
       self.bindPlayer(nil)
     }
