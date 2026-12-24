@@ -5,6 +5,7 @@ import { GestureDetector } from 'react-native-gesture-handler';
 import AlbumScreen from '../AlbumScreen';
 import AlbumEditScreen from '../AlbumEditScreen';
 import CollectionOptions from '../../../shared/components/CollectionOptions';
+import TrackRowMenu from '../../../shared/components/TrackRowMenu';
 import { authFetch } from '../../../shared/api/api';
 
 jest.mock('../../../shared/storage/settings', () => ({
@@ -90,6 +91,14 @@ describe('AlbumScreen - Stage 8 Slice 5 track normalization & identity', () => {
       renderer = TestRenderer.create(<AlbumScreen route={{ params: { albumId: 1, albumTitle: 'Album' } }} navigation={mockNavigation} onPlayTrackList={onPlayTrackList} />);
     });
     const list = renderer.root.findByType(FlatList);
+    const initial = list.props;
+    await act(async () => {
+      renderer.update(<AlbumScreen route={{ params: { albumId: 1, albumTitle: 'Album' } }} navigation={mockNavigation} onPlayTrackList={onPlayTrackList} />);
+    });
+    expect(list.props.data).toBe(initial.data);
+    expect(list.props.keyExtractor).toBe(initial.keyExtractor);
+    expect(list.props.renderItem).toBe(initial.renderItem);
+    expect(list.props.data.map(list.props.keyExtractor)).toEqual(['third-0', 'first-1', 'second-2']);
     const row = list.props.renderItem({ item: list.props.data[1], index: 1 });
     await act(async () => { row.props.onPress(); });
     expect(onPlayTrackList.mock.calls[0][0].map((track) => track.id)).toEqual(['third', 'first', 'second']);
@@ -118,6 +127,22 @@ describe('AlbumScreen - Stage 8 Slice 5 track normalization & identity', () => {
     expect(mockNavigation.navigate).toHaveBeenCalledWith(
       'AlbumEdit', { albumId: 1, album: expect.objectContaining(album) },
     );
+  });
+
+  test('keeps individual track previews when the album cover track is missing', async () => {
+    const album = { id: 1, title: 'Album', cover_id: 'removed' };
+    const tracks = [{ id: 'one', coverArt: 'file:///one' }, { id: 'two', coverArt: 'file:///two' }];
+    const route = { params: { albumId: 1 } };
+    authFetch.mockResolvedValue({ ok: true, json: async () => ({ tracks, album }) });
+    const screen = () => <AlbumScreen route={route} navigation={mockNavigation} onPlayTrackList={jest.fn()} />;
+    await act(async () => { renderer = TestRenderer.create(screen()); });
+    const previews = () => renderer.root.findAllByType(TrackRowMenu).map(row => row.props);
+    const initial = previews();
+    expect(initial).toMatchObject(tracks.map(track => ({ previewArtwork: track.coverArt, previewAlbumTitle: album.title })));
+    await act(async () => { renderer.update(screen()); });
+    const updated = previews();
+    expect(updated).toHaveLength(initial.length);
+    updated.forEach((preview, index) => expect(preview.resolvedMenu).toBe(initial[index].resolvedMenu));
   });
 
   test('saves a new track order and shows a complete release date as day.month.year', async () => {

@@ -1,7 +1,7 @@
 import React from 'react';
 import TestRenderer, { act } from 'react-test-renderer';
-import { Modal, StyleSheet, Text } from 'react-native';
-import { cancelAnimation, useReducedMotion, withRepeat } from 'react-native-reanimated';
+import { AccessibilityInfo, Modal, StyleSheet, Text } from 'react-native';
+import { cancelAnimation, ReduceMotion, withRepeat } from 'react-native-reanimated';
 import PlaybackSpeedControl from '../PlaybackSpeedControl';
 import { DEFAULT_REVERB_SETTINGS } from '../../../utils/reverb';
 
@@ -12,12 +12,11 @@ jest.mock('react-native-reanimated', () => ({
   __esModule: true,
   default: { View: require('react-native').View, createAnimatedComponent: (component) => component },
   Easing: { linear: (value) => value },
-  useReducedMotion: jest.fn(() => false),
   withRepeat: jest.fn((animation) => animation),
   cancelAnimation: jest.fn(),
   useDerivedValue: (fn) => ({ value: fn() }),
   useAnimatedProps: (fn) => fn(),
-  ReduceMotion: { System: 'system' },
+  ReduceMotion: { System: 'system', Never: 'never' },
   runOnUI: (fn) => fn,
   runOnJS: (fn) => fn,
   useSharedValue: (value) => require('react').useRef({ value }).current,
@@ -28,6 +27,16 @@ jest.mock('react-native-reanimated', () => ({
     return value;
   },
 }));
+
+beforeEach(() => {
+  jest.clearAllMocks();
+});
+
+function motionListener() {
+  return AccessibilityInfo.addEventListener.mock.calls.find(
+    ([event]) => event === 'reduceMotionChanged',
+  )[1];
+}
 
 test('opens speed control, changes speed while dragging, resets and closes', async () => {
   const onChange = jest.fn();
@@ -247,11 +256,9 @@ async function openReverbControl(props = {}) {
 }
 
 test('four room sliders adjust the spinning mesh, preview, save and reset independently of mix', async () => {
-  withRepeat.mockClear();
-  cancelAnimation.mockClear();
   const { renderer, byLabel, press, onSettingsChange, onChange, speed } = await openReverbControl();
   const rim = () => renderer.root.findByProps({ testID: 'reverb-chamber-rim' }).props;
-  expect(withRepeat).toHaveBeenCalledWith(Math.PI * 2, -1, false);
+  expect(withRepeat).toHaveBeenCalledWith(Math.PI * 2, -1, false, undefined, ReduceMotion.Never);
   expect(renderer.root.findAllByType('SpeedSlider')).toHaveLength(2);
   await press('Reverb settings');
   expect(renderer.root.findAllByType('SpeedSlider')).toHaveLength(6);
@@ -289,8 +296,7 @@ test('four room sliders adjust the spinning mesh, preview, save and reset indepe
 });
 
 test('a static room remains adjustable with reduced motion and a track switch saves the last preview', async () => {
-  useReducedMotion.mockReturnValue(true);
-  withRepeat.mockClear();
+  AccessibilityInfo.isReduceMotionEnabled.mockResolvedValueOnce(true);
   const { renderer, press, byLabel, onSettingsChange } = await openReverbControl({ mix: 0 });
   try {
     await press('Reverb settings');
@@ -299,9 +305,42 @@ test('a static room remains adjustable with reduced motion and a track switch sa
     expect(withRepeat).not.toHaveBeenCalled();
   } finally {
     await act(async () => renderer.unmount());
-    useReducedMotion.mockReturnValue(false);
   }
   expect(onSettingsChange).toHaveBeenLastCalledWith({ ...DEFAULT_REVERB_SETTINGS, preDelayMs: 44 });
+});
+
+test('changing Reduce Motion stops the zero-mix room and reopening reads the current setting', async () => {
+  const remove = jest.fn();
+  AccessibilityInfo.addEventListener.mockReturnValueOnce({ remove }).mockReturnValueOnce({ remove });
+  const { renderer, press } = await openReverbControl({ mix: 0 });
+  const changed = motionListener();
+  expect(withRepeat).toHaveBeenCalledTimes(1);
+  await act(async () => changed(true));
+  expect(cancelAnimation).toHaveBeenCalledTimes(1);
+  await act(async () => changed(false));
+  expect(withRepeat).toHaveBeenCalledTimes(2);
+  await press('Close audio settings');
+  await act(async () => mockCloseCompletion(true));
+  expect(remove).toHaveBeenCalledTimes(1);
+  expect(cancelAnimation).toHaveBeenCalledTimes(2);
+  AccessibilityInfo.isReduceMotionEnabled.mockResolvedValueOnce(true);
+  await press('Playback speed 1×');
+  expect(AccessibilityInfo.isReduceMotionEnabled).toHaveBeenCalledTimes(2);
+  expect(withRepeat).toHaveBeenCalledTimes(2);
+  await act(async () => renderer.unmount());
+  expect(remove).toHaveBeenCalledTimes(2);
+});
+
+test('a late initial motion preference cannot override a newer accessibility event', async () => {
+  let resolve;
+  AccessibilityInfo.isReduceMotionEnabled.mockReturnValueOnce(new Promise(done => { resolve = done; }));
+  const { renderer } = await openReverbControl();
+  expect(withRepeat).not.toHaveBeenCalled();
+  const changed = motionListener();
+  await act(async () => changed(true));
+  await act(async () => resolve(false));
+  expect(withRepeat).not.toHaveBeenCalled();
+  await act(async () => renderer.unmount());
 });
 
 test.each([

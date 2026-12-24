@@ -86,6 +86,7 @@ jest.mock('../../utils/playbackCoordinator', () => {
         .mockResolvedValue({ isLocal: false, uri: 'mock://stream' }),
       updateQueue: jest.fn(),
       cancelCurrent: jest.fn((reason, player) => player?.pause()),
+      canAdvanceAfterFailure: jest.fn(() => true),
       handleNativeStatus: jest.fn(() => ({ accepted: false })),
       retryCurrent: jest.fn().mockResolvedValue({ uri: 'mock://retry' }),
       setIntent: jest.fn((player, { type, positionSeconds }) => {
@@ -969,6 +970,16 @@ describe('usePlayerController', () => {
         controller.playTrackList([track], 0);
       });
       expect(recordPlayStart).toHaveBeenCalledTimes(2);
+    });
+
+    test('legacy playback deduplicates A-B-A within one list session', async () => {
+      mockAudioStatus.playing = true;
+      const tracks = [{ id: 'A' }, { id: 'B' }, { id: 'A' }];
+      await act(async () => { controller.playTrackList(tracks); });
+      await act(async () => { await controller.fetchNextTrack(); });
+      await act(async () => { await controller.fetchNextTrack(); });
+      expect(controller.currentTrack.id).toBe('A');
+      expect(recordPlayStart.mock.calls.map(([id]) => id)).toEqual(['A', 'B']);
     });
 
     test('does not record when playing is false', async () => {

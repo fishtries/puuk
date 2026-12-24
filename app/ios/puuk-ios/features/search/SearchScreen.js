@@ -12,6 +12,7 @@ import {
   Platform,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
+import { useCommittedCallback } from '../../hooks/useCommittedCallback';
 import SearchBar from '../../shared/components/SearchBar';
 import TabContentPlaceholder from '../../shared/components/TabContentPlaceholder';
 import SearchTrackCard from './SearchTrackCard';
@@ -31,10 +32,11 @@ import {
   addSettingsListener,
 } from '../../shared/storage/settings';
 import {
+  areTrackIdsEqual,
   getTrackId,
   normalizeTrack,
 } from '../../shared/domain/trackAdapter';
-import { GenreMixSearchSection } from './GenreMixScreens';
+import { createGenreScroll, GenreMixSearchSection } from './GenreMixScreens';
 import { searchGenreStyles } from '../../shared/api/genreMixes';
 
 const emptyResults = { tracks: [], albums: [], artists: [], bestMatch: null };
@@ -187,7 +189,7 @@ export default function SearchScreen({
   const [isSearching, setIsSearching] = useState(false);
   const [hasSearched, setHasSearched] = useState(false);
   const [searchError, setSearchError] = useState(null);
-  const [scrollOffset, setScrollOffset] = useState(0);
+  const [genreScroll] = useState(createGenreScroll);
 
   const searchTimerRef = useRef(null);
   const searchInputRef = useRef(null);
@@ -324,11 +326,11 @@ export default function SearchScreen({
     performSearch(query);
   };
 
-  const handleTrackPress = (track) => {
+  const handleTrackPress = useCommittedCallback((track) => {
     save(searchQuery, { type: 'track', item: track });
     Keyboard.dismiss();
     onPlayTrack?.(track, { source: 'search' });
-  };
+  });
 
   const handleAlbumPress = (album) => {
     save(searchQuery, { type: 'album', item: album });
@@ -354,18 +356,21 @@ export default function SearchScreen({
   const bestItem = bestGroup?.items.find((item) => String(bestGroup.id(item)) === String(results.bestMatch.id));
   const remaining = (group) => group.items.filter((item) => item !== bestItem);
   const [tracks, albums, artists] = groups.map(remaining);
-  const renderTrack = (track) => (
-    <SearchTrackCard
-      key={String(getTrackId(track))}
-      track={track}
-      currentTrack={currentTrack}
-      playing={isPlaying}
-      accentColor={accentColor}
-      style={styles.trackRow}
-      onPlayTrack={handleTrackPress}
-      onPressEllipsis={onPressEllipsis}
-    />
-  );
+  const renderTrack = (track) => {
+    const current = areTrackIdsEqual(currentTrack, track);
+    return (
+      <SearchTrackCard
+        key={String(getTrackId(track))}
+        track={track}
+        current={current}
+        playing={current && isPlaying}
+        accentColor={accentColor}
+        style={styles.trackRow}
+        onPlayTrack={handleTrackPress}
+        onPressEllipsis={onPressEllipsis}
+      />
+    );
+  };
   const renderEntity = (type, item, featured = false) => (
     <SearchEntity
       key={findingKey({ type, item })}
@@ -427,7 +432,7 @@ export default function SearchScreen({
           { paddingBottom: inputFocused ? 16 : bottomInset + 16 },
         ]}
         showsVerticalScrollIndicator={false}
-        onScroll={(event) => setScrollOffset(event.nativeEvent.contentOffset.y)}
+        onScroll={genreScroll.onScroll}
         scrollEventThrottle={100}
         keyboardShouldPersistTaps="handled"
         keyboardDismissMode={Platform.OS === 'ios' ? 'interactive' : 'on-drag'}
@@ -490,7 +495,7 @@ export default function SearchScreen({
             )}
           </>
         )}
-        {showStart && <GenreMixSearchSection catalog={genreCatalog} loading={genreCatalogLoading} error={genreCatalogError} offline={genreOffline} onRetry={onRetryGenreCatalog} onOpen={onOpenGenre} returningGenreId={returningGenreId} scrollOffset={scrollOffset} isActive={searchVisible} />}
+        {showStart && <GenreMixSearchSection catalog={genreCatalog} loading={genreCatalogLoading} error={genreCatalogError} offline={genreOffline} onRetry={onRetryGenreCatalog} onOpen={onOpenGenre} returningGenreId={returningGenreId} genreScroll={genreScroll} isActive={searchVisible} />}
         {!!searchQuery.trim() && matchedGenreStyles.length > 0 && (
           <View style={styles.sectionBlock} testID="genre-style-results">
             <Text accessibilityRole="header" style={styles.sectionTitle}>{translate('genreMixStyles')}</Text>

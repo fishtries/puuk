@@ -106,6 +106,27 @@ describe('patch-react-native-menu', () => {
     expect(entityMenu).not.toContain('UITableView');
   });
 
+  test('keeps each callback installed once without retaining either menu owner', () => {
+    const ios = path.dirname(targetFile);
+    const buttonFile = path.join(ios, 'Shared', 'MenuViewImplementation.swift');
+    const fabricFile = path.join(ios, 'NewArch', 'MenuView.mm');
+    execSync(`node "${patchScriptPath}"`, { stdio: 'pipe' });
+    const button = fs.readFileSync(buttonFile, 'utf8');
+    const fabric = fs.readFileSync(fabricFile, 'utf8');
+    execSync(`node "${patchScriptPath}"`, { stdio: 'pipe' });
+    expect(fs.readFileSync(buttonFile, 'utf8')).toBe(button);
+    expect(fs.readFileSync(fabricFile, 'utf8')).toBe(fabric);
+
+    expect(button).toContain('createUIMenuElement({ [weak self] action in self?.sendButtonAction(action) })');
+    expect(button).not.toContain('self.sendButtonAction(action)');
+    expect(fabric.match(/__weak MenuView \*weakMenu = self;/g)).toHaveLength(1);
+    for (const selector of ['onPressAction:eventString', 'onOpenMenu', 'onCloseMenu']) {
+      expect(fabric.split(`[weakMenu ${selector}]`)).toHaveLength(2);
+      expect(fabric).not.toContain(`[self ${selector}]`);
+    }
+    expect(fabric).not.toMatch(/_view\.on(PressAction|OpenMenu|CloseMenu)\s*=\s*nil/);
+  });
+
   test('keeps the preview card out of the initial highlight until the menu opens', () => {
     const source = fs.readFileSync(
       path.join(rootDir, 'scripts', 'PuukEntityContextMenu.m'),

@@ -105,6 +105,30 @@ for (frame, measured) in [(68, [17, 14, 12]), (70, [42, 29, 22]), (73, [62, 60, 
 }
 print("Passed reference-frame lyric displacement checks.")
 
+// Compare all three distance groups with the original per-row calculation,
+// including reverse travel, a jump into the transition, pause and completion.
+for hz in [60, 120] {
+  for rate in [-1.0, 0, 0.5, 1, 1.75, 2] {
+    for travel: CGFloat in [-137.5, 0, 72.25, 700] {
+      for i in (-1...hz).reversed() {
+        let seconds = lift.start + Double(i) / Double(hz)
+        let frame = LinerFrame(transition: lift, seconds: seconds, rate: rate,
+                               scrollOffset: 273.25, fromOffset: -31.125, travel: travel)
+        for distance in [0, 1, 2, 3, 10, 999] {
+          let moving = seconds < lift.end
+          let p = moving ? lift.progress(at: seconds, distance: distance) : 1
+          let earlier = moving && rate > 0
+            ? lift.progress(at: seconds - 0.016 * rate, distance: distance) : p
+          let expected = 273.25 - (-31.125 + travel * p)
+          let trail = min(12, max(-12, travel * (p - earlier)))
+          precondition(frame[distance].offset == expected && frame[distance].trail == trail)
+        }
+      }
+    }
+  }
+}
+print("Passed exact grouped lyric position and trail comparisons at 60 and 120 Hz.")
+
 let scheduled = LyricsDocument(mode: .synced, rows: [], stops: [
   LinerTransition(row: 0, start: 1.5, end: 2.25),
   LinerTransition(row: 1, start: 5.5, end: 6.25)

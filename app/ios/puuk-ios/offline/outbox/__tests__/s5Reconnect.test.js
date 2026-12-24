@@ -67,7 +67,12 @@ jest.mock('../../storage', () => ({
     },
   }),
 }));
-jest.mock('../../../shared/api/api', () => ({ authFetch: jest.fn() }));
+jest.mock('../../../shared/api/api', () => ({
+  SERVER_URL: 'https://puuk.test',
+  authFetch: jest.fn(),
+  getCachedUser: () => mockActive && { id: mockActive.owner.userId },
+  getAuthSessionGeneration: () => mockActive?.generation,
+}));
 jest.mock('../..', () => ({
   displayTrack: (track) => ({ id: track.id, title: track.title }),
   FAVORITES_COLLECTION: { kind: 'favorites', collectionId: 'favorites' },
@@ -252,16 +257,18 @@ test('an owner switch cancels the old request, keeps its overlay private and hon
 
 jest.mock('../../collections', () => ({
   listSavedCollections: async () => [],
-  saveOfflineCollection: async () => true,
+  saveOfflineCollection: jest.fn().mockResolvedValue(true),
   reconcileRetention: async () => {},
 }));
 jest.mock('../../downloads/runtime', () => ({
   subscribeBackgroundDownloadStatus: () => () => {},
 }));
-jest.mock('../../collections/versionProbe', () => ({ probeReadyVersions: () => {} }));
+jest.mock('../../collections/versionProbe', () => ({ probeReadyVersions: jest.fn() }));
 
 test('integrated reconnect holds Favorites GET until the PUT completes', async () => {
   const { startCollectionSync } = require('../../collections/runtime');
+  const { saveOfflineCollection } = require('../../collections');
+  const { probeReadyVersions } = require('../../collections/versionProbe');
   require('../..').getOfflineSession = () => mockActive;
   require('../..').isOfflineSessionCurrent = session => session === mockActive;
   require('../..').readCollection = async () => null;
@@ -270,26 +277,47 @@ test('integrated reconnect holds Favorites GET until the PUT completes', async (
     mockSessionListeners.add(listener);
     return () => mockSessionListeners.delete(listener);
   };
-  await setLocalRating(ownerA, { id: 'one', title: 'One' }, 'like');
+  const track = { id: 'one', title: 'One' };
+  await setLocalRating(ownerA, track, 'like');
   stop = startOutboxSync();
   const stopCollections = startCollectionSync();
   try {
-    authFetch.mockResolvedValue(response([]));
+    const beforeTag = 'W/"' + 'a'.repeat(64) + '"';
+    const afterTag = 'W/"' + 'b'.repeat(64) + '"';
+    const snapshot = (data, tag) => ({
+      ...response(data), headers: { get: () => tag }, text: async () => JSON.stringify(data),
+    });
+    authFetch.mockImplementation(async () => snapshot([], beforeTag));
     await flush();
     authFetch.mockClear();
+    saveOfflineCollection.mockClear();
+    probeReadyVersions.mockClear();
     let releasePut;
-    authFetch.mockImplementation((url, { method, body }) => (
-      method === 'PUT'
-        ? new Promise(resolve => { releasePut = () => resolve(response({ ...body, status: 'ok', track_id: 'one', applied: true })); })
-        : Promise.resolve(response([]))
-    ));
+    authFetch.mockImplementation(async (url, { method, body, headers }) => {
+      if (method === 'PUT') {
+        await new Promise(resolve => { releasePut = resolve; });
+        return response({ ...body, status: 'ok', track_id: 'one', applied: true });
+      }
+      if (url.endsWith('/dislikes')) return response(['other']);
+      if (headers?.['If-None-Match'] === afterTag)
+        return { status: 304, ok: false, headers: { get: () => afterTag } };
+      return snapshot([track], afterTag);
+    });
     reconnect();
     await flush();
     const before = authFetch.mock.calls.map(([url, options]) => [url, options.method || 'GET']);
     releasePut();
     await flush();
     expect(before.filter(([url, method]) => url.endsWith('/favorites') && method === 'GET')).toEqual([]);
-    expect(authFetch.mock.calls.some(([url, options]) => url.endsWith('/favorites') && (!options.method || options.method === 'GET'))).toBe(true);
+    const favorites = authFetch.mock.calls.filter(([url]) => url.endsWith('/favorites'));
+    expect(favorites.map(([, options]) => options.headers['If-None-Match'])).toEqual([beforeTag, afterTag]);
+    expect(await getRatingOverlay(ownerA)).toEqual([]);
+    expect(await getLocalDislikeIds(ownerA)).toEqual(new Set(['other']));
+    expect(saveOfflineCollection).toHaveBeenCalledWith(
+      ownerA, expect.anything(), expect.objectContaining({ tracks: [track] }),
+      expect.objectContaining({ snapshotTracks: [track], replaceSnapshot: true }),
+    );
+    expect(probeReadyVersions).toHaveBeenCalledWith(ownerA, [track]);
   } finally {
     stopCollections();
   }

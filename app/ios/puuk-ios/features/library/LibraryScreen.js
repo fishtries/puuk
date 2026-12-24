@@ -59,10 +59,11 @@ import {
   normalizeTrack,
 } from '../../shared/domain/trackAdapter';
 
-const playlistActions = [
-  { id: 'open', label: 'openPlaylist', image: 'arrow.up.right' },
-  ...playlistManagementActions,
-];
+import * as Haptics from 'expo-haptics';
+import { getSettings } from '../../shared/storage/settings';
+import { loadPinnedCollections, togglePinnedCollection } from './pinnedCollections';
+
+const emptyPins = {};
 const libraryFilters = [
   { value: 'all', label: 'libraryAll', emptyLabel: 'libraryEmpty' },
   { value: 'album', label: 'albums', emptyLabel: 'libraryNoAlbums' },
@@ -71,6 +72,7 @@ const libraryFilters = [
 ];
 const gridInset = 20;
 const gridGap = 12;
+const collectionKey = item => item.key;
 const featuredCoverSize = 48;
 const librarySortLabels = ['librarySortByDate', 'librarySortByName'];
 const controlLabel = Platform.OS === 'ios' ? PlatformColor('label') : libraryColors.text;
@@ -136,13 +138,34 @@ function FeaturedCard({ item, accentColor }) {
   );
 }
 
-function LibraryCollectionCard({ title, detail, cover, coverWidth, artist, symbol, fallback, accentColor, onPress }) {
+function CollectionSubtitle({ text, pinned, accentColor, pinnedLabel, numberOfLines = 1 }) {
+  const label = text || (pinned ? pinnedLabel : '');
+  if (!label) return null;
+  if (!pinned) {
+    return (
+      <Text style={styles.playlistCardSubtitle} numberOfLines={numberOfLines}>
+        {label}
+      </Text>
+    );
+  }
+  return (
+    <View style={styles.collectionSubtitleRow}>
+      <LibrarySymbol name="pin.fill" fallback="pin" size={12} color={accentColor} />
+      <Text style={styles.playlistCardSubtitle} numberOfLines={1}>
+        {label}
+      </Text>
+    </View>
+  );
+}
+
+function LibraryCollectionCard({ pinned, pinnedLabel, menuProps, title, detail, cover, coverWidth, artist, symbol, fallback, accentColor, onPress }) {
   const Menu = artist ? ArtistPreviewMenu : EntityPreviewMenu;
   return (
     <Menu
+      {...menuProps}
       {...(artist ? { artist } : { preview: { title, subtitle: detail, symbol } })}
       accessibilityRole="button"
-      accessibilityLabel={detail ? `${title}, ${detail}` : title}
+      accessibilityLabel={menuProps?.accessibilityLabel ?? (detail ? `${title}, ${detail}` : title)}
       activeOpacity={0.7}
       onPress={onPress}
     >
@@ -154,10 +177,21 @@ function LibraryCollectionCard({ title, detail, cover, coverWidth, artist, symbo
         )}
       </View>
       <Text style={styles.playlistCardTitle} numberOfLines={2}>{title}</Text>
-      {!!detail && <Text style={styles.playlistCardSubtitle} numberOfLines={2}>{detail}</Text>}
+      <CollectionSubtitle
+        text={detail}
+        pinned={pinned}
+        accentColor={accentColor}
+        pinnedLabel={pinnedLabel}
+        numberOfLines={artist ? 1 : 2}
+      />
     </Menu>
   );
 }
+
+// Multi-column FlatList creates a new array for each pair on header updates.
+const GridCell = React.memo(function GridCell({ item, renderCollection }) {
+  return <View style={styles.gridCell}>{renderCollection(item)}</View>;
+});
 
 // Normalize track items: ensures canonical identity, coverArt URI fallback, and preserved fields
 const normalizeTracks = (data) => {
@@ -228,6 +262,39 @@ export default function LibraryScreen({
     return { count: ready.size, tracks: [...ready.values()].filter(Boolean) };
   }, [downloads]);
 
+  const serverUrl = SERVER_URL;
+  const account = useMemo(() => ({ serverUrl, userId }), [serverUrl, userId]);
+  const activeAccount = useRef(null);
+  const [pinState, setPinState] = useState(null);
+  const pins = pinState?.account === account ? pinState.pins : emptyPins;
+
+  const refreshPins = useCallback(() => {
+    if (!canLoad || userId == null || activeAccount.current !== account) return;
+    loadPinnedCollections(account).then(loaded => {
+      if (activeAccount.current === account) setPinState({ account, pins: loaded });
+    }).catch(() => console.warn('[Library] Could not read pins'));
+  }, [account, canLoad, userId]);
+
+  React.useLayoutEffect(() => {
+    if (!canLoad || userId == null) return;
+    activeAccount.current = account;
+    refreshPins();
+    return () => { activeAccount.current = null; };
+  }, [account, canLoad, userId, refreshPins]);
+
+  const togglePin = useCallback(async key => {
+    if (activeAccount.current !== account) return;
+    if (getSettings().hapticsEnabled ?? true) {
+      Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+    }
+    try {
+      const updated = await togglePinnedCollection(account, key);
+      if (activeAccount.current === account) setPinState({ account, pins: updated });
+    } catch {
+      if (activeAccount.current === account) Alert.alert(translate('saveFailed'));
+    }
+  }, [account, translate]);
+
   const collections = useMemo(() => {
     const albums = savedAlbums.map((album) => ({
       type: 'album',
@@ -253,9 +320,13 @@ export default function LibraryScreen({
     const sort = sortIndex === 1
       ? (a, b) => (a.title ?? '').localeCompare(b.title ?? '', language, { sensitivity: 'base' })
       : (a, b) => b.date - a.date;
-    return [...albums, ...artists, ...lists].sort((a, b) =>
-      Number(a.entity.is_saved === false) - Number(b.entity.is_saved === false) || sort(a, b));
-  }, [savedAlbums, savedArtists, playlists, sortIndex, language]);
+    return [...albums, ...artists, ...lists].sort((a, b) => {
+      const aTime = pins[a.key] ?? 0;
+      const bTime = pins[b.key] ?? 0;
+      if (aTime || bTime) return bTime - aTime || sort(a, b);
+      return Number(a.entity.is_saved === false) - Number(b.entity.is_saved === false) || sort(a, b);
+    });
+  }, [savedAlbums, savedArtists, playlists, sortIndex, language, pins]);
   const gridItems = useMemo(() => filter === 'all' ? collections
     : collections.filter((item) => item.type === filter), [collections, filter]);
 
@@ -456,12 +527,15 @@ export default function LibraryScreen({
 
   useEffect(() => {
     const refresh = () => {
-      if (userId != null) fetchLibraryData(true);
+      if (userId != null) {
+        fetchLibraryData(true);
+        refreshPins();
+      }
     };
     const metadata = DeviceEventEmitter.addListener('PUUK_PLAYLIST_METADATA_CHANGED', refresh);
     const saved = DeviceEventEmitter.addListener('PUUK_LIBRARY_COLLECTION_CHANGED', refresh);
     return () => { metadata.remove(); saved.remove(); };
-  }, [fetchLibraryData, userId]);
+  }, [fetchLibraryData, refreshPins, userId]);
 
   const handleCreatePlaylist = useCallback(() => {
     Alert.prompt(
@@ -562,36 +636,25 @@ export default function LibraryScreen({
     return () => sub.remove();
   }, [currentUser?.id, setFavorites, setHistory]);
 
-  const handlePlaylistLongPress = (playlist) => {
-    ActionSheetIOS.showActionSheetWithOptions(
-      {
-        options: [
-          translate('cancel'),
-          ...playlistManagementActions.map(({ label }) => translate(label)),
-        ],
-        destructiveButtonIndex: 2,
-        cancelButtonIndex: 0,
-        title: playlist.name,
-      },
-      (buttonIndex) =>
-        selectPlaylistAction(
-          playlist,
-          playlistManagementActions[buttonIndex - 1]?.id,
-        ),
-    );
-  };
-
-  const selectPlaylistAction = (playlist, action) => {
+  const selectPlaylistAction = useCallback((playlist, action) => {
     if (action === 'edit') {
       navigation.navigate('PlaylistEdit', { playlistId: playlist.id, playlistName: playlist.name });
     } else if (action === 'delete') {
-      confirmDeletePlaylist(playlist, { translate, userId, onDeleted: () => fetchLibraryData(true) });
+      confirmDeletePlaylist(playlist, {
+        translate,
+        userId,
+        onDeleted: () => {
+          fetchLibraryData(true);
+          refreshPins();
+        },
+      });
     }
-  };
+  }, [navigation, translate, userId, fetchLibraryData, refreshPins]);
 
-  const renderAlbumCard = (album) => (
+  const renderAlbumCard = useCallback((album, menuProps, pinned, title, detail) => (
     <AlbumPreviewMenu
       album={album}
+      {...menuProps}
       accessibilityRole="button"
       activeOpacity={0.7}
       onPress={() => navigation.navigate('Album', { albumId: album.id })}
@@ -599,17 +662,21 @@ export default function LibraryScreen({
       <View style={styles.playlistCardCover}>
         <CoverImage source={album.coverArt} style={styles.playlistCardImage} previewWidth={coverWidth} />
       </View>
-      <Text style={styles.playlistCardTitle} numberOfLines={2}>{musicLabel(album.title, translate)}</Text>
-      <Text style={styles.playlistCardSubtitle} numberOfLines={1}>{musicLabel(album.album_artist || album.artist, translate)}</Text>
+      <Text style={styles.playlistCardTitle} numberOfLines={2}>{title}</Text>
+      <CollectionSubtitle
+        text={detail}
+        pinned={pinned}
+        accentColor={actionColor}
+        pinnedLabel={translate('pinned')}
+      />
     </AlbumPreviewMenu>
-  );
+  ), [navigation, coverWidth, actionColor, translate]);
 
-  // ─── Playlist Card Render ────────────────────────────────────
-  const renderPlaylistCard = (playlist) => (
+  const renderPlaylistCard = useCallback((playlist, menuProps, pinned, detail) => (
     <PlaylistPreviewMenu
       playlist={playlist}
-      actions={playlistActions.map(({ label, ...action }) => ({ ...action, title: translate(label) }))}
-      onSelect={(action) => selectPlaylistAction(playlist, action)}
+      openTitle={translate('openPlaylist')}
+      {...menuProps}
       accessibilityRole="button"
       activeOpacity={0.7}
       onPress={() =>
@@ -618,7 +685,6 @@ export default function LibraryScreen({
           playlistName: playlist.name,
         })
       }
-      onOpenFallback={() => handlePlaylistLongPress(playlist)}
     >
       <View style={styles.playlistCardCover}>
         {playlist.coverArt ? (
@@ -627,16 +693,15 @@ export default function LibraryScreen({
           <LibrarySymbol name="music.note.list" fallback="musical-notes-outline" size={32} />
         )}
       </View>
-      <Text style={styles.playlistCardTitle} numberOfLines={2}>
-        {playlist.name}
-      </Text>
-      <Text style={styles.playlistCardSubtitle} numberOfLines={1}>
-        {translate(playlist.is_saved === false ? 'libraryPublicPlaylistDetail' : 'libraryPlaylistDetail', {
-          count: translate('trackCount', { count: playlist.track_count ?? 0 }),
-        })}
-      </Text>
+      <Text style={styles.playlistCardTitle} numberOfLines={2}>{playlist.name}</Text>
+      <CollectionSubtitle
+        text={detail}
+        pinned={pinned}
+        accentColor={actionColor}
+        pinnedLabel={translate('pinned')}
+      />
     </PlaylistPreviewMenu>
-  );
+  ), [navigation, coverWidth, actionColor, translate]);
 
   const sortActions = librarySortLabels.map((id, index) => ({
     id,
@@ -684,13 +749,44 @@ export default function LibraryScreen({
     },
   ];
 
-  const renderCollection = (item) => {
+  const renderCollection = useCallback((item) => {
+    if (!['artist', 'album', 'playlist'].includes(item.type)) {
+      const { key, ...card } = item;
+      return <LibraryCollectionCard {...card} coverWidth={coverWidth} accentColor={actionColor} />;
+    }
+    const pinned = !!pins[item.key];
+    const id = pinned ? 'unpin' : 'pin';
+    const extraActions = [{ id, title: translate(id), image: pinned ? 'pin.slash' : 'pin' }];
+    const { entity } = item;
+    const title = item.type === 'playlist' ? item.title : musicLabel(item.title, translate);
+    let detail = translate('artist');
+    if (item.type === 'playlist') {
+      detail = translate(entity.is_saved === false ? 'libraryPublicPlaylistDetail' : 'libraryPlaylistDetail', {
+        count: translate('trackCount', { count: entity.track_count ?? 0 }),
+      });
+      extraActions.push(...playlistManagementActions.map(({ label, ...action }) => ({
+        ...action, title: translate(label),
+      })));
+    } else if (item.type === 'album') {
+      detail = musicLabel(entity.album_artist || entity.artist, translate);
+    }
+    const menuProps = {
+      extraActions,
+      accessibilityLabel: [title, pinned && translate('pinned'), detail].filter(Boolean).join(', '),
+      onSelect: action => {
+        if (action === id) togglePin(item.key);
+        else if (item.type === 'playlist') selectPlaylistAction(entity, action);
+      },
+    };
     if (item.type === 'artist') {
       return (
         <LibraryCollectionCard
           coverWidth={coverWidth}
           artist={item.entity}
-          title={item.title}
+          menuProps={menuProps}
+          pinned={pinned}
+          pinnedLabel={translate('pinned')}
+          title={title}
           detail={translate('artist')}
           cover={item.entity.artwork_url}
           symbol="music.mic"
@@ -700,14 +796,15 @@ export default function LibraryScreen({
         />
       );
     }
-    if (item.type === 'album') return renderAlbumCard(item.entity);
-    if (item.type === 'playlist') return renderPlaylistCard(item.entity);
-    const { key, ...card } = item;
-    return <LibraryCollectionCard {...card} coverWidth={coverWidth} accentColor={actionColor} />;
-  };
+    if (item.type === 'album') return renderAlbumCard(entity, menuProps, pinned, title, detail);
+    return renderPlaylistCard(entity, menuProps, pinned, detail);
+  }, [coverWidth, translate, actionColor, navigation, renderAlbumCard, renderPlaylistCard, pins, togglePin, selectPlaylistAction]);
+  const renderGridCell = useCallback(({ item }) => (
+    <GridCell item={item} renderCollection={renderCollection} />
+  ), [renderCollection]);
   const renderCollectionPair = (pair) => (
     <View style={[styles.gridRow, styles.featuredRow]}>
-      {pair.map((item) => <View key={item.key} style={styles.gridCell}>{renderCollection(item)}</View>)}
+      {pair.map((item) => <GridCell key={item.key} item={item} renderCollection={renderCollection} />)}
     </View>
   );
   const savedFilters = (
@@ -812,13 +909,9 @@ export default function LibraryScreen({
           ref={listRef}
           data={gridItems}
           numColumns={2}
-          keyExtractor={(item) => item.key}
+          keyExtractor={collectionKey}
           columnWrapperStyle={styles.gridRow}
-          renderItem={({ item }) => (
-            <View style={styles.gridCell}>
-              {renderCollection(item)}
-            </View>
-          )}
+          renderItem={renderGridCell}
           contentContainerStyle={[
             styles.scrollContent,
             { paddingBottom: bottomInset + 16 },
@@ -1011,6 +1104,12 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: libraryColors.selectedSurface,
   },
+  collectionSubtitleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 4,
+  },
   playlistCardTitle: {
     color: libraryColors.text,
     fontSize: 15,
@@ -1019,6 +1118,7 @@ const styles = StyleSheet.create({
     textAlign: 'center',
   },
   playlistCardSubtitle: {
+    flexShrink: 1,
     color: libraryColors.secondaryText,
     fontSize: 13,
     textAlign: 'center',

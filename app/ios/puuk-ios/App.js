@@ -1,4 +1,5 @@
 import { useSwipeAction } from './hooks/useSwipeAction';
+import { useCommittedCallback } from './hooks/useCommittedCallback';
 import { useTranslation } from './shared/localization/useLanguage';
 import React, {
   useState,
@@ -315,21 +316,16 @@ function AppContent() {
   const activeTrack = currentTrack;
   const displayTitle = activeTrack?.title || 'puuk';
 
-  const nextTrack = useMemo(() => {
-    if (controllerNextTrack) return controllerNextTrack;
-    if (!activeTrack || !tracks || tracks.length === 0) return null;
-    const idx = tracks.findIndex((t) => areTrackIdsEqual(t, activeTrack));
-    if (idx >= 0 && idx < tracks.length - 1) return tracks[idx + 1];
-    return null;
-  }, [controllerNextTrack, activeTrack, tracks]);
-
-  const previousTrack = useMemo(() => {
-    if (controllerPrevTrack) return controllerPrevTrack;
-    if (!activeTrack || !tracks || tracks.length === 0) return null;
-    const idx = tracks.findIndex((t) => areTrackIdsEqual(t, activeTrack));
-    if (idx > 0) return tracks[idx - 1];
-    return null;
-  }, [controllerPrevTrack, activeTrack, tracks]);
+  // A restored track may have neither queue nor history yet.
+  const needsCatalog = !controllerNextTrack || !controllerPrevTrack;
+  const catalogIndex = useMemo(() => {
+    if (!needsCatalog || !activeTrack || !tracks?.length) return -1;
+    return tracks.findIndex((track) => areTrackIdsEqual(track, activeTrack));
+  }, [needsCatalog, activeTrack, tracks]);
+  const nextTrack = controllerNextTrack || (
+    catalogIndex >= 0 && catalogIndex < tracks.length - 1 ? tracks[catalogIndex + 1] : null
+  );
+  const previousTrack = controllerPrevTrack || (catalogIndex > 0 ? tracks[catalogIndex - 1] : null);
 
   const trackWidth = width - 100;
   const slideDistance = trackWidth + 24;
@@ -689,19 +685,13 @@ function AppContent() {
     [seekTo],
   );
 
-  const handleAddToPlaylist = useCallback(
-    (track) => {
-      setTrackToAdd(track || activeTrack);
-    },
-    [activeTrack],
-  );
+  const handleAddToPlaylist = useCommittedCallback((track) => {
+    setTrackToAdd(track || activeTrack);
+  });
 
-  const handleEditTrack = useCallback(
-    (track) => {
-      navigationRef.navigate('TrackEdit', { track: track || activeTrack });
-    },
-    [activeTrack, navigationRef],
-  );
+  const handleEditTrack = useCommittedCallback((track) => {
+    navigationRef.navigate('TrackEdit', { track: track || activeTrack });
+  });
 
   const handleArtistPress = useCallback(
     (artistId) => {
@@ -741,17 +731,14 @@ function AppContent() {
         saveRatingWithFeedback(session, track, previousRating));
     }
   }, [handleToggleLike, dislikeIds, showUndo]);
-  const playNextFromTrackMenu = useCallback(
-    (track) => {
-      if (!hasCurrentTrack) {
-        playTrack(track);
-        return;
-      }
-      const key = enqueueTrack(track, 'next');
-      if (key) showUndo('playingNext', () => undoEnqueue(key));
-    },
-    [hasCurrentTrack, playTrack, enqueueTrack, undoEnqueue, showUndo],
-  );
+  const playNextFromTrackMenu = useCommittedCallback((track) => {
+    if (!hasCurrentTrack) {
+      playTrack(track);
+      return;
+    }
+    const key = enqueueTrack(track, 'next');
+    if (key) showUndo('playingNext', () => undoEnqueue(key));
+  });
 
   const moodRatings = useMemo(() => ({
     favorites: favoriteIds, dislikes: dislikeIds,

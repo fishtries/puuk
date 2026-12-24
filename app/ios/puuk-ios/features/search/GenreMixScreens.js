@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import {
   AccessibilityInfo, ActivityIndicator, Animated, AppState, Easing, Image, Platform, ScrollView,
   StyleSheet, Text, TouchableOpacity, useWindowDimensions, View,
@@ -136,10 +136,38 @@ export function measureGenreView(view, onMeasured, fallback = null) {
   }
 }
 
-export function GenreMixSearchSection({ navigation, catalog, loading, error, offline, onRetry, onOpen, returningGenreId, scrollOffset = 0, isActive = true }) {
+// The ScrollView survives switches between genres, history and results.
+// Retain the exact offset even when no portraits are mounted.
+export function createGenreScroll(initialOffset = 0) {
+  let offset = initialOffset;
+  const listeners = new Set();
+  return {
+    getOffset: () => offset,
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    onScroll({ nativeEvent: { contentOffset } }) {
+      if (offset === contentOffset.y) return;
+      offset = contentOffset.y;
+      listeners.forEach(notify => notify());
+    },
+  };
+}
+
+function ScrollingCapsule({ scroll, animate, bounds, gridTop, height, ...props }) {
+  const active = useSyncExternalStore(scroll.subscribe, () => {
+    const offset = scroll.getOffset();
+    return animate && bounds && bounds.y + gridTop + bounds.height > offset && bounds.y + gridTop < offset + height;
+  });
+  return <GenreWaveCapsule {...props} isActive={active} />;
+}
+
+export function GenreMixSearchSection({ navigation, catalog, loading, error, offline, onRetry, onOpen, returningGenreId, genreScroll, scrollOffset = 0, isActive = true }) {
   const t = useTranslation();
   const animate = useGenreMotion(navigation, isActive);
   const { width, height } = useWindowDimensions();
+  const scroll = useMemo(() => genreScroll ?? createGenreScroll(scrollOffset), [genreScroll, scrollOffset]);
   const tileWidth = (width - 40 - 24) / 3;
   const [gridTop, setGridTop] = useState(0);
   const [rowBounds, setRowBounds] = useState({});
@@ -174,7 +202,6 @@ export function GenreMixSearchSection({ navigation, catalog, loading, error, off
       : <View style={styles.grid} testID="genre-family-grid" onLayout={e => setGridTop(e.nativeEvent.layout.y)}>
         {families.map((item, index) => {
           const bounds = rowBounds[item.id];
-          const visible = bounds && bounds.y + gridTop + bounds.height > scrollOffset && bounds.y + gridTop < scrollOffset + height;
           return <TouchableOpacity key={item.id} style={[styles.tile, { width: tileWidth }]}
             onLayout={e => {
               const { y, height: tileHeight } = e.nativeEvent.layout;
@@ -182,7 +209,8 @@ export function GenreMixSearchSection({ navigation, catalog, loading, error, off
             }}
             accessibilityRole="button" accessibilityLabel={label(item)}
             onPress={event => openFamily(item, event)}>
-            <GenreWaveCapsule item={item} index={index} isActive={animate && visible} hidden={returningGenreId === item.id} capsuleRef={view => {
+            <ScrollingCapsule item={item} index={index} scroll={scroll} animate={animate}
+              bounds={bounds} gridTop={gridTop} height={height} hidden={returningGenreId === item.id} capsuleRef={view => {
               if (view) capsuleViews.current.set(item.id, view);
               else capsuleViews.current.delete(item.id);
             }} />

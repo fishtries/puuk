@@ -10,6 +10,7 @@ import {
   authFetch,
   getAuthSessionGeneration,
   addAuthListener,
+  addSessionListener,
   SERVER_URL,
 } from '../api/api';
 
@@ -152,17 +153,30 @@ export async function resolveLockScreenCover(rawUri, { offlineOnly = false } = {
 // The player and queue both prefetch the fullscreen artwork.
 export const playerCoverStyle = { width: '100%', height: '100%' };
 const playerCoverOptions = { size: coverPreviewSize(playerCoverStyle, PixelRatio.get()) };
+const pendingCovers = new Map();
+addSessionListener?.(() => pendingCovers.clear());
 
 export const prefetchCover = (rawUri, optionsOrLegacyToken = playerCoverOptions, legacyOptions = null) => {
   const uri = resolveCoverUri(rawUri, optionsOrLegacyToken, legacyOptions);
   if (!uri) return;
+  let headers;
   if (isServerCoverUri(uri)) {
     if (getCurrentNetworkPolicy()?.isConnected === false || getOfflineCoverUri(uri)) return;
-    const headers = getCachedAuthHeaders();
-    if (headers) Image.getSizeWithHeaders(uri, headers)?.catch(() => {});
-  } else {
-    Image.prefetch(uri)?.catch(() => {});
+    headers = getCachedAuthHeaders();
+    if (!headers) return;
   }
+
+  // Only share outstanding work. The native loader owns all completed images.
+  const generation = getAuthSessionGeneration();
+  if (pendingCovers.get(uri)?.generation === generation) return;
+  const request = headers ? Image.getSizeWithHeaders(uri, headers) : Image.prefetch(uri);
+  if (!request) return;
+  const entry = { generation };
+  pendingCovers.set(uri, entry);
+  const release = () => {
+    if (pendingCovers.get(uri) === entry) pendingCovers.delete(uri);
+  };
+  request.then(release, release);
 };
 
 const isOffline = () => getCurrentNetworkPolicy()?.isConnected === false;

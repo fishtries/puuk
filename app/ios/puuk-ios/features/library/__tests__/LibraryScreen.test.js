@@ -1,11 +1,14 @@
 import React from 'react';
 import TestRenderer, { act } from 'react-test-renderer';
 import {
+  ActionSheetIOS,
+  Alert,
   DeviceEventEmitter,
   RefreshControl,
   ScrollView,
   FlatList,
   StyleSheet,
+  Text,
   TextInput,
   TouchableOpacity,
   UIManager,
@@ -26,6 +29,30 @@ import {
 import { authFetch } from '../../../shared/api/api';
 import { MenuView } from '@react-native-menu/menu';
 
+import Constants from 'expo-constants';
+import * as Haptics from 'expo-haptics';
+import { SymbolView } from 'expo-symbols';
+import { presentShareEntity } from '../../../utils/shareLinks';
+import {
+  loadPinnedCollections,
+  removePinnedCollection,
+  togglePinnedCollection,
+} from '../pinnedCollections';
+
+jest.mock('../pinnedCollections', () => ({
+  loadPinnedCollections: jest.fn().mockResolvedValue({}),
+  togglePinnedCollection: jest.fn(),
+  removePinnedCollection: jest.fn().mockResolvedValue({}),
+}));
+jest.mock('expo-haptics', () => ({
+  impactAsync: jest.fn().mockResolvedValue(undefined),
+  ImpactFeedbackStyle: { Light: 'light' },
+}));
+jest.mock('../../../utils/shareLinks', () => ({
+  ...jest.requireActual('../../../utils/shareLinks'),
+  SHARE_LINKS_ENABLED: true,
+  presentShareEntity: jest.fn(),
+}));
 jest.mock('@react-native-menu/menu', () => ({ MenuView: 'MenuView' }));
 jest.mock('@react-native-segmented-control/segmented-control', () => 'SegmentedControl');
 jest.mock('expo-constants', () => ({ executionEnvironment: 'bare' }));
@@ -216,6 +243,7 @@ describe('LibraryScreen', () => {
     });
     const list = () => renderer.root.findByType(FlatList).props;
     const keys = () => list().data.map((item) => item.key);
+    const initial = list();
     const favoritesCard = () => renderer.root.findAllByType(MenuView)
       .find(({ props }) => props.puukPreview?.title === 'Favorites');
     expect(list().numColumns).toBe(2);
@@ -229,6 +257,8 @@ describe('LibraryScreen', () => {
       .toEqual([['By date', 'on'], ['By name', 'off']]);
     act(() => sortMenu().props.onPressAction({ nativeEvent: { event: 'librarySortByName' } }));
     expect(keys()).toEqual(['album-pl-1', 'album-2', 'playlist-pl-1', 'artist-singer']);
+    expect(list().renderItem).toBe(initial.renderItem);
+    expect(list().keyExtractor).toBe(initial.keyExtractor);
     expect(sortMenu().props.actions.map(({ state }) => state)).toEqual(['off', 'on']);
     expect(sortMenu().findAllByType(View).some(({ props }) => props.accessibilityLabel === 'Sort library, By name')).toBe(true);
 
@@ -250,6 +280,198 @@ describe('LibraryScreen', () => {
     expect(mockNavigation.navigate).toHaveBeenCalledWith('Playlist', {
       playlistId: 'favorites',
       playlistName: 'Favorites',
+    });
+  });
+
+  describe('local pins', () => {
+    const artistId = 'art_' + 'a'.repeat(32);
+    const screen = id => <LibraryScreen navigation={mockNavigation} currentUser={{ id }} />;
+    let renderer;
+    const keys = () => renderer.root.findByType(FlatList).props.data.map(item => item.key);
+    const menu = title => renderer.root.findAllByType(MenuView).find(node => node.props.puukPreview?.title === title);
+    const select = (title, event) => act(async () => {
+      const card = menu(title);
+      expect(card.props.actions.map(action => action.id)).toContain(event);
+      card.props.onPressAction({ nativeEvent: { event } });
+    });
+    const filter = label => act(() => renderer.root.findAllByType(TouchableOpacity)
+      .find(node => node.props.accessibilityLabel === label).props.onPress());
+    const sort = event => act(() => renderer.root.findAllByType(MenuView)
+      .find(node => node.props.shouldOpenOnLongPress === false).props.onPressAction({ nativeEvent: { event } }));
+
+    beforeEach(() => {
+      const state = {};
+      let time = 0;
+      togglePinnedCollection.mockImplementation(async (_, key) => {
+        if (state[key]) delete state[key];
+        else state[key] = ++time;
+        return { ...state };
+      });
+      authFetch.mockImplementation(async path => ({
+        ok: true,
+        json: async () => path === '/api/artists/saved'
+          ? [{id: 'other', name:'A artist'}, {id: artistId, name:'Z artist'}]
+          : [{id: 1, title:'A album'}, {id: 2, title:'Z album'}],
+      }));
+      fetchCatalogWithCache.mockImplementation(async (path, { onData }) => {
+        onData(path === '/api/playlists'
+          ? [{id: 1, name:'A list'}, {id: 2, name:'Z list', is_saved:false}] : []);
+      });
+    });
+
+    it('keeps newest pins first across filters and both sorts, including public playlists', async () => {
+      await act(async () => { renderer = renderLibrary(screen(1)); });
+      const cases = [['Albums','Z album','album-2'],['Artists','Z artist','artist-' + artistId],['Playlists','Z list','playlist-2']];
+      const hasPin = title => menu(title).findAllByType(SymbolView).some(node => node.props.name === 'pin.fill');
+      for (const [,title] of cases) {
+        expect(hasPin(title)).toBe(false);
+        await select(title, 'pin');
+        expect(hasPin(title)).toBe(true);
+        const pinIcon = menu(title)
+          .findAllByType(SymbolView)
+          .find(node => node.props.name === 'pin.fill');
+        expect(pinIcon.props.tintColor).toBe('#FFDAB9');
+        expect(menu(title).findByType(TouchableOpacity).props.accessibilityLabel).toContain('Pinned');
+      }
+      expect(Haptics.impactAsync).toHaveBeenCalledTimes(3);
+      for (const mode of ['librarySortByName', 'librarySortByDate']) {
+        sort(mode);
+        expect(keys().slice(0,3)).toEqual(cases.map(item => item[2]).reverse());
+        for (const [label,,key] of cases) {
+          filter(label);
+          expect(keys()[0]).toBe(key);
+        }
+        filter('All');
+      }
+      for (const [label,title,key] of cases) {
+        filter(label);
+        await select(title,'unpin');
+        expect(keys()[1]).toBe(key);
+        expect(hasPin(title)).toBe(false);
+      }
+      filter('All');
+      expect(keys().at(-1)).toBe('playlist-2');
+    });
+
+    it('preserves sharing when a canonical link is available', async () => {
+      await act(async () => { renderer = renderLibrary(screen(1)); });
+      await select('Z album','share');
+      await select('Z artist','share');
+      expect(presentShareEntity).toHaveBeenCalledWith('https://web.puuk.fun/album/2');
+      expect(presentShareEntity).toHaveBeenCalledWith('https://web.puuk.fun/artist/' + artistId);
+      expect(menu('A artist').props.actions.map(action => action.id)).toEqual(['open','pin']);
+    });
+
+    it('offers pinning in fallback sheets and marks only playlist deletion destructive', async () => {
+      Constants.executionEnvironment = 'storeClient';
+      const sheet = jest.spyOn(ActionSheetIOS,'showActionSheetWithOptions').mockImplementation(() => {});
+      const alert = jest.spyOn(Alert,'alert').mockImplementation(() => {});
+      try {
+        await act(async () => { renderer = renderLibrary(screen(1)); });
+        for (const title of ['Z album','Z artist','Z list']) {
+          renderer.root.findAllByType(TouchableOpacity).find(node => node.props.accessibilityLabel?.startsWith(title)).props.onLongPress();
+          const [config, choose] = sheet.mock.calls.at(-1);
+          expect(config.options).toContain('Pin');
+          if (title === 'Z list') {
+            expect(config.options[config.destructiveButtonIndex]).toBe('Delete Playlist');
+            choose(config.destructiveButtonIndex);
+            expect(alert).toHaveBeenCalled();
+          } else {
+            expect(config.destructiveButtonIndex).toBeUndefined();
+            expect(config.options).toContain('Share');
+          }
+          await act(async () => choose(config.options.indexOf('Pin')));
+          expect(keys()[0]).toMatch(/-2$|art_a+$/);
+        }
+        expect(togglePinnedCollection).toHaveBeenCalledTimes(3);
+      } finally {
+        Constants.executionEnvironment = 'bare';
+        alert.mockRestore();
+        sheet.mockRestore();
+      }
+    });
+
+    it('discards earlier pin loads after switching account and server', async () => {
+      let finish;
+      loadPinnedCollections.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }))
+        .mockResolvedValueOnce({'playlist-2': 10});
+      await act(async () => { renderer = renderLibrary(screen(1)); });
+      await act(async () => renderer.update(screen(2)));
+      await act(async () => finish({'album-2': 20}));
+      expect(keys()[0]).toBe('playlist-2');
+      const api = require('../../../shared/api/api');
+      const previous = api.SERVER_URL;
+      try {
+        api.SERVER_URL = 'https://other.test';
+        await act(async () => renderer.update(screen(2)));
+        expect(loadPinnedCollections).toHaveBeenLastCalledWith({ serverUrl:api.SERVER_URL, userId:2 });
+        expect(keys().at(-1)).toBe('playlist-2');
+      } finally {
+        api.SERVER_URL = previous;
+      }
+    });
+
+    it('shows localized fallback labels and a Pinned subtitle when an album has no artist', async () => {
+      const { getSettings } = require('../../../shared/storage/settings');
+      const original = getSettings.getMockImplementation();
+      getSettings.mockImplementation(() => ({ ...original(), language: 'ru' }));
+      authFetch.mockImplementation(async path => ({
+        ok: true,
+        json: async () => path === '/api/artists/saved'
+          ? []
+          : [{ id: 9, title: 'Unknown Album' }],
+      }));
+      fetchCatalogWithCache.mockImplementation(async (path, { onData }) => {
+        onData([]);
+      });
+      loadPinnedCollections.mockResolvedValueOnce({ 'album-9': 5 });
+      try {
+        await act(async () => { renderer = renderLibrary(screen(1)); });
+        const card = menu('Неизвестный альбом');
+        expect(card.findByType(TouchableOpacity).props.accessibilityLabel)
+          .toBe('Неизвестный альбом, Закреплено');
+        expect(
+          card
+            .findAllByType(Text)
+            .map(node => node.props.children)
+            .filter(text => typeof text === 'string'),
+        ).toEqual(['Неизвестный альбом', 'Закреплено']);
+      } finally {
+        getSettings.mockImplementation(original);
+      }
+    });
+
+    it('removes the stored pin when a pinned playlist is deleted', async () => {
+      const alert = jest.spyOn(Alert, 'alert').mockImplementation((_t, _m, buttons) => {
+        buttons.find(btn => btn.style === 'destructive')?.onPress();
+      });
+      loadPinnedCollections
+        .mockResolvedValueOnce({ 'playlist-1': 10 })
+        .mockResolvedValueOnce({});
+      try {
+        await act(async () => { renderer = renderLibrary(screen(1)); });
+        expect(keys()[0]).toBe('playlist-1');
+        await select('A list', 'delete');
+        expect(removePinnedCollection).toHaveBeenCalledWith(
+          { serverUrl: 'https://puuk.app', userId: 1 },
+          'playlist-1',
+        );
+      } finally {
+        alert.mockRestore();
+      }
+    });
+
+    it('keeps pinned collections first with pin indicator in library search results', async () => {
+      loadPinnedCollections.mockResolvedValueOnce({ 'album-2': 50 });
+      await act(async () => { renderer = renderLibrary(screen(1)); });
+      const searchInput = renderer.root.findByType(TextInput);
+      await act(async () => { searchInput.props.onChangeText('album'); });
+      const cards = renderer.root.findAllByType(MenuView)
+        .filter(node => node.props.puukPreview?.title?.includes('album'));
+      expect(cards.map(node => node.props.puukPreview.title)).toEqual(['Z album', 'A album']);
+      expect(cards[0].findAllByType(SymbolView).some(node => node.props.name === 'pin.fill')).toBe(true);
+      expect(cards[1].findAllByType(SymbolView).some(node => node.props.name === 'pin.fill')).toBe(false);
+      await act(async () => { renderer.unmount(); });
     });
   });
 
@@ -449,6 +671,7 @@ describe('LibraryScreen', () => {
     expect(playlistMenu.props.puukPreview.subtitle).toBe('5 tracks');
     expect(playlistMenu.props.actions.map(({ id }) => id)).toEqual([
       'open',
+      'pin',
       'edit',
       'delete',
     ]);
@@ -722,7 +945,9 @@ describe('LibraryScreen', () => {
     await act(async () => { renderer = renderLibrary(render(true)); });
     const list = () => renderer.root.findByType(ListeningHistoryScreen).findByType(FlatList).props;
     const ids = () => list().data.map(row => row.history_id);
-    await act(async () => { await list().renderItem({ item: list().data[0] }).props.swipeRemove.onPress(); });
+    const row = renderer.root.findByType(ListeningHistoryScreen)
+      .find(node => node.props.swipeRemove && node.props.track?.history_id === 2);
+    await act(async () => { await row.props.swipeRemove.onPress(); });
     expect(ids()).toEqual([1]);
     expect(showUndo).toHaveBeenCalledWith('historyEntryRemoved', expect.any(Function));
     await act(async () => { renderer.update(render(false)); });
@@ -759,6 +984,70 @@ describe('LibraryScreen', () => {
     expect(authFetch.mock.calls[1][0]).toBe(url);
     act(() => { list().onEndReached(); });
     expect(authFetch).toHaveBeenCalledTimes(2);
+  });
+
+  it('updates elapsed time on the same history entry without re-keying the row', async () => {
+    jest.useFakeTimers();
+    try {
+      const entry = { ...sampleHistory[0], history_id: 0, played_at: new Date().toISOString() };
+      fetchCatalogWithCache.mockImplementation(async (endpoint, { onData }) => {
+        if (endpoint === '/api/history/plays') onData({ items: [entry], next_cursor: null });
+      });
+      const screen = () => (
+        <LibraryListeningProvider userId={1}><ListeningHistoryScreen userId={1} /></LibraryListeningProvider>
+      );
+      let renderer;
+      await act(async () => { renderer = renderLibrary(screen()); });
+      const list = () => renderer.root.findByType(FlatList).props;
+      const before = list();
+      expect(before.data.map(before.keyExtractor)).toEqual(['0']);
+      expect(renderer.root.findAllByProps({ meta: 'Just now' }).length).toBeGreaterThan(0);
+      jest.setSystemTime(Date.now() + 61000);
+      await act(async () => { renderer.update(screen()); });
+      expect(renderer.root.findAllByProps({ meta: '1m ago' }).length).toBeGreaterThan(0);
+      expect(list().data).toBe(before.data);
+      expect(list().keyExtractor).toBe(before.keyExtractor);
+      expect(list().renderItem).toBe(before.renderItem);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('shares an older history label only within the same local day and language', async () => {
+    const { getSettings } = require('../../../shared/storage/settings');
+    const original = getSettings.getMockImplementation();
+    const times = [new Date(2020, 0, 3, 13), new Date(2020, 0, 3, 1), new Date(2020, 0, 2, 23)];
+    const items = times.map((date, index) => ({
+      ...sampleHistory[0], history_id: index, played_at: date.toISOString(),
+    }));
+    fetchCatalogWithCache.mockImplementation(async (endpoint, { onData }) => {
+      if (endpoint === '/api/history/plays') onData({ items, next_cursor: null });
+    });
+    const screen = () => (
+      <LibraryListeningProvider userId={1}><ListeningHistoryScreen userId={1} /></LibraryListeningProvider>
+    );
+    const expected = language => times.map(date =>
+      date.toLocaleDateString(language, { day: 'numeric', month: 'short' }));
+    const format = jest.spyOn(Date.prototype, 'toLocaleDateString');
+    let renderer;
+    try {
+      for (const language of ['en', 'ru']) {
+        getSettings.mockImplementation(() => ({ ...original(), language }));
+        await act(async () => {
+          if (renderer) renderer.update(screen());
+          else renderer = renderLibrary(screen());
+        });
+        const { data, renderItem } = renderer.root.findByType(FlatList).props;
+        const labels = expected(language);
+        format.mockClear();
+        expect(data.map(item => renderItem({ item }).props.meta)).toEqual(labels);
+        expect(format).toHaveBeenCalledTimes(2);
+      }
+    } finally {
+      if (renderer) act(() => renderer.unmount());
+      format.mockRestore();
+      getSettings.mockImplementation(original);
+    }
   });
 
   it('событие PUUK_TRACK_DELETED удаляет трек из списков и обновляет кэш', async () => {

@@ -24,7 +24,8 @@ import {
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { SafeAreaView } from 'react-native-safe-area-context';
-import { authFetch, SERVER_URL } from '../../shared/api/api';
+import { authFetch, getAuthSessionGeneration, SERVER_URL } from '../../shared/api/api';
+import { fetchConditionalJson, fetchFavorites } from '../../shared/api/conditionalJson';
 import {
   getSettings,
   addSettingsListener,
@@ -84,6 +85,31 @@ const trackKey = (item, index) =>
   item.playlist_entry_id == null
     ? `${getTrackId(item) ?? index}-${index}`
     : `entry:${item.playlist_entry_id}`;
+
+// Older servers return the whole playlist every time. Include unknown fields
+// retained by normalizeTrack, nested credits and the order of every entry.
+function samePlaylistValue(a, b) {
+  if (Object.is(a, b)) return true;
+  if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
+  if (Array.isArray(a)) {
+    if (!Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      if (!samePlaylistValue(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  if (Array.isArray(b)) return false;
+  // Avoid allocating two key arrays for each track and every nested credit.
+  let count = 0;
+  for (const key in a) {
+    if (!Object.hasOwn(b, key)) return false;
+    const left = a[key], right = b[key];
+    if (!Object.is(left, right) && !samePlaylistValue(left, right)) return false;
+    count++;
+  }
+  for (const key in b) count--;
+  return count === 0;
+}
 
 export default function PlaylistScreen({
   route,
@@ -153,14 +179,20 @@ export default function PlaylistScreen({
   const collectionKey = isFavorites ? FAVORITES_COLLECTION : { kind: 'playlist', collectionId: playlistId };
   const [savedCollection, setSavedCollection] = useState(false);
   const [hasCompleteSnapshot, setHasCompleteSnapshot] = useState(false);
+  const refreshProgress = useRef(null);
   const progress = useCollectionProgress(
     offlineSession,
     collectionKey,
     tracks,
     isFavorites || savedCollection,
+    refreshProgress,
   );
   const [isImported, setIsImported] = useState(false);
-  const lastImport = useRef([]);
+  const lastImport = useRef({ tracks: [] });
+  const invalidateImport = useCallback(() => {
+    // Keep the queue's known entry IDs even when the displayed list diverges.
+    lastImport.current = { tracks: lastImport.current.tracks, local: true };
+  }, []);
   const snapshotRevision = useRef(0);
   const remoteFavorites = useRef(null);
   useEffect(() => {
@@ -184,13 +216,14 @@ export default function PlaylistScreen({
         if (!snapshot) return;
         const raw = isFavorites ? overlayFavorites(snapshot.tracks, await getRatingOverlay(offlineSession)) : snapshot.tracks;
         if (!active || revision !== snapshotRevision.current || !isOfflineSessionCurrent(offlineSession)) return;
+        invalidateImport();
         setTracks(raw.map((t) => normalizeTrack(t, { serverUrl: SERVER_URL })).filter(Boolean));
         setHasCompleteSnapshot(true);
         setIsLoading(false);
       })().catch(() => {});
     });
     return () => { active = false; snapshotRevision.current += 1; unsubscribe(); };
-  }, [offlineSession, playlistId, isFavorites, isCustomOrReadOnly]);
+  }, [offlineSession, playlistId, isFavorites, isCustomOrReadOnly, invalidateImport]);
 
   useEffect(() => {
     if (!offlineSession || isFavorites || isCustomOrReadOnly) return;
@@ -250,7 +283,7 @@ export default function PlaylistScreen({
     const controller = new AbortController();
     setHasCompleteSnapshot(false);
     setIsImported(false);
-    lastImport.current = [];
+    lastImport.current = { tracks: [] };
     if (!hasInitialTracks) {
       fetchPlaylist(controller.signal);
     }
@@ -262,11 +295,12 @@ export default function PlaylistScreen({
       if (Array.isArray(update?.tracks)) {
         ++snapshotRevision.current;
         const ordered = update.tracks.map((track) => normalizeTrack(track, { serverUrl: SERVER_URL })).filter(Boolean);
-        lastImport.current = ordered;
+        lastImport.current = { tracks: ordered };
         setTracks(ordered);
         setIsLoading(false);
         return;
       }
+      invalidateImport();
       if (update?.name) {
         setPlaylistDetails((previous) => previous?.playlistId === playlistId ? { ...previous, name: update.name } : previous);
       }
@@ -274,27 +308,43 @@ export default function PlaylistScreen({
       fetchPlaylist(refresh.signal, false);
     });
     return () => { controller.abort(); refresh?.abort(); subscription.remove(); };
-  }, [playlistId, hasInitialTracks, offlineSession]);
+  }, [playlistId, hasInitialTracks, offlineSession, invalidateImport]);
 
   useEffect(() => {
     if (!isImported) return;
     const controller = new AbortController();
+    const generation = getAuthSessionGeneration?.();
+    const current = () => !controller.signal.aborted &&
+      generation === getAuthSessionGeneration?.() && getOfflineSession() === offlineSession &&
+      (!offlineSession || isOfflineSessionCurrent(offlineSession));
     let loading = false;
     const timer = setInterval(async () => {
-      if (loading) return;
+      if (loading || !current()) return;
       loading = true;
       const revision = snapshotRevision.current;
+      const previous = lastImport.current;
       try {
-        const response = await authFetch(`/api/playlists/${playlistId}`, {
-          signal: controller.signal, retry: 0,
-        });
+        const { response, validator, notModified } = await fetchConditionalJson(
+          `/api/playlists/${playlistId}`, { signal: controller.signal, retry: 0 }, previous.validator,
+        );
+        const fresh = () => current() && revision === snapshotRevision.current && previous === lastImport.current;
+        if (notModified) {
+          // A playlist saved after polling started still needs fresh file checks.
+          if (fresh()) void refreshProgress.current?.();
+          return;
+        }
         if (!response.ok) return;
         const data = await response.json();
-        if (controller.signal.aborted || revision !== snapshotRevision.current || !Array.isArray(data.tracks)) return;
+        if (!fresh() || !Array.isArray(data?.tracks)) return;
         const refreshed = data.tracks.map((track) => normalizeTrack(track, { serverUrl: SERVER_URL })).filter(Boolean);
-        const known = new Set(lastImport.current.map((track) => track.playlist_entry_id));
+        if (!previous.local && samePlaylistValue(previous.tracks, refreshed)) {
+          lastImport.current = { tracks: previous.tracks, validator };
+          void refreshProgress.current?.();
+          return;
+        }
+        const known = new Set(previous.tracks.map((track) => track.playlist_entry_id));
         const added = refreshed.filter((track) => !known.has(track.playlist_entry_id));
-        lastImport.current = refreshed;
+        lastImport.current = { tracks: refreshed, validator };
         setTracks(refreshed);
         if (added.length) DeviceEventEmitter.emit('PUUK_PLAYLIST_POSITIONS_READY', { refreshed, added });
       } catch {
@@ -338,11 +388,14 @@ export default function PlaylistScreen({
         }
         if (offlineSession) await waitForOutboxDrain(offlineSession);
         if (!canUpdate()) return;
-        const response = await (offlineSession
-          ? authFetch('/api/favorites', { signal, retry: 0 })
-          : authFetch('/api/favorites'));
-        if (!response.ok) throw new Error(`HTTP ${response.status}`);
-        const data = await response.json();
+        let data;
+        if (offlineSession) {
+          data = await fetchFavorites(offlineSession.owner, { signal, retry: 0 });
+        } else {
+          const response = await authFetch('/api/favorites');
+          if (!response.ok) throw new Error(`HTTP ${response.status}`);
+          data = await response.json();
+        }
         if (!Array.isArray(data) || !canUpdate()) return;
         const projected = offlineSession
           ? overlayFavorites(data, await getRatingOverlay(offlineSession))
@@ -418,9 +471,9 @@ export default function PlaylistScreen({
         if (signal.aborted || revision !== snapshotRevision.current || (offlineSession && !isOfflineSessionCurrent(offlineSession))) return;
         const tracks = raw.map((t) => normalizeTrack(t, { serverUrl: SERVER_URL })).filter(Boolean);
         if (data.playlist?.is_imported) {
-          lastImport.current = tracks;
+          lastImport.current = { tracks };
           setIsImported(true);
-        }
+        } else invalidateImport();
         setTracks(tracks);
       }
     } catch (error) {
@@ -473,6 +526,7 @@ export default function PlaylistScreen({
                     },
                   );
                 }
+                invalidateImport();
                 setTracks((prev) =>
                   prev.filter((t) => entryId == null ? !areTrackIdsEqual(t, trackId) : t.playlist_entry_id !== entryId),
                 );
@@ -485,7 +539,7 @@ export default function PlaylistScreen({
         ],
       );
     },
-    [isFavorites, offlineSession, playlistId, translate],
+    [isFavorites, offlineSession, playlistId, translate, invalidateImport],
   );
 
   const playAtIndex = useCallback(
@@ -602,6 +656,7 @@ export default function PlaylistScreen({
         </View>
       ) : (
         <FlatList
+          strictMode
           data={tracks}
           keyExtractor={trackKey}
           contentContainerStyle={styles.listContent}

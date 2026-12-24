@@ -40,6 +40,33 @@ struct LinerTransition: Decodable {
   }
 }
 
+// All rows at distance two or more follow the same curve. Sample each curve
+// at the two original audio times once per frame, without retaining past frames.
+struct LinerFrame {
+  typealias Position = (offset: CGFloat, trail: CGFloat)
+  private let center: Position
+  private let adjacent: Position
+  private let distant: Position
+
+  init(transition: LinerTransition, seconds: Double, rate: Double,
+       scrollOffset: CGFloat, fromOffset: CGFloat, travel: CGFloat) {
+    let moving = seconds < transition.end
+    func sample(_ distance: Int) -> Position {
+      let p = moving ? transition.progress(at: seconds, distance: distance) : 1
+      let earlier = moving && rate > 0
+        ? transition.progress(at: seconds - 0.016 * rate, distance: distance) : p
+      return (scrollOffset - (fromOffset + travel * p), min(12, max(-12, travel * (p - earlier))))
+    }
+    center = sample(0)
+    adjacent = sample(1)
+    distant = sample(2)
+  }
+
+  subscript(distance: Int) -> Position {
+    distance == 0 ? center : distance == 1 ? adjacent : distant
+  }
+}
+
 struct LyricsDocument: Decodable {
   enum Mode: String, Decodable { case loading, empty, synced, plain }
   let mode: Mode

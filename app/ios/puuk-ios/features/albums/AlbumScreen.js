@@ -15,7 +15,7 @@ import {
   SHARE_LINKS_ENABLED,
   presentShareEntity,
 } from '../../utils/shareLinks';
-import React, { useState, useCallback, useEffect, useRef } from 'react';
+import React, { useState, useCallback, useEffect, useMemo, useRef } from 'react';
 import {
   View,
   Text,
@@ -46,12 +46,19 @@ import {
 import ArtistSelector from '../../shared/components/ArtistSelector';
 import useCollectionProgress from '../downloads/useCollectionProgress';
 
+const trackKey = (item, index) => `${getTrackId(item) ?? index}-${index}`;
+
 function formatReleaseDate(value) {
   const date = String(value ?? '').trim();
   const full = /^(\d{4})-(\d{2})-(\d{2})(?:[T ].*)?$/.exec(date);
   if (full) return `${full[3]}.${full[2]}.${full[1]}`;
   const month = /^(\d{4})-(\d{2})$/.exec(date);
   return month ? `${month[2]}.${month[1]}` : date;
+}
+
+function AlbumTrack({ previewArtwork, previewAlbumTitle, ...props }) {
+  const menuProps = useMemo(() => ({ previewArtwork, previewAlbumTitle }), [previewArtwork, previewAlbumTitle]);
+  return <TrackCard {...props} menuProps={menuProps} />;
 }
 
 export default function AlbumScreen({
@@ -220,12 +227,13 @@ export default function AlbumScreen({
     : artwork ? tracks.find((track) => track.coverArt === artwork) : tracks[0];
   const resolvedCover = artwork || coverTrack?.coverArt;
   const [coverColor] = useTrackCoverColors(coverTrack, null, !isLoading && !loadFailed);
-  const renderTrack = ({ item, index }) => (
-    <TrackCard track={item} number={!album?.has_custom_order && item.track_number ? String(item.track_number).split('/')[0] : index + 1}
+  const customOrder = album?.has_custom_order;
+  const renderTrack = useCallback(({ item, index }) => (
+    <AlbumTrack track={item} number={!customOrder && item.track_number ? String(item.track_number).split('/')[0] : index + 1}
       style={styles.track}
-      menuProps={{ previewArtwork: resolvedCover || item.coverArt, previewAlbumTitle: resolvedTitle }}
+      previewArtwork={resolvedCover || item.coverArt} previewAlbumTitle={resolvedTitle}
       onPress={() => onPlayTrackList(tracks, index)} onPressEllipsis={onPressEllipsis} />
-  );
+  ), [customOrder, resolvedCover, resolvedTitle, onPlayTrackList, tracks, onPressEllipsis]);
 
   const albumArtist = album?.artists?.length
     ? album.artists.map((artist) => artist.name).join(', ')
@@ -280,10 +288,9 @@ export default function AlbumScreen({
         </View>
       ) : (
         <FlatList
+          strictMode
           data={tracks}
-          keyExtractor={(item, index) =>
-            `${getTrackId(item) ?? index}-${index}`
-          }
+          keyExtractor={trackKey}
           contentContainerStyle={styles.listContent}
           ListHeaderComponent={
             <View style={styles.albumHeader}>

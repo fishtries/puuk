@@ -1401,6 +1401,49 @@ describe('PlaybackCoordinator', () => {
       coordWithClock.destroy();
     });
 
+    test('stability samples stop after proof and restart after seek or track change', async () => {
+      const player = createIdentifiedPlayer();
+      let time = 0;
+      coordinator.clock = () => time;
+      let current = await coordinator.play(player, { id: 'song' });
+      const emit = (currentTime, extra) => coordinator.handleNativeStatus(player, {
+        sourceIdentityVersion: 1, sourceAttemptId: current.sourceAttemptId,
+        nativeEvent: 'progress', isLoaded: true, playing: true, nativeIntent: 'play',
+        currentTime, ...extra,
+      });
+      expect(emit(1).didStart).toBe(true);
+      time = 999;
+      emit(1.25);
+      expect(coordinator._hasStableProof).toBe(false);
+      time = 1000;
+      emit(1.5);
+      expect(coordinator._hasStableProof).toBe(true);
+      expect(coordinator._progressEvents).toHaveLength(0);
+      const empty = coordinator._progressEvents;
+      for (let i = 1; i <= 250; i++) {
+        time += 100;
+        expect(emit(1.5 + i / 10).didStart).toBe(false);
+      }
+      expect(coordinator._progressEvents).toBe(empty);
+      expect(empty).toHaveLength(0);
+      expect(coordinator.current.positionSeconds).toBe(26.5);
+      emit(60, { nativeEvent: 'seek', seekCompleted: true });
+      expect(coordinator._hasStableProof).toBe(false);
+      emit(61);
+      time += 10001;
+      emit(62);
+      expect(coordinator._progressEvents).toHaveLength(1);
+      time += 1000;
+      emit(62.125);
+      expect(coordinator._hasStableProof).toBe(false);
+      emit(62.25);
+      expect(coordinator._hasStableProof).toBe(true);
+      expect(coordinator._progressEvents).toHaveLength(0);
+      current = await coordinator.play(player, { id: 'other' });
+      expect(emit(1).didStart).toBe(true);
+      expect(coordinator._progressEvents).toHaveLength(1);
+    });
+
     test('native local cache error invalidates the exact used URI', async () => {
       mockCache.cached.set('401', 'file:///mock/bad_track.mp3');
       mockCache.invalidate = jest.fn(() => Promise.resolve(true));

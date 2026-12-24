@@ -78,7 +78,7 @@ export function createMotionClock() {
   };
 }
 
-export function createRenderer(gl, initial) {
+export function createRenderer(gl, initial, pattern) {
   'worklet';
   const motionClock = createMotionClock();
   // Preserve reference equality for the fast amber path across worklet closures.
@@ -138,9 +138,13 @@ export function createRenderer(gl, initial) {
     gl.viewport(0, 0, target.width, target.height);
   }
   const draw = () => gl.drawArrays(gl.TRIANGLES, 0, 3);
-  const amberField = program(volumeAmber, ['timeAngle', 'loading']);
-  // Compile before playback can retarget the wave. The first draw primes
-  // the full pipeline, then steady amber frames use the cheaper shader.
+  const arc = pattern === 'arc';
+  const amberField = program(
+    arc ? '#define AMBER_ARC\n' + volumeAmber : volumeAmber,
+    ['timeAngle', 'loading'],
+  );
+  // The catalog primes the full pipeline on its first draw. The arc uses
+  // the amber shader immediately so the default pattern never flashes.
   const field = program(volume, ['timeAngle', 'loading', 'first', 'second', 'genres', 'styles', 'clocks']);
   const extract = program(highlights, ['source']);
   const glow = program(blur, ['source', 'direction']);
@@ -199,7 +203,7 @@ export function createRenderer(gl, initial) {
     const progress = (now - sweepStart) / loadingSweepMs;
     const sweep = progress < 1 ? progress : 0;
     destination(scene);
-    const active = w === resting[0] && previous ? amberField : field;
+    const active = w === resting[0] && (previous || arc) ? amberField : field;
     gl.useProgram(active.id);
     gl.uniform1f(active.uniforms.timeAngle, angle);
     // Clear each program once, including when it was inactive at the end.

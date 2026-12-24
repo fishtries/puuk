@@ -104,7 +104,22 @@ function patchMenuFile(file, marker, replacements) {
   fs.writeFileSync(file, patched, 'utf8');
 }
 
+// Both the button and the Fabric wrapper own the callbacks they install.
+// Leave them connected across reuse without retaining a discarded owner.
+const menuButtonFile = path.join(path.dirname(targetFile), 'Shared', 'MenuViewImplementation.swift');
+if (fs.existsSync(menuButtonFile)) {
+  patchMenuFile(menuButtonFile, '[weak self] action in self?.sendButtonAction(action)', [
+    ['{action in self.sendButtonAction(action)}', '{ [weak self] action in self?.sendButtonAction(action) }'],
+  ]);
+}
+
 if (fs.existsSync(fabricMenuFile)) {
+  patchMenuFile(fabricMenuFile, '__weak MenuView *weakMenu = self;', [
+    ['_view.onPressAction = ^', '__weak MenuView *weakMenu = self;\n        _view.onPressAction = ^'],
+    ['[self onPressAction:eventString]', '[weakMenu onPressAction:eventString]'],
+    ['[self onOpenMenu]', '[weakMenu onOpenMenu]'],
+    ['[self onCloseMenu]', '[weakMenu onCloseMenu]'],
+  ]);
   const fabricDir = path.dirname(fabricMenuFile);
   let source = fs.readFileSync(fabricMenuFile, 'utf8');
   if (source.includes('#include "PuukRowMenu.inc"')) {

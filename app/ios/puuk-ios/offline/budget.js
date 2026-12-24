@@ -65,7 +65,8 @@ export function updateNativeTransferProgress(transfers) {
 
 function transferRows(db) {
   return db.getAllSync(
-    "SELECT * FROM job WHERE state IN ('transferring','verifying')",
+    `SELECT operation_id, staging_path, final_path, expected_bytes
+     FROM job WHERE state IN ('transferring','verifying')`,
   );
 }
 
@@ -189,21 +190,36 @@ function progressReader(usedBytes, deltas, operations) {
   };
 }
 
+// Join simultaneous display reads only until the first directory scan starts.
+// Files can change during that scan, even without an index notification.
+const displayReads = new WeakMap();
+const progressReads = new WeakMap();
+
 export async function readStorageBudget(session = getOfflineSession(), { trackProgress = false } = {}) {
   if (!isOfflineSessionCurrent(session)) return null;
-  const db = await offlineDatabase();
+  const pending = trackProgress ? progressReads : displayReads;
+  let read = pending.get(session);
+  if (!read) {
+    read = offlineDatabase()
+      .finally(() => pending.delete(session))
+      .then(db => readDisplayBudget(db, session, trackProgress));
+    pending.set(session, read);
+  }
+  const budget = await read;
+  return budget && isOfflineSessionCurrent(session) ? { ...budget } : null;
+}
+
+async function readDisplayBudget(db, session, trackProgress) {
   if (!isOfflineSessionCurrent(session)) return null;
   const budget = await inventory(db, session, 'budget.read', trackProgress);
   if (!budget || !isOfflineSessionCurrent(session)) return null;
-  const waiting = db.getAllSync(
-    "SELECT schedule_state FROM job WHERE owner=? AND activation_id=? AND schedule_state IN ('space','network')",
+  const { waitingForSpace, waitingForNetwork } = db.getFirstSync(
+    `SELECT count(*) FILTER (WHERE schedule_state='space') AS waitingForSpace,
+            count(*) FILTER (WHERE schedule_state='network') AS waitingForNetwork
+     FROM job WHERE owner=? AND activation_id=? AND schedule_state IN ('space','network')`,
     ownerKey(session.owner),
     session.activationId,
   );
-  const waitingForSpace = waiting.filter(
-    (row) => row.schedule_state === 'space',
-  ).length;
-  const waitingForNetwork = waiting.length - waitingForSpace;
   return {
     ...budget,
     waitingForSpace,

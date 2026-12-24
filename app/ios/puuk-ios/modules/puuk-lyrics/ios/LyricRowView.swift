@@ -42,30 +42,57 @@ struct LyricPiece {
   let segment: LyricSegment?
 }
 
-// Use the very same TextKit line fragments for measurement and drawing. A UILabel
-// used as a live layer mask can otherwise clip a different wrap than boundingRect.
+// Measure and draw with identical TextKit settings. A UILabel used as a live
+// layer mask can otherwise clip a different wrap than boundingRect.
 @MainActor
 final class WrappedLyricText {
-  private let storage: NSTextStorage
-  private let manager = NSLayoutManager()
-  private let container: NSTextContainer
+  @MainActor
+  private struct Glyphs {
+    let storage: NSTextStorage
+    let manager = NSLayoutManager()
+    let container: NSTextContainer
+
+    init(string: NSAttributedString, width: CGFloat) {
+      storage = NSTextStorage(attributedString: string)
+      container = NSTextContainer(size: CGSize(width: width, height: .greatestFiniteMagnitude))
+      container.lineFragmentPadding = 0
+      container.maximumNumberOfLines = 0
+      container.lineBreakMode = .byWordWrapping
+      manager.addTextContainer(container)
+      storage.addLayoutManager(manager)
+      manager.ensureLayout(for: container)
+    }
+  }
+
+  private enum Content {
+    case deferred(NSAttributedString)
+    case ready(Glyphs)
+  }
+  private var content: Content
   let size: CGSize
 
-  init(string: NSAttributedString, width: CGFloat, lineHeight: CGFloat) {
-    storage = NSTextStorage(attributedString: string)
-    container = NSTextContainer(size: CGSize(width: width, height: .greatestFiniteMagnitude))
-    container.lineFragmentPadding = 0
-    container.maximumNumberOfLines = 0
-    container.lineBreakMode = .byWordWrapping
-    manager.addTextContainer(container)
-    storage.addLayoutManager(manager)
-    manager.ensureLayout(for: container)
-    size = CGSize(width: width, height: ceil(max(lineHeight, manager.usedRect(for: container).maxY)))
+  init(string: NSAttributedString, width: CGFloat, lineHeight: CGFloat, measured: CGSize?) {
+    if let measured {
+      size = measured
+      content = .deferred(string)
+    } else {
+      let glyphs = Glyphs(string: string, width: width)
+      let height = glyphs.manager.usedRect(for: glyphs.container).maxY
+      size = CGSize(width: width, height: ceil(max(lineHeight, height)))
+      content = .ready(glyphs)
+    }
   }
 
   func glyphMask() -> CALayer {
+    let glyphs: Glyphs
+    switch content {
+    case .ready(let existing): glyphs = existing
+    case .deferred(let string):
+      glyphs = Glyphs(string: string, width: size.width)
+      content = .ready(glyphs)
+    }
     let image = UIGraphicsImageRenderer(size: size).image { _ in
-      manager.drawGlyphs(forGlyphRange: manager.glyphRange(for: container), at: .zero)
+      glyphs.manager.drawGlyphs(forGlyphRange: glyphs.manager.glyphRange(for: glyphs.container), at: .zero)
     }
     let mask = CALayer()
     mask.frame = CGRect(origin: .zero, size: size)
@@ -83,7 +110,20 @@ struct LyricLayout {
   var midY: CGFloat { y + height / 2 }
 
   @MainActor
-  init(row: LyricRow, synced: Bool, scale: CGFloat, width: CGFloat, y: CGFloat) {
+  static func measure(_ rows: [LyricRow], synced: Bool, scale: CGFloat, width: CGFloat, top: CGFloat) -> [Self] {
+    // One document, wrapping width and synced typography per pass. Only the
+    // measured size is reusable. Every mounted occurrence owns its TextKit.
+    var sizes: [Data: CGSize] = [:]
+    var y = top
+    return rows.map { row in
+      let layout = Self(row: row, synced: synced, scale: scale, width: width, y: y, sizes: &sizes)
+      y += layout.height
+      return layout
+    }
+  }
+
+  @MainActor
+  private init(row: LyricRow, synced: Bool, scale: CGFloat, width: CGFloat, y: CGFloat, sizes: inout [Data: CGSize]) {
     self.y = y
     if row.type == "stanza" {
       height = 18
@@ -115,7 +155,13 @@ struct LyricLayout {
       height = top + bandHeight + style.bottom
       pieces = parts
     } else if synced {
-      let wrapped = WrappedLyricText(string: style.string(row.text ?? ""), width: width, lineHeight: style.lineHeight)
+      let text = row.text ?? ""
+      // Swift String equality would merge canonically equivalent spellings.
+      let key = Data(text.utf8)
+      let measured = sizes[key]
+      let wrapped = WrappedLyricText(string: style.string(text), width: width,
+                                    lineHeight: style.lineHeight, measured: measured)
+      if measured == nil { sizes[key] = wrapped.size }
       wrappedText = wrapped
       height = style.top + wrapped.size.height + style.bottom
       pieces = []

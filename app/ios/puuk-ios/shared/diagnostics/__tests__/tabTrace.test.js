@@ -38,8 +38,25 @@ test('experiment changes only on restart and normal releases always run the serv
   expect(boot(mockSavedMode).startTracedService('wave', start)).toBeUndefined();
   const normal = boot('no-services', false);
   expect(normal.startTracedService('wave', start)).toEqual(expect.any(Function));
+  normal.recordTabTouch('down', { nativeEvent: { timestamp: 1 } });
   expect(JSON.parse(normal.tabTraceReport()).events).toEqual([]);
   expect(start).toHaveBeenCalledTimes(2);
+});
+
+test('does not compare an uptime timestamp to the wall clock on a host without performance', () => {
+  const originalClock = Object.getOwnPropertyDescriptor(globalThis, 'performance');
+  try {
+    Object.defineProperty(globalThis, 'performance', { configurable: true, value: undefined });
+    const trace = boot('baseline');
+    trace.markTabTrace('route-commit');
+    trace.recordTabTouch('down', { nativeEvent: { timestamp: 1 } });
+    expect(JSON.parse(trace.tabTraceReport()).events).toEqual([
+      { name: 'route-commit', ms: expect.any(Number) },
+      { name: 'tab-touch-down', ms: expect.any(Number), deliveryMs: null },
+    ]);
+  } finally {
+    Object.defineProperty(globalThis, 'performance', originalClock);
+  }
 });
 
 test('disabling the Wave service still starts the download scheduler', () => {

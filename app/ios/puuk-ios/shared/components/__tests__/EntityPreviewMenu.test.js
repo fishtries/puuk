@@ -1,5 +1,5 @@
 import React from 'react';
-import { TouchableOpacity } from 'react-native';
+import { ActionSheetIOS, TouchableOpacity } from 'react-native';
 import TestRenderer, { act } from 'react-test-renderer';
 import { MenuView } from '@react-native-menu/menu';
 import Constants from 'expo-constants';
@@ -106,4 +106,50 @@ it('keeps the playlist fallback accessible in Expo Go', async () => {
   row.onLongPress();
   row.onAccessibilityAction({ nativeEvent: { actionName: 'menu_actions' } });
   expect(fallback).toHaveBeenCalledTimes(2);
+});
+
+it('appends extraActions after open and share and builds an ActionSheetIOS fallback in Expo Go', async () => {
+  const onPress = jest.fn();
+  const onSelect = jest.fn();
+  const extraActions = [
+    { id: 'pin', title: 'Pin', image: 'pin' },
+    { id: 'delete', title: 'Delete', image: 'trash', attributes: { destructive: true } },
+  ];
+
+  const root = await render(
+    <AlbumPreviewMenu
+      album={{ id: 7, title: 'Echo', artist: 'One' }}
+      extraActions={extraActions}
+      onPress={onPress}
+      onSelect={onSelect}
+    />,
+  );
+  const menu = root.findByType(MenuView).props;
+  expect(menu.actions.map((action) => action.id)).toEqual(['open', 'share', 'pin', 'delete']);
+  menu.onPressAction({ nativeEvent: { event: 'pin' } });
+  expect(onSelect).toHaveBeenCalledWith('pin');
+
+  Constants.executionEnvironment = 'storeClient';
+  const sheet = jest.spyOn(ActionSheetIOS, 'showActionSheetWithOptions').mockImplementation(() => {});
+  try {
+    const fallbackRoot = await render(
+      <AlbumPreviewMenu
+        album={{ id: 7, title: 'Echo', artist: 'One' }}
+        extraActions={extraActions}
+        onPress={onPress}
+        onSelect={onSelect}
+      />,
+    );
+    fallbackRoot.findByType(TouchableOpacity).props.onLongPress();
+    const [config, choose] = sheet.mock.calls.at(-1);
+    expect(config.options).toEqual(['Cancel', 'Open Album', 'Share', 'Pin', 'Delete']);
+    expect(config.cancelButtonIndex).toBe(0);
+    expect(config.destructiveButtonIndex).toBe(4);
+    choose(0);
+    expect(onSelect).toHaveBeenCalledTimes(1);
+    choose(4);
+    expect(onSelect).toHaveBeenLastCalledWith('delete');
+  } finally {
+    sheet.mockRestore();
+  }
 });

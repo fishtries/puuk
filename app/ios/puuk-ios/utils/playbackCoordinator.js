@@ -252,6 +252,7 @@ export class PlaybackCoordinator {
     this._finishHandled = false;
     this._acceptedIntentRevision = -1;
     this._pendingStartRevision = null;
+    this._startAfterSeek = null;
     this._lastSeekTarget = null;
     this._seekPending = false;
     this._seekCompletionCallback = null;
@@ -427,7 +428,11 @@ export class PlaybackCoordinator {
   }
 
   _terminateWithError(error, { holdTrack = false } = {}) {
-    this.syncPendingPause();
+    this._startAfterSeek = null;
+    this.syncPendingIntent();
+    if (this._pendingStartRevision !== null) {
+      this._acceptedIntentRevision = Math.max(this._acceptedIntentRevision, this._pendingStartRevision);
+    }
     this._pendingStartRevision = null;
     this._clearStallWatchdog();
     this._cancelRetry('error');
@@ -590,6 +595,7 @@ export class PlaybackCoordinator {
     // A route change can race even the synchronous removal of the previous item.
     const selectionRevision = handingOff ? nativeIntentSnapshot(p)?.intentRevision : undefined;
     this._pendingStartRevision = null;
+    this._startAfterSeek = null;
     this._mediaController?.abort();
     this._mediaDescriptor = null;
     this.playbackGeneration += 1;
@@ -673,6 +679,7 @@ export class PlaybackCoordinator {
       return; // Retry must first prepare a valid source.
     }
 
+    if (type === 'pause' || type === 'play') this._startAfterSeek = null;
     if (type === 'pause') {
       this.current.intent = 'pause';
       this.current.status = 'paused';
@@ -1100,16 +1107,61 @@ export class PlaybackCoordinator {
     return result;
   }
 
-  // A native pause can precede its JS event, or have no event on older builds.
-  // A prior pause (including the initial state) must not veto a new selection.
-  syncPendingPause() {
-    if (this._pendingStartRevision === null || this.current.intent !== 'play') return;
+  // Commands can arrive before their JS events, including a resume between
+  // items. Only commands newer than the selection can change its intent.
+  syncPendingIntent() {
+    const installing = this._pendingStartRevision !== null;
+    if (!installing && (!this.identityAvailable || this.current.status !== 'starting')) return;
     const status = nativeIntentSnapshot(this._player);
-    if (status && status.intentRevision > this._pendingStartRevision &&
-        (status.nativeIntent === 'pause' || status.nativeIntent === 'interrupted')) {
+    if (!status) return;
+    // During buffering the Wave timer must observe a pause on this item
+    // even before the event arrives. Never reapply an existing Play from a
+    // snapshot: its newer revision can hide a queued installation error.
+    const relevant = installing ? status.intentRevision > this._pendingStartRevision
+      : status.sourceAttemptId === this.current.sourceAttemptId;
+    if (relevant && (status.nativeIntent === 'pause' || status.nativeIntent === 'interrupted' ||
+        (status.nativeIntent === 'play' && this.current.intent === 'pause'))) {
       this.handleNativeStatus(this._player, { ...status, nativeEvent: 'intent' });
     }
     return status;
+  }
+
+  // A failed item no longer accepts events. A pause can still arrive while
+  // the controller looks up a fallback, after the failed source was unloaded.
+  canAdvanceAfterFailure(requestId) {
+    if (this.current.requestId !== requestId || !this.current.error || this.current.intent !== 'play') return false;
+    const status = this.identityAvailable && nativeIntentSnapshot(this._player);
+    return !status || status.intentRevision <= this._acceptedIntentRevision || status.nativeIntent === 'play';
+  }
+
+  _startSelection(player, attemptId, snapshot, isCurrent) {
+    // Guard the start under the native source lock. A concurrent seek can
+    // invalidate the revision without actually starting the installed item.
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (!isCurrent() || this.current.intent !== 'play') return false;
+      if (snapshot?.sourceAttemptId === attemptId && snapshot.nativeIntent === 'play' &&
+          snapshot.playing === true) return true;
+      const accepted = snapshot && typeof player.playForSelection === 'function'
+        ? player.playForSelection(attemptId, snapshot.intentRevision)
+        : player.playForAttempt(attemptId, snapshot?.nativeIntent === 'play' ? snapshot.intentRevision : null);
+      if (accepted || !isCurrent()) return accepted;
+      const live = this.syncPendingIntent();
+      if (!snapshot || live?.sourceAttemptId !== attemptId ||
+          live.intentRevision <= snapshot.intentRevision) return false;
+      if (live.nativeIntent === 'play' && live.playing === true) return true;
+      // A seek keeps the old native intent, including a pause superseded
+      // by the app's pending Play. Never guess which command changed the
+      // revision. After one retry, wait for the actual seek acknowledgement.
+      const retainedPause = live.nativeIntent === 'pause' && snapshot.nativeIntent === 'pause' &&
+        live.intentRevision === snapshot.intentRevision + 1 && typeof player.playForSelection === 'function';
+      if (retainedPause || (attempt === 1 && live.nativeIntent === 'play')) {
+        this._startAfterSeek = { attemptId, revision: live.intentRevision, isCurrent };
+        return true;
+      }
+      if (live.nativeIntent !== 'play') return false;
+      snapshot = live;
+    }
+    return false;
   }
 
   handleNativeStatus(player, event) {
@@ -1143,6 +1195,12 @@ export class PlaybackCoordinator {
     }
 
     this._recordDiagnostic(event.nativeEvent || 'event');
+
+    const deferred = this._startAfterSeek;
+    if (deferred && (deferred.attemptId !== event.sourceAttemptId ||
+        incomingRevision > deferred.revision || event.nativeEvent === 'intent')) {
+      this._startAfterSeek = null;
+    }
 
     let didStart = false;
     let didFinish = false;
@@ -1241,6 +1299,7 @@ export class PlaybackCoordinator {
 
     if (event.nativeEvent === 'seekIntent') {
       if (event.seekOrigin === 'user') {
+        if (this._startAfterSeek?.revision === incomingRevision) this._startAfterSeek.seeking = true;
         this._pendingUserSeek = null;
         this._seekPending = true;
         if (typeof event.seekTargetSeconds === 'number') {
@@ -1282,6 +1341,16 @@ export class PlaybackCoordinator {
         this._progressEvents = [];
         this._hasStableProof = false;
         this._notifyState();
+        const start = this._startAfterSeek;
+        if (start?.seeking && start.revision === incomingRevision && event.seekOrigin === 'user') {
+          this._startAfterSeek = null;
+          const live = nativeIntentSnapshot(player);
+          if (start.isCurrent() && live?.sourceAttemptId === start.attemptId &&
+              live.intentRevision === start.revision && !live.playing) {
+            if (typeof player.playForSelection === 'function') player.playForSelection(start.attemptId, start.revision);
+            else if (live.nativeIntent === 'play') player.playForAttempt(start.attemptId, start.revision);
+          }
+        }
       }
       return this._acceptedStatus();
     }
@@ -1314,7 +1383,7 @@ export class PlaybackCoordinator {
       isAdvancingTime;
 
     if (isConfirmedProgress) {
-      const now = this.clock();
+      const sampleTime = this._hasStableProof ? null : this.clock();
       const stateChanged = this.current.status !== 'playing' ||
         this.networkStatus !== 'good' || !this._confirmedPlaybackStarted;
       this.current.positionSeconds = event.currentTime;
@@ -1346,18 +1415,16 @@ export class PlaybackCoordinator {
       this.networkStatus = 'good';
       this._armStallWatchdog(this.current.sourceAttemptId, this.current.requestId);
 
-      this._progressEvents.push({ time: now, position: event.currentTime });
-      this._progressEvents = this._progressEvents.filter(
-        (e) => now - e.time <= 10000,
-      );
-
-      if (!this._hasStableProof && this._progressEvents.length >= 2) {
+      if (sampleTime != null) {
+        this._progressEvents.push({ time: sampleTime, position: event.currentTime });
+        this._progressEvents = this._progressEvents.filter(
+          (e) => sampleTime - e.time <= 10000,
+        );
         const oldest = this._progressEvents[0];
-        const newest = this._progressEvents[this._progressEvents.length - 1];
-        const timeSpan = newest.time - oldest.time;
-        const posAdvance = newest.position - oldest.position;
-        if (timeSpan >= 1000 && posAdvance >= 0.25) {
+        if (this._progressEvents.length >= 2 && sampleTime - oldest.time >= 1000 &&
+            event.currentTime - oldest.position >= 0.25) {
           this._hasStableProof = true;
+          this._progressEvents.length = 0;
           if (
             this.scheduler &&
             typeof this.scheduler.setPlaybackPressure === 'function'
@@ -1483,6 +1550,8 @@ export class PlaybackCoordinator {
       typeof player.replaceWithAttempt === 'function' &&
       attemptId
     ) {
+      this.syncPendingIntent();
+      if (!isCurrent()) return { superseded: true };
       const res = player.replaceWithAttempt(source, attemptId, null, null);
       const ok = typeof res?.then === 'function' ? await res : res;
       if (!ok) {
@@ -2073,18 +2142,14 @@ export class PlaybackCoordinator {
 
     this.applyVolumeNormalization(player, track, options);
 
-    const native = this.syncPendingPause();
+    const native = this.syncPendingIntent();
     if (this.current.intent === 'play' && !options.suppressPlay) {
       if (
         this.identityAvailable &&
         typeof player.playForAttempt === 'function'
       ) {
-        // The final comparison also runs under the native source lock. Earlier
-        // binaries can only guard starts when the previous intent was Play.
-        const playOk = native && typeof player.playForSelection === 'function'
-          ? player.playForSelection(sourceAttemptId, native.intentRevision)
-          : player.playForAttempt(sourceAttemptId, native?.nativeIntent === 'play' ? native.intentRevision : null);
-        if (!playOk) this.syncPendingPause();
+        const playOk = this._startSelection(player, sourceAttemptId, native, isCurrent);
+        if (!isCurrent()) return { superseded: true, uri: null, isLocal: false };
         if (!playOk && this.current.intent === 'play') {
           this._pendingStartRevision = null;
           const playErr = new PlaybackError(
@@ -2106,7 +2171,7 @@ export class PlaybackCoordinator {
           this._notifyState();
           throw playErr;
         }
-        if (this.current.intent === 'play') this.current.status = 'starting';
+        if (this.current.intent === 'play' && !this._confirmedPlaybackStarted) this.current.status = 'starting';
       } else if (!this.identityAvailable) {
         try {
           await player.play();

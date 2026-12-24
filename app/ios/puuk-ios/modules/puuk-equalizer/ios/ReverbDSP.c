@@ -113,10 +113,13 @@ void PUReverbProcess(PUReverb *r, float *samples, size_t frames,
   const Room *room = &r->current, *old = &r->previous;
   const float target = fminf(100, mixPercent) * .01f;
   for (size_t i = 0; i < frames; ++i, samples += stride) {
-    r->mix += fminf(r->mixStep, fmaxf(-r->mixStep, target - r->mix));
-    if (r->mix == 0) {
-      PUReverbReset(r);
-      return;
+    const float delta = target - r->mix;
+    if (delta != 0) {
+      r->mix += fminf(r->mixStep, fmaxf(-r->mixStep, delta));
+      if (r->mix == 0) {
+        PUReverbReset(r);
+        return;
+      }
     }
     const float dry = *samples;
     DelayLine *pre = &r->lines[preDelayIndex];

@@ -2314,6 +2314,16 @@ for (const [name, hashes] of Object.entries(acceptedInputs)) {
   );
 }
 
+// Generation 16 keeps command targets for equivalent lock-screen activations.
+const lockScreenHashes = {
+  'AudioPlayer.swift': 'a53d2d3f6d1a2a05332ad5ebbdee7c7ce8f0b6928d78423ebcd2e637af63ba57',
+  'AudioModule.swift': '6139015f7fe73750d61d5862a52d3889656d03ba34a3ae0481bf8f4ee9e468b9',
+  'MediaController.swift': 'cfd42b365b21afa7713f3447892dea4bf788c5887c2f2c2969a9354c55f1b98a',
+};
+for (const [name, hashes] of Object.entries(acceptedInputs)) {
+  hashes.push(lockScreenHashes[name] ?? hashes[15]);
+}
+
 function patchSelectionIntent() {
   const playerFile = path.join(iosDir, 'AudioPlayer.swift');
   let player = fs.readFileSync(playerFile, 'utf8');
@@ -2983,6 +2993,86 @@ import Combine`);
   fs.writeFileSync(moduleFile, module);
 }
 
+function patchLockScreenUpdates() {
+  const mediaFile = path.join(iosDir, 'MediaController.swift');
+  let media = fs.readFileSync(mediaFile, 'utf8');
+  // The target closures read the active player at invocation time. Compare
+  // effective settings on the command center so externally changed buttons
+  // and intervals still get restored on the next activation.
+  for (const direction of ['Forward', 'Backward']) {
+    const interval = direction.toLowerCase() + 'Interval';
+    media = replaceOnce(media, `    let ${interval} = MediaController.normalizedSkipInterval(options?.seek${direction}IntervalSeconds)
+    remoteCommandCenter.skip${direction}Command.preferredIntervals = [NSNumber(value: ${interval})]`,
+    `    remoteCommandCenter.skip${direction}Command.preferredIntervals = ${interval}s`);
+    media = replaceOnce(media, `    let showSeek${direction} = options?.showSeek${direction} ?? false\n`, '');
+  }
+  media = replaceOnce(media,
+    `  private func enableRemoteCommands(options: LockScreenOptions?) {
+    removeRemoteCommandTargets()`,
+    `  private var remoteCommandOwner: ObjectIdentifier?
+
+  func invalidateRemoteCommandRegistration() {
+    performOnMain { self.remoteCommandOwner = nil }
+  }
+
+  private func enableRemoteCommands(options: LockScreenOptions?) {
+    guard let activePlayable else { return }
+    let owner = ObjectIdentifier(activePlayable)
+    let showSeekForward = options?.showSeekForward ?? false
+    let showSeekBackward = options?.showSeekBackward ?? false
+    let forwardIntervals = [NSNumber(value: MediaController.normalizedSkipInterval(options?.seekForwardIntervalSeconds))]
+    let backwardIntervals = [NSNumber(value: MediaController.normalizedSkipInterval(options?.seekBackwardIntervalSeconds))]
+    if remoteCommandOwner == owner, !remoteCommandTargets.isEmpty,
+      remoteCommandCenter.playCommand.isEnabled,
+      remoteCommandCenter.pauseCommand.isEnabled,
+      remoteCommandCenter.togglePlayPauseCommand.isEnabled,
+      remoteCommandCenter.changePlaybackPositionCommand.isEnabled == !isLiveStream,
+      remoteCommandCenter.skipForwardCommand.isEnabled == showSeekForward,
+      remoteCommandCenter.skipBackwardCommand.isEnabled == showSeekBackward,
+      remoteCommandCenter.nextTrackCommand.isEnabled == !showSeekForward,
+      remoteCommandCenter.previousTrackCommand.isEnabled == !showSeekBackward,
+      remoteCommandCenter.skipForwardCommand.preferredIntervals == forwardIntervals,
+      remoteCommandCenter.skipBackwardCommand.preferredIntervals == backwardIntervals {
+      return
+    }
+    removeRemoteCommandTargets()`);
+  media = replaceOnce(media,
+    `    remoteCommandCenter.previousTrackCommand.isEnabled = !showSeekBackward
+  }
+
+  private func removeRemoteCommandTargets() {`,
+    `    remoteCommandCenter.previousTrackCommand.isEnabled = !showSeekBackward
+    remoteCommandOwner = owner
+  }
+
+  private func removeRemoteCommandTargets() {
+    remoteCommandOwner = nil`);
+  fs.writeFileSync(mediaFile, media);
+
+  const moduleFile = path.join(iosDir, 'AudioModule.swift');
+  let moduleSource = fs.readFileSync(moduleFile, 'utf8');
+  for (const anchor of ['    switch interruptionType {', '    switch reason {', '    reconfigureAudioSession()\n\n    registry.allRecorders']) {
+    moduleSource = replaceOnce(moduleSource, anchor,
+      '    MediaController.shared.invalidateRemoteCommandRegistration()\n' + anchor);
+  }
+  fs.writeFileSync(moduleFile, moduleSource);
+
+  const playerFile = path.join(iosDir, 'AudioPlayer.swift');
+  let player = fs.readFileSync(playerFile, 'utf8');
+  player = replaceOnce(player,
+    `    startAVPlayerLocked(at: rate)
+    if isPlaying { endBackgroundTaskIfNeeded() }
+    if isActiveForLockScreen {`,
+    `    startAVPlayerLocked(at: rate)
+    if isPlaying { endBackgroundTaskIfNeeded() }
+    // play(at:) publishes the immediate state. A deferred start must publish again.
+    if sessionChecked && isActiveForLockScreen {`);
+  player = replaceOnce(player,
+    '    updateStatus(with: ["nativeEvent": "intent"], context: context)',
+    '    updateStatus(with: ["nativeEvent": "intent"], context: context, updateNowPlaying: false)');
+  fs.writeFileSync(playerFile, player);
+}
+
 function run() {
   const before = new Map();
   for (const [name, allowed] of Object.entries(acceptedInputs)) {
@@ -3093,9 +3183,12 @@ function run() {
     acceptedInputs[path.basename(file)].slice(13).includes(digest(content)));
   if (!hasLyricsClock) patchLyricsClock();
   const hasPlaybackReliability = [...before].every(([file, content]) =>
-    digest(content) === acceptedInputs[path.basename(file)][14]);
+    acceptedInputs[path.basename(file)].slice(14).includes(digest(content)));
   if (!hasPlaybackReliability) patchPlaybackReliability();
-  patchSelectionIntent();
+  const hasSelectionIntent = [...before].every(([file, content]) =>
+    acceptedInputs[path.basename(file)].slice(15).includes(digest(content)));
+  if (!hasSelectionIntent) patchSelectionIntent();
+  patchLockScreenUpdates();
   // Verify complete outputs too: a missing legacy transform must not produce partial success.
   for (const name of Object.keys(acceptedInputs)) {
     const file = path.join(iosDir, name);

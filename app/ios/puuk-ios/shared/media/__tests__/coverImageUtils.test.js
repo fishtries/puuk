@@ -217,6 +217,44 @@ describe('components/CoverImage and utils', () => {
       act(() => renderer.unmount());
     });
 
+    it('shares an outstanding resolved cover only at the same size, version and session', async () => {
+      const generation = jest.spyOn(api, 'getAuthSessionGeneration').mockReturnValue(3);
+      jest.spyOn(api, 'getCachedAuthHeaders').mockReturnValue({ Authorization: 'Bearer test' });
+      const pending = [];
+      const load = jest.spyOn(Image, 'getSizeWithHeaders').mockImplementation(() =>
+        new Promise((resolve, reject) => pending.push({ resolve, reject })));
+      const uri = '/api/cover/track?v=1';
+      prefetchCover(uri, { size: 512 });
+      prefetchCover(api.SERVER_URL + uri + '&token=old', { size: 512 });
+      expect(load).toHaveBeenCalledTimes(1);
+      prefetchCover(uri, { size: 256 });
+      prefetchCover(uri, { version: 2, size: 512 });
+      expect(load).toHaveBeenCalledTimes(3);
+      generation.mockReturnValue(4);
+      prefetchCover(uri, { size: 512 });
+      pending[0].resolve({});
+      await Promise.resolve();
+      prefetchCover(uri, { size: 512 });
+      expect(load).toHaveBeenCalledTimes(4);
+      pending[3].reject(new Error('offline'));
+      await Promise.resolve();
+      prefetchCover(uri, { size: 512 });
+      expect(load).toHaveBeenCalledTimes(5);
+      pending.forEach(item => item.resolve({}));
+      await Promise.resolve();
+    });
+
+    it('leaves completed external prefetches to the native cache', async () => {
+      const load = jest.spyOn(Image, 'prefetch').mockResolvedValue(true);
+      const uri = 'https://images.example.test/cover.jpg';
+      prefetchCover(uri);
+      prefetchCover(uri);
+      expect(load).toHaveBeenCalledTimes(1);
+      await Promise.resolve();
+      prefetchCover(uri);
+      expect(load).toHaveBeenCalledTimes(2);
+    });
+
     it('gracefully ignores empty or invalid inputs', () => {
       const prefetchSpy = jest.spyOn(Image, 'prefetch').mockImplementation(() => Promise.resolve(true));
       prefetchCover('');

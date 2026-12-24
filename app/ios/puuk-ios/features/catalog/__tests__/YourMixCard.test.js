@@ -3,7 +3,6 @@ import TestRenderer, { act } from 'react-test-renderer';
 import { AccessibilityInfo, ActivityIndicator, AppState, Dimensions, StyleSheet, Text } from 'react-native';
 import { PlaybackLoadingContext } from '../../../shared/components/TrackCard';
 import * as settings from '../../../shared/storage/settings';
-import YourMixCard from '../YourMixCard';
 
 jest.mock('@expo/ui/community/menu', () => ({ MenuView: 'NativeMenu' }));
 jest.mock('@expo/vector-icons', () => ({ Ionicons: 'Icon' }));
@@ -58,6 +57,16 @@ jest.mock('expo-linear-gradient', () => {
   };
 });
 
+// YourMixCard checks for the native fallback once when the module loads.
+const expo = require('expo-modules-core');
+const { requireOptionalNativeModule, requireNativeViewManager } = expo;
+jest.spyOn(expo, 'requireOptionalNativeModule').mockImplementation(name =>
+  name === 'PuukAurora' ? {} : requireOptionalNativeModule(name));
+jest.spyOn(expo, 'requireNativeViewManager').mockImplementation(name =>
+  name === 'PuukAurora' ? 'NativeAurora' : requireNativeViewManager(name));
+const YourMixCard = require('../YourMixCard').default;
+jest.restoreAllMocks();
+
 describe('YourMixCard', () => {
   const caption = tree => tree.root.findByProps({ testID: 'your-mix-subtitle' })
     .findAllByType(Text).map(node => node.props.children).join(' ');
@@ -103,6 +112,32 @@ describe('YourMixCard', () => {
     act(() => renderer.unmount());
     expect(removeMotion).toHaveBeenCalled();
     expect(removeAppState).toHaveBeenCalled();
+  });
+
+  test('uses the six native moods only after GL fails and stops the fallback when paused', async () => {
+    jest.spyOn(AccessibilityInfo, 'isReduceMotionEnabled').mockResolvedValue(false);
+    jest.spyOn(AppState, 'addEventListener').mockImplementation((_, onChange) => {
+      onChange('active');
+      return { remove() {} };
+    });
+    const card = (trackMoodId, paused = false) => <YourMixCard trackMoodId={trackMoodId} paused={paused} />;
+    let tree;
+    await act(async () => { tree = TestRenderer.create(card(null)); });
+    const wave = () => tree.root.findByProps({ testID: 'your-mix-aurora-motion' });
+    expect(wave().props).toMatchObject({ index: 0, frameIntervalMs: 32 });
+    act(() => wave().props.onFailure(true));
+    const native = wave();
+    expect(native.type).toBe('NativeAurora');
+    for (const [index, mood] of [null, 'electronic', 'hip-hop', 'pop', 'latin', 'ambient'].entries()) {
+      act(() => tree.update(card(mood)));
+      expect(wave()).toBe(native);
+      expect(wave().props.mood).toBe(index);
+    }
+    act(() => tree.update(card('ambient', true)));
+    expect(tree.root.findAllByProps({ testID: 'your-mix-aurora-motion' })).toHaveLength(0);
+    act(() => tree.update(card('rock')));
+    expect(wave().props).toMatchObject({ accessible: false, resizeMode: 'cover' });
+    act(() => tree.unmount());
   });
 
   test('keeps the five mood labels above the tabs when the mini-player appears', async () => {

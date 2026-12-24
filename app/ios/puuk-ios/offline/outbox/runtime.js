@@ -1,5 +1,6 @@
 import { AppState } from 'react-native';
 import { authFetch } from '../../shared/api/api';
+import { fetchFavorites } from '../../shared/api/conditionalJson';
 import { getTrackId } from '../../shared/domain/trackAdapter';
 import {
   getCurrentNetworkPolicy,
@@ -145,19 +146,21 @@ async function fetchRatings(job) {
       timer = setTimeout(cancel, REFRESH_TIMEOUT_MS);
     });
     if (controller.signal.aborted) cancel();
-    const read = async (path) => {
-      const response = await authFetch(session.owner.origin + path, {
-        signal: request.signal,
-        retry: 0,
-        timeout: REFRESH_TIMEOUT_MS,
-      });
+    const options = { signal: request.signal, retry: 0, timeout: REFRESH_TIMEOUT_MS };
+    const readDislikes = async () => {
+      const response = await authFetch(session.owner.origin + '/api/dislikes', options);
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
-      const data = await response.json();
+      return response.json();
+    };
+    const snapshot = (data) => {
       if (!Array.isArray(data)) throw new Error('Invalid rating snapshot');
       return data;
     };
     return await Promise.race([
-      Promise.all([read('/api/favorites'), read('/api/dislikes')]),
+      Promise.all([
+        fetchFavorites(session.owner, options, session.owner.origin + '/api/favorites').then(snapshot),
+        readDislikes().then(snapshot),
+      ]),
       timeout,
     ]);
   } finally {

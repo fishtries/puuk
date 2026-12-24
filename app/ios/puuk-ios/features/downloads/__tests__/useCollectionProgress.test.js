@@ -25,8 +25,15 @@ const playlist = { kind: 'playlist', collectionId: 2 };
 const tracks = [{ id: 0 }, { track_id: '0' }, { id: 'b' }, { id: 'c' }, {}];
 let tree, progress;
 
-function Probe({ items = tracks, enabled = true }) {
-  progress = useCollectionProgress(mockSession, playlist, items, enabled);
+function Probe({ items = tracks, enabled = true, refreshRef, onRender }) {
+  progress = useCollectionProgress(
+    mockSession,
+    playlist,
+    items,
+    enabled,
+    refreshRef,
+  );
+  onRender?.();
   return null;
 }
 
@@ -56,6 +63,33 @@ beforeEach(() => {
 afterEach(() => {
   act(() => tree.unmount());
   tree = null;
+});
+
+test('refreshes only an active collection and skips rendering unchanged availability', async () => {
+  const refreshRef = React.createRef();
+  const onRender = jest.fn();
+  readPlayableIds
+    .mockResolvedValueOnce(new Set(['0', 'b']))
+    .mockResolvedValueOnce(new Set(['b', '0']));
+  await render({ refreshRef, onRender });
+  onRender.mockClear();
+  const refresh = refreshRef.current;
+  const initial = progress;
+  await act(async () => refresh());
+  expect(readPlayableIds).toHaveBeenCalledTimes(2);
+  expect(watchPlayableFiles).toHaveBeenCalledTimes(1);
+  expect(progress).toBe(initial);
+  expect(onRender).not.toHaveBeenCalled();
+
+  await render({ refreshRef, enabled: false });
+  expect(refreshRef.current).toBeNull();
+  await render({ refreshRef });
+  expect(refreshRef.current).toEqual(expect.any(Function));
+  await act(async () => refresh());
+  expect(readPlayableIds).toHaveBeenCalledTimes(3);
+
+  act(() => tree.update(null));
+  expect(refreshRef.current).toBeNull();
 });
 
 test('reads changed IDs, counts every occurrence and applies losses outside the event', async () => {

@@ -61,6 +61,33 @@ test('one native subscription isolates exact positions from transport renders an
   expect(player.removals).toBe(1);
 });
 
+test('transport compares added and removed fields with Object.is and ignores only position updates', () => {
+  const player = nativePlayer();
+  const inherited = jest.fn(() => 'unexpected');
+  Object.setPrototypeOf(player.currentStatus,
+    Object.defineProperty({}, 'inherited', { enumerable: true, get: inherited }));
+  let state;
+  function Observer() { state = usePlaybackState(player); return null; }
+  let renderer;
+  act(() => { renderer = TestRenderer.create(<Observer />); });
+  const initial = state;
+  act(() => player.emit({ currentOffsetFromLive: 5, currentTime: 1, missing: undefined }));
+  expect(state).toBe(initial);
+  expect(inherited).not.toHaveBeenCalled();
+  act(() => player.emit({ value: NaN, other: 0 }));
+  const snapshot = state;
+  expect(snapshot).not.toBe(initial);
+  act(() => player.emit({ value: NaN, currentOffsetFromLive: 7 }));
+  expect(state).toBe(snapshot);
+  act(() => player.emit({ other: -0 }));
+  expect(state.other).toBe(-0);
+  player.currentStatus = { ...player.currentStatus };
+  delete player.currentStatus.value;
+  act(() => player.emit({}));
+  expect(state).not.toHaveProperty('value');
+  act(() => { renderer.unmount(); });
+});
+
 test('hidden progress unsubscribes, resumes at the latest position, and switches players without stale snapshots', () => {
   const first = nativePlayer();
   const second = nativePlayer();

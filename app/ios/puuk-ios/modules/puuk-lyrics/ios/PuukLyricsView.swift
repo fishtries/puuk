@@ -63,6 +63,7 @@ final class PuukLyricsView: ExpoView, UIScrollViewDelegate {
   private var hasWords = false
   private var layouts: [LyricLayout] = []
   private var rows: [Int: LyricRowView] = [:]
+  private var voiceOverRowsInstalled = false
   private var displayLink: CADisplayLink?
   private var timeJumpObserver: NSObjectProtocol?
   private var returnTimer: Timer?
@@ -161,6 +162,7 @@ final class PuukLyricsView: ExpoView, UIScrollViewDelegate {
   }
 
   @objc private func environmentChanged() {
+    voiceOverRowsInstalled = false
     if UIApplication.shared.applicationState != .active { resetFollowing() }
     configureScrolling()
     updateClock()
@@ -275,22 +277,21 @@ final class PuukLyricsView: ExpoView, UIScrollViewDelegate {
       newDocument = false
       for row in rows.values { row.removeFromSuperview() }
       rows.removeAll()
-      var y = top
-      layouts = document.rows.map { row in
-        let layout = LyricLayout(row: row, synced: synced, scale: fontScale, width: width, y: y)
-        y += layout.height
-        return layout
-      }
+      layouts = LyricLayout.measure(document.rows, synced: synced, scale: fontScale, width: width, top: top)
     }
     let end = layouts.last.map { $0.y + $0.height } ?? top
     let bottom = bottomInset + (compact ? 160 : 235)
     let size = CGSize(width: bounds.width, height: end + bottom + (synced ? 0 : 40))
-    if scroll.contentSize != size { scroll.contentSize = size }
+    if scroll.contentSize != size {
+      voiceOverRowsInstalled = false
+      scroll.contentSize = size
+    }
     var inset = UIEdgeInsets.zero
     if synced {
       inset.top = max(60, focalY - (layouts.first?.midY ?? focalY))
       inset.bottom = max(0, bounds.height - focalY + 120)
     }
+    if rebuild || resized || scroll.contentInset != inset { voiceOverRowsInstalled = false }
     if scroll.contentInset != inset { scroll.contentInset = inset }
     scroll.isHidden = document.mode != .plain && !synced
     message.isHidden = document.mode != .empty
@@ -337,6 +338,10 @@ final class PuukLyricsView: ExpoView, UIScrollViewDelegate {
   @discardableResult
   private func reconcileRows() -> Set<Int> {
     guard !positioning else { return [] }
+    // VoiceOver mounts the complete document. Scrolling only moves these same
+    // controls, whose accessibility labels, focus and actions stay on the views.
+    let voiceOver = UIAccessibility.isVoiceOverRunning
+    if voiceOver && voiceOverRowsInstalled && rows.count == layouts.count { return [] }
     let height = bounds.height
     let offset = scroll.contentOffset.y
     var needed = Set<Int>()
@@ -347,7 +352,7 @@ final class PuukLyricsView: ExpoView, UIScrollViewDelegate {
         index += 1
       }
     }
-    if UIAccessibility.isVoiceOverRunning { needed.formUnion(layouts.indices) }
+    if voiceOver { needed.formUnion(layouts.indices) }
     else {
       includeWindow(offset - height, offset + 2 * height)
       if manual && hasFocus { includeWindow(targetOffset, targetOffset + height) }
@@ -370,9 +375,10 @@ final class PuukLyricsView: ExpoView, UIScrollViewDelegate {
       scroll.addSubview(row)
       rows[index] = row
     }
-    if UIAccessibility.isVoiceOverRunning {
-      scroll.accessibilityElements = rows.keys.sorted().compactMap { rows[$0] }.filter(\.isAccessibilityElement)
+    if voiceOver {
+      scroll.accessibilityElements = layouts.indices.compactMap { rows[$0] }.filter(\.isAccessibilityElement)
     } else { scroll.accessibilityElements = nil }
+    voiceOverRowsInstalled = voiceOver
     return added
   }
 
@@ -420,13 +426,12 @@ final class PuukLyricsView: ExpoView, UIScrollViewDelegate {
     let from = stopIndex > 0 ? stops[stopIndex - 1] : nil
     let fromOffset = from.map { layouts[$0.row].midY - focalY } ?? 0
     let travel = layouts[to.row].midY - focalY - fromOffset
+    let frame = LinerFrame(transition: to, seconds: seconds, rate: rate,
+                           scrollOffset: scroll.contentOffset.y, fromOffset: fromOffset, travel: travel)
+    let origin = from?.row ?? to.row
     for (index, row) in rows {
-      let distance = abs(index - (from?.row ?? to.row))
-      let p = moving ? to.progress(at: seconds, distance: distance) : 1
-      let y = scroll.contentOffset.y - (fromOffset + travel * p)
-      let earlier = moving && rate > 0
-        ? to.progress(at: seconds - 0.016 * rate, distance: distance) : p
-      row.positionForLiner(y, trail: min(12, max(-12, travel * (p - earlier))))
+      let position = frame[abs(index - origin)]
+      row.positionForLiner(position.offset, trail: position.trail)
     }
   }
 

@@ -1,13 +1,16 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { ActivityIndicator, FlatList, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { useCommittedCallback } from '../../hooks/useCommittedCallback';
 import { authFetch, SERVER_URL } from '../../shared/api/api';
 import { mergeTracks } from '../../shared/api/apiCache';
-import { getTrackId, normalizeTrack } from '../../shared/domain/trackAdapter';
+import { areTrackIdsEqual, getTrackId, normalizeTrack } from '../../shared/domain/trackAdapter';
 import { useTranslation } from '../../shared/localization/useLanguage';
 import { libraryColors, useLibraryAccent } from '../library/libraryTheme';
 import SearchTrackCard from './SearchTrackCard';
 import { useSearchHistory } from './useSearchHistory';
+
+const trackKey = track => String(getTrackId(track));
 
 export default function SearchTracksScreen({ route, currentTrack, isPlaying, onPlayTrack, onPressEllipsis }) {
   const { query } = route.params;
@@ -53,24 +56,32 @@ export default function SearchTracksScreen({ route, currentTrack, isPlaying, onP
     };
   }, [load]);
 
+  const play = useCommittedCallback(track => {
+    save(query, { type: 'track', item: track });
+    onPlayTrack?.(track, { source: 'search' });
+  });
+  const currentId = getTrackId(currentTrack);
+  const renderTrack = useCallback(({ item }) => {
+    const current = areTrackIdsEqual(currentId, item);
+    return (
+      <SearchTrackCard
+        track={item}
+        current={current}
+        playing={current && isPlaying}
+        onPlayTrack={play}
+        onPressEllipsis={onPressEllipsis}
+      />
+    );
+  }, [currentId, isPlaying, play, onPressEllipsis]);
+
   return (
     <FlatList
+      strictMode
       style={styles.screen}
       contentContainerStyle={[styles.content, { paddingBottom: bottom + (currentTrack ? 100 : 20) }]}
       data={tracks}
-      keyExtractor={(track) => String(getTrackId(track))}
-      renderItem={({ item }) => (
-        <SearchTrackCard
-          track={item}
-          currentTrack={currentTrack}
-          playing={isPlaying}
-          onPlayTrack={(track) => {
-            save(query, { type: 'track', item: track });
-            onPlayTrack?.(track, { source: 'search' });
-          }}
-          onPressEllipsis={onPressEllipsis}
-        />
-      )}
+      keyExtractor={trackKey}
+      renderItem={renderTrack}
       onEndReached={() => { if (status === 'ready') load(nextOffset); }}
       onEndReachedThreshold={0.45}
       ListHeaderComponent={<Text style={styles.query} numberOfLines={2}>{query}</Text>}

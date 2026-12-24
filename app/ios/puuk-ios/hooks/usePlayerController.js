@@ -14,7 +14,7 @@ import {
   setWavePlaybackMode,
   waveTrackDuration,
 } from '../offline/wave';
-import { readMediaKey } from '../offline';
+import { readMediaKey, readPlayableIds } from '../offline';
 import { DEFAULT_WAVE_RESERVE_MINUTES } from '../offline/policy';
 import { getCurrentNetworkPolicy, getNetworkPolicy, subscribeNetworkPolicy } from '../utils/networkPolicy';
 import { useState, useCallback, useRef, useEffect, useMemo } from 'react';
@@ -162,15 +162,22 @@ function capIds(ids, limit = MAX_EXCLUDE_IDS) {
 }
 
 async function playableOfflineEntries(tracks, session) {
-  if (!session) return [];
-  const rows = await Promise.all((tracks || []).map(async track => {
-    try {
-      return await readMediaKey(session, getTrackId(track)) ? track : null;
-    } catch {
-      return null;
-    }
-  }));
-  return rows.filter(Boolean);
+  if (!session || !tracks?.length) return [];
+  try {
+    const ids = tracks.map(getTrackId);
+    const ready = await readPlayableIds(session, ids, undefined, { queue: true });
+    return tracks.filter((_, i) => ids[i] !== null && ready.has(String(ids[i])));
+  } catch {
+    // A single unreadable file must not discard the rest of the queue.
+    const rows = await Promise.all(tracks.map(async track => {
+      try {
+        return await readMediaKey(session, getTrackId(track)) ? track : null;
+      } catch {
+        return null;
+      }
+    }));
+    return rows.filter(Boolean);
+  }
 }
 
 /** URL /api/wave/queue с повторяющимися query-параметрами исключений. */
@@ -609,7 +616,8 @@ export default function usePlayerController({ setTracks }) {
 
   const playbackEpisodeRef = useRef(null);
   const [waveSearch] = useState(() => new WaveSearch());
-  const confirmedStartRef = useRef(new Set());
+  const legacyStartsRef = useRef(null);
+  const confirmedRequestIdRef = useRef(null);
   const playbackRequestRef = useRef(0);
   const currentRequestIdRef = useRef(null);
   const mountedRef = useRef(false);
@@ -816,8 +824,9 @@ export default function usePlayerController({ setTracks }) {
     )
       return;
     const key = `${currentUserIdRef.current}:${sessionIdRef.current}:${trackId}`;
-    if (confirmedStartRef.current.has(key)) return;
-    confirmedStartRef.current.add(key);
+    const starts = legacyStartsRef.current ??= new Set();
+    if (starts.has(key)) return;
+    starts.add(key);
     recordPlayStart(trackId, { retry: 1 }).catch(() => {});
   }, [isPlaying, currentTrack, playbackSessionId, loadedPlayback, player]);
 
@@ -877,7 +886,8 @@ export default function usePlayerController({ setTracks }) {
       currentUserIdRef.current = newUserId;
       authReadyRef.current = true;
       authEpochRef.current += 1;
-      confirmedStartRef.current.clear();
+      legacyStartsRef.current = null;
+      confirmedRequestIdRef.current = null;
     };
 
     const savedUserEpoch = authEpochRef.current;
@@ -1278,10 +1288,6 @@ export default function usePlayerController({ setTracks }) {
         })
         .catch((error) => {
           reportPlaybackError(error, 'start');
-          // A failed ticket must not turn a paused selection into an automatic skip.
-          const current = defaultPlaybackCoordinator.getState().current;
-          if (current?.requestId === requestId && current.intent === 'pause')
-            return { isLocal: false, uri: null, error, superseded: true };
           return { isLocal: false, uri: null, error };
         });
     },
@@ -1550,19 +1556,41 @@ export default function usePlayerController({ setTracks }) {
     collectionTracksRef.current = [];
   }, []);
 
-  const tryWaveTrack = useCallback(async (track, options) => {
+  // Pause and seek can cancel an advance while we still await a page. Once
+  // selected, the new item owns those commands. Commit its queue even if it
+  // installed paused, but never continue a superseded or paused failed start.
+  const queueTransition = useCallback((session) => {
+    const epoch = queueEpochRef.current;
+    let command = transitionEpochRef.current;
+    let requestId = currentRequestIdRef.current;
+    let result;
+    const valid = () => {
+      if (!mountedRef.current || epoch !== queueEpochRef.current || requestId !== currentRequestIdRef.current ||
+          (session && !isOfflineSessionCurrent(session)) || result?.superseded) return false;
+      if (!result) return command === transitionEpochRef.current;
+      if (!result.error) return true;
+      return command === transitionEpochRef.current && defaultPlaybackCoordinator.canAdvanceAfterFailure(requestId);
+    };
+    const select = async (track, context, options) => {
+      const playback = loadAndPlay(track, context, options);
+      requestId = currentRequestIdRef.current;
+      result = await playback;
+      if (result?.error) command = transitionEpochRef.current;
+      return result;
+    };
+    return { valid, select };
+  }, [loadAndPlay]);
+
+  const tryWaveTrack = useCallback(async (transition, track, options) => {
     const selection = { history: options.openingHistory };
     pendingWaveSelectionRef.current = selection;
     try {
       setCurrentTrack(track);
-      const playback = loadAndPlay(track, 'wave', options);
-      const requestId = currentRequestIdRef.current;
-      const result = await playback;
-      return requestId === currentRequestIdRef.current ? result : { superseded: true };
+      return await transition.select(track, 'wave', options);
     } finally {
       if (pendingWaveSelectionRef.current === selection) pendingWaveSelectionRef.current = null;
     }
-  }, [loadAndPlay, setCurrentTrack]);
+  }, [setCurrentTrack]);
 
   const requestGenreBatch = useCallback(async (pass, valid) => {
     const result = await readGenreBatch(
@@ -1583,11 +1611,9 @@ export default function usePlayerController({ setTracks }) {
     if (!mountedRef.current || !scope?.kind || !scope?.id) return false;
     const epoch = ++queueEpochRef.current;
     queueRequestRef.current?.controller.abort();
-    const transition = transitionEpochRef.current;
     const previous = currentTrackRef.current;
     const session = getOfflineSession();
-    const valid = () => mountedRef.current && epoch === queueEpochRef.current &&
-      transition === transitionEpochRef.current && (!session || isOfflineSessionCurrent(session));
+    const { valid, select } = queueTransition(session);
     const pass = createGenrePass(scope, []);
     const previousContext = playbackEpisodeRef.current?.context || 'manual';
     if (!retry) pendingGenreStartRef.current = null;
@@ -1628,16 +1654,15 @@ export default function usePlayerController({ setTracks }) {
       setPlaybackSessionId(newSession);
       const upcoming = [...manual, ...tracks];
       setCurrentTrack(first);
-      const result = await loadAndPlay(first, 'genre', { offlineOnly });
-      if (!valid() || result?.error || result?.superseded) {
-        if (valid()) {
-          setCurrentTrack(previous);
-          sessionIdRef.current = currentSessionId;
-          setPlaybackSessionId(currentSessionId);
-          if (previous) void loadAndPlay(previous, previousContext);
-          pendingGenreStartRef.current = { scope, manualQueue };
-          setGenreError({ code: 'playback', retryable: true });
-        }
+      const result = await select(first, 'genre', { offlineOnly });
+      if (!valid()) return false;
+      if (result?.error) {
+        setCurrentTrack(previous);
+        sessionIdRef.current = currentSessionId;
+        setPlaybackSessionId(currentSessionId);
+        if (previous) void loadAndPlay(previous, previousContext);
+        pendingGenreStartRef.current = { scope, manualQueue };
+        setGenreError({ code: 'playback', retryable: true });
         return false;
       }
       durableWaveRef.current = false;
@@ -1670,7 +1695,7 @@ export default function usePlayerController({ setTracks }) {
         setIsLoading(false);
       }
     }
-  }, [requestGenreBatch, loadAndPlay, setCurrentTrack, setHistory, setUpNextQueue, setWaveMode, setGenreContinuation]);
+  }, [requestGenreBatch, queueTransition, loadAndPlay, setCurrentTrack, setHistory, setUpNextQueue, setWaveMode, setGenreContinuation]);
 
   const continueGenreMix = useCallback(async (offerId) => {
     const continuation = genreContinuationRef.current;
@@ -1688,9 +1713,7 @@ export default function usePlayerController({ setTracks }) {
       ? createGenrePass(continuation.parent, [...(genrePassRef.current?.accepted ?? [])])
       : continuation.pass;
     const epoch = ++queueEpochRef.current;
-    const transition = transitionEpochRef.current;
-    const valid = () => mountedRef.current && epoch === queueEpochRef.current &&
-      transition === transitionEpochRef.current && (!session || isOfflineSessionCurrent(session));
+    const { valid, select } = queueTransition(session);
     isAdvancingRef.current = true;
     setIsLoading(true);
     try {
@@ -1703,13 +1726,12 @@ export default function usePlayerController({ setTracks }) {
       const [first, ...future] = tracks;
       const previousTrack = currentTrackRef.current;
       setCurrentTrack(first);
-      const result = await loadAndPlay(first, 'genre', { offlineOnly });
-      if (!valid() || result?.error || result?.superseded) {
-        if (valid()) {
-          setCurrentTrack(previousTrack);
-          if (previousTrack) void loadAndPlay(previousTrack);
-          setGenreError({ code: 'playback', retryable: true });
-        }
+      const result = await select(first, 'genre', { offlineOnly });
+      if (!valid()) return false;
+      if (result?.error) {
+        setCurrentTrack(previousTrack);
+        if (previousTrack) void loadAndPlay(previousTrack);
+        setGenreError({ code: 'playback', retryable: true });
         return false;
       }
       genrePassRef.current = parentPass;
@@ -1731,7 +1753,7 @@ export default function usePlayerController({ setTracks }) {
         setIsLoading(false);
       }
     }
-  }, [requestGenreBatch, loadAndPlay, setCurrentTrack, setHistory, setUpNextQueue, setGenreContinuation, setGenreError]);
+  }, [requestGenreBatch, queueTransition, loadAndPlay, setCurrentTrack, setHistory, setUpNextQueue, setGenreContinuation, setGenreError]);
 
   const manualTrackIds = useCallback(tracks => new Set(tracks
     .filter(track => !recommendationsRef.current.has(queueKey(track)))
@@ -1775,8 +1797,9 @@ export default function usePlayerController({ setTracks }) {
   }, [retryAt, manualTrackIds, commitLocalQueue, saveCurrentWave]);
 
   const advanceLocalWave = useCallback(async ({
-    session, valid, current, future = [], previous, exclude = [], restart = false, readyReserve, startingRequest,
+    session, transition, current, future = [], previous, exclude = [], restart = false, readyReserve, startingRequest,
   }) => {
+    const { valid } = transition;
     // A queue built from verified downloads can advance without ranking the
     // library again on each skip. Refill before the last two tracks run out.
     const prepared = preparedQueueRef.current;
@@ -1795,12 +1818,9 @@ export default function usePlayerController({ setTracks }) {
       // Rebuild the canonical cover path even for a formerly online queue.
       const next = normalizeTrackDto({ ...track, coverArt: null });
       if (!next) continue;
-      const result = await tryWaveTrack(next, { offlineOnly: true, startingRequest, opening: restart });
-      if (!valid({ allowIntentChange: true }) || result?.superseded) return false;
-      if (result?.error) {
-        if (!valid()) return false;
-        continue;
-      }
+      const result = await tryWaveTrack(transition, next, { offlineOnly: true, startingRequest, opening: restart });
+      if (!valid()) return false;
+      if (result?.error) continue;
       if (restart) beginWaveSession(session);
       awaitingRecommendationsRef.current = true;
       const mode = reserveIds.has(trackId) ? 'reserve' : 'library';
@@ -1826,16 +1846,16 @@ export default function usePlayerController({ setTracks }) {
   useEffect(() => {
     const episode = playbackEpisodeRef.current;
     if (!startingWaveId || episode?.requestId !== startingWaveId || episode.context !== 'wave' ||
-        !episode.session || !episode.recommended || confirmedStartRef.current.has(startingWaveId)) return;
+        !episode.session || !episode.recommended || confirmedRequestIdRef.current === startingWaveId) return;
     const session = episode.session;
-    const transition = transitionEpochRef.current;
+    const command = transitionEpochRef.current;
     const timer = setTimeout(async () => {
       const pending = () => {
-        defaultPlaybackCoordinator.syncPendingPause?.();
+        defaultPlaybackCoordinator.syncPendingIntent?.();
         const state = defaultPlaybackCoordinator.getState().current;
         return mountedRef.current && isOfflineSessionCurrent(session) &&
-          currentRequestIdRef.current === startingWaveId && transitionEpochRef.current === transition &&
-          !confirmedStartRef.current.has(startingWaveId) && intentRef.current === 'play' &&
+          currentRequestIdRef.current === startingWaveId && transitionEpochRef.current === command &&
+          confirmedRequestIdRef.current !== startingWaveId && state?.intent === 'play' &&
           state?.requestId === startingWaveId && state.source === 'remote' && state.status === 'starting';
       };
       if (!pending() || (!episode.waveOpening && !durableWaveRef.current)) return;
@@ -1852,13 +1872,11 @@ export default function usePlayerController({ setTracks }) {
       if (!ready?.tracks.length || !pending() || epoch !== queueEpochRef.current) return;
       // Supersede the stalled selection just as a manual skip would.
       const nextEpoch = ++queueEpochRef.current;
-      const valid = ({ allowIntentChange = false } = {}) => mountedRef.current &&
-        nextEpoch === queueEpochRef.current && isOfflineSessionCurrent(session) &&
-        (allowIntentChange || transitionEpochRef.current === transition);
+      const transition = queueTransition(session);
       isAdvancingRef.current = true;
       deferWave();
       try {
-        await advanceLocalWave({ session, valid, current, previous, future, restart: opening, readyReserve: ready });
+        await advanceLocalWave({ session, transition, current, previous, future, restart: opening, readyReserve: ready });
       } finally {
         if (nextEpoch === queueEpochRef.current) {
           isAdvancingRef.current = false;
@@ -1868,7 +1886,7 @@ export default function usePlayerController({ setTracks }) {
       }
     }, WAVE_MEDIA_DELAY_MS);
     return () => clearTimeout(timer);
-  }, [startingWaveId, advanceLocalWave, deferWave, refreshFutureWave, waveSearch]);
+  }, [startingWaveId, advanceLocalWave, queueTransition, deferWave, refreshFutureWave, waveSearch]);
 
   const fetchNextTrack = useCallback(
     async ({ finished = false, forceLocal = false, retryGenre = false } = {}) => {
@@ -1885,13 +1903,11 @@ export default function usePlayerController({ setTracks }) {
       }
       isAdvancingRef.current = true;
       const epoch = queueEpochRef.current;
-      const transition = transitionEpochRef.current;
       const session = getOfflineSession();
-      const valid = ({ allowIntentChange = false } = {}) => epoch === queueEpochRef.current &&
-        (allowIntentChange || transition === transitionEpochRef.current) &&
-        (!session || isOfflineSessionCurrent(session));
+      const transition = queueTransition(session);
+      const { valid } = transition;
       const advanceLocal = (exclude = []) => advanceLocalWave({
-        session, valid, current: currentTrack, future: queueRef.current, previous: history, exclude,
+        session, transition, current: currentTrack, future: queueRef.current, previous: history, exclude,
       });
 
       try {
@@ -1915,15 +1931,8 @@ export default function usePlayerController({ setTracks }) {
         // A network to offline transition can leave an online page in the
         // queue. Keep only occurrences whose files still belong to this user.
         if (genrePassRef.current && session && getCurrentNetworkPolicy()?.isConnected === false && upNextQueue.length) {
-          const availability = await Promise.all(upNextQueue.map(async track => {
-            try {
-              return { track, available: Boolean(await readMediaKey(session, getTrackId(track))) };
-            } catch {
-              return { track, available: false };
-            }
-          }));
+          candidates = await playableOfflineEntries(upNextQueue, session);
           if (!valid()) return;
-          candidates = availability.filter(row => row.available).map(row => row.track);
           if (candidates.length !== upNextQueue.length) {
             const before = new Set(upNextQueue.map(queueKey));
             const after = new Set(candidates.map(queueKey));
@@ -2061,13 +2070,8 @@ export default function usePlayerController({ setTracks }) {
             excludeIds: history.map(getTrackId).filter((id) => id !== null),
             queuedIds: [],
           });
-          if (
-            epoch !== queueEpochRef.current ||
-            transition !== transitionEpochRef.current
-          )
-            return;
+          if (!valid()) return;
           isWaveSessionRef.current = true;
-          if (durableWaveRef.current && !valid()) return;
         }
 
         const nextTrack = candidates[0];
@@ -2086,7 +2090,7 @@ export default function usePlayerController({ setTracks }) {
           if (durableWaveRef.current) setWaveMode('online');
           const genreOfflineOnly = Boolean(genrePassRef.current && session &&
             getCurrentNetworkPolicy()?.isConnected === false);
-          const playPromise = loadAndPlay(nextTrack, undefined, { offlineOnly: genreOfflineOnly });
+          const playPromise = transition.select(nextTrack, undefined, { offlineOnly: genreOfflineOnly });
 
           if (
             isWaveSessionRef.current &&
@@ -2104,16 +2108,15 @@ export default function usePlayerController({ setTracks }) {
           }
 
           const result = await playPromise;
-          if (valid() && !result?.superseded) {
-            if (result?.error && genrePassRef.current) {
-              setGenreError({ code: 'playback', retryable: true });
-            } else if (pendingGenrePassRef.current) {
-              genrePassRef.current = pendingGenrePassRef.current;
-              pendingGenrePassRef.current = null;
-              setGenreError(null);
-            }
+          if (!valid()) return;
+          if (result?.error && genrePassRef.current) {
+            setGenreError({ code: 'playback', retryable: true });
+          } else if (pendingGenrePassRef.current) {
+            genrePassRef.current = pendingGenrePassRef.current;
+            pendingGenrePassRef.current = null;
+            setGenreError(null);
           }
-          if (durableWaveRef.current && valid() && !result?.superseded && result?.error) {
+          if (durableWaveRef.current && result?.error) {
             deferWave();
             awaitingRecommendationsRef.current = true;
             await advanceLocal([nextTrack]);
@@ -2133,7 +2136,7 @@ export default function usePlayerController({ setTracks }) {
         }
       }
     },
-    [player, loadAndPlay, fetchQueue, refreshFutureWave, setHistory, setCurrentTrack, setUpNextQueue, commitPreparedQueue, advanceLocalWave, canRequestWave, setWaveMode, deferWave],
+    [player, loadAndPlay, queueTransition, fetchQueue, refreshFutureWave, setHistory, setCurrentTrack, setUpNextQueue, commitPreparedQueue, advanceLocalWave, canRequestWave, setWaveMode, deferWave],
   );
 
   const fetchNextTrackRef = useRef(fetchNextTrack);
@@ -2223,8 +2226,10 @@ export default function usePlayerController({ setTracks }) {
       intentRef.current = result.intent || intentRef.current;
       if (Number.isFinite(event.currentTime))
         currentTimeRef.current = event.currentTime;
-      if (result.didStart && !confirmedStartRef.current.has(requestId)) {
-        confirmedStartRef.current.add(requestId);
+      // Each selection has a fresh ID. Retries reuse it, and only the active
+      // selection can pass both the coordinator and the post-callback check.
+      if (result.didStart && result.requestId === requestId && confirmedRequestIdRef.current !== requestId) {
+        confirmedRequestIdRef.current = requestId;
         const trackId = getTrackId(currentTrackRef.current);
         if (trackId !== null)
           recordPlayStart(trackId, { retry: 1 }).catch(() => {});
@@ -2326,14 +2331,12 @@ export default function usePlayerController({ setTracks }) {
       const session = getOfflineSession();
       if (getTrackId(restoredTrack) !== null && session) {
         if (durableWaveRef.current && (!canRequestWave() || awaitingRecommendationsRef.current)) {
-          const epoch = queueEpochRef.current;
-          const valid = () => mountedRef.current && epoch === queueEpochRef.current &&
-            isOfflineSessionCurrent(session);
+          const transition = queueTransition(session);
           return readMediaKey(session, getTrackId(restoredTrack)).then((key) => {
-            if (!valid()) return;
+            if (!transition.valid()) return;
             if (key) return loadAndPlay(restoredTrack, 'wave', { offlineOnly: true });
             return advanceLocalWave({
-              session, valid, current: restoredTrack, future: queueRef.current, previous: historyRef.current,
+              session, transition, current: restoredTrack, future: queueRef.current, previous: historyRef.current,
             });
           });
         }
@@ -2362,7 +2365,7 @@ export default function usePlayerController({ setTracks }) {
       type,
       requestId: currentRequestIdRef.current,
     });
-  }, [player, invalidateQueueRequest, loadAndPlay, advanceLocalWave, canRequestWave, retryCurrent]);
+  }, [player, invalidateQueueRequest, loadAndPlay, queueTransition, advanceLocalWave, canRequestWave, retryCurrent]);
 
   const retryPreload = useCallback(() => {
     if (retryPreloadRef.current) return retryPreloadRef.current;
@@ -2737,13 +2740,11 @@ export default function usePlayerController({ setTracks }) {
     setGenreContinuation(null);
     const epoch = ++queueEpochRef.current;
     queueRequestRef.current?.controller.abort();
-    const transition = transitionEpochRef.current;
     const session = getOfflineSession();
     const previous = historyRef.current;
     const formerTrack = currentTrackRef.current;
-    const valid = ({ allowIntentChange = false } = {}) => mountedRef.current &&
-      epoch === queueEpochRef.current && (allowIntentChange || transition === transitionEpochRef.current) &&
-      (!session || isOfflineSessionCurrent(session));
+    const transition = queueTransition(session);
+    const { valid } = transition;
     isAdvancingRef.current = true;
     setIsLoading(true);
     try {
@@ -2768,7 +2769,7 @@ export default function usePlayerController({ setTracks }) {
       );
       if (preferLocal) {
         const started = await advanceLocalWave({
-          session, valid, current: formerTrack, previous: played, restart: true,
+          session, transition, current: formerTrack, previous: played, restart: true,
         });
         if (started && canRequestWave()) refreshWaveAfterAdvanceRef.current ||= 'resume';
         if (started || !valid() || !canRequestWave({ ignoreBackoff: true })) return;
@@ -2803,9 +2804,9 @@ export default function usePlayerController({ setTracks }) {
           if (!valid()) return;
           if (readyReserve) {
             const started = await advanceLocalWave({
-              session, valid, current: formerTrack, previous: played, restart: true, readyReserve, startingRequest: request,
+              session, transition, current: formerTrack, previous: played, restart: true, readyReserve, startingRequest: request,
             });
-            if (started && valid({ allowIntentChange: true })) {
+            if (started && valid()) {
               waveRetryAtRef.current = 0;
               void fetchQueue(getTrackId(currentTrackRef.current), {}, {
                 replaceRecommendations: true, startingRequest: request, action: 'after_reserve',
@@ -2827,8 +2828,8 @@ export default function usePlayerController({ setTracks }) {
             track && !dislikeIdsRef.current.has(String(getTrackId(track)))));
           const [first, ...future] = candidates;
           if (first) {
-            const result = await tryWaveTrack(first, { opening: true, openingHistory: played });
-            if (!valid({ allowIntentChange: true }) || result?.superseded) return;
+            const result = await tryWaveTrack(transition, first, { opening: true, openingHistory: played });
+            if (!valid()) return;
             if (!result?.error) {
               beginWaveSession(session);
               waveRetryAtRef.current = 0;
@@ -2841,7 +2842,6 @@ export default function usePlayerController({ setTracks }) {
               saveCurrentWave(true);
               return;
             }
-            if (!valid()) return;
             failedTrack = first;
           }
         }
@@ -2849,7 +2849,7 @@ export default function usePlayerController({ setTracks }) {
       }
       if (session) {
         const started = await advanceLocalWave({
-          session, valid, current: formerTrack, previous: played, restart: true,
+          session, transition, current: formerTrack, previous: played, restart: true,
           exclude: failedTrack ? [failedTrack] : [],
         });
         if (started && canRequestWave()) refreshWaveAfterAdvanceRef.current ||= 'resume';
@@ -2865,7 +2865,7 @@ export default function usePlayerController({ setTracks }) {
         if (refreshWaveAfterAdvanceRef.current) refreshFutureWave(refreshWaveAfterAdvanceRef.current);
       }
     }
-  }, [advanceLocalWave, beginWaveSession, canRequestWave, deferWave, fetchQueue, tryWaveTrack, refreshFutureWave, saveCurrentWave, setCurrentTrack, setHistory, setUpNextQueue, setWaveMode]);
+  }, [advanceLocalWave, queueTransition, beginWaveSession, canRequestWave, deferWave, fetchQueue, tryWaveTrack, refreshFutureWave, saveCurrentWave, setCurrentTrack, setHistory, setUpNextQueue, setWaveMode]);
 
   const dismissPlayer = useCallback(async () => {
     waveSearch.reset();

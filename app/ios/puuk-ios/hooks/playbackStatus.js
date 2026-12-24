@@ -6,6 +6,16 @@ const noopSubscribe = () => () => {};
 const emptySnapshot = () => EMPTY;
 const identity = (position) => position;
 
+// Check both directions so removed status fields are observed as well. Most
+// events only move the clock and do not need a union of keys on each tick.
+function hasTransportChange(from, to) {
+  for (const key in from) {
+    if (key !== 'currentTime' && key !== 'currentOffsetFromLive' &&
+        Object.hasOwn(from, key) && !Object.is(from[key], to[key])) return true;
+  }
+  return false;
+}
+
 // One native subscription per player. React's transport consumers observe
 // semantic changes; progress consumers observe exact audio
 // positions. Snapshots stay cached between notifications (useSyncExternalStore).
@@ -22,9 +32,7 @@ function getStore(player) {
   const receive = (event) => {
     const previous = latest;
     latest = event;
-    const keys = new Set([...Object.keys(previous), ...Object.keys(event)]);
-    const stateChanged = [...keys].some(key => key !== 'currentTime' && key !== 'currentOffsetFromLive' &&
-        !Object.is(previous[key], event[key]));
+    const stateChanged = hasTransportChange(previous, event) || hasTransportChange(event, previous);
     const positionChanged = position.currentTime !== (event.currentTime || 0) ||
       position.duration !== (event.duration || 0);
     if (stateChanged) state = event;

@@ -6,6 +6,7 @@
 
 import { File } from 'expo-file-system';
 import { authFetch, SERVER_URL, getSavedUser, addAuthListener } from './api';
+import { clearFavoritesResponse, fetchFavorites } from './conditionalJson';
 import { getTrackId, normalizeTrack } from '../domain/trackAdapter';
 import { migrateDocumentCache } from '../storage/cacheDirectory';
 
@@ -134,6 +135,7 @@ export const getCacheFile = (cacheKey) => {
 };
 
 export const resetMemoryCache = () => {
+  clearFavoritesResponse();
   for (const controller of Array.from(inFlightAbortControllers.values())) {
     try {
       controller.abort();
@@ -352,6 +354,7 @@ export const setCachedCatalog = async (key, data, options = {}) => {
 export const removeCachedCatalog = async (key, options = {}) => {
   const serverUrl = normalizeServerUrl(options.serverUrl || SERVER_URL || '');
   let userId = options.userId;
+  if (key === 'favorites') clearFavoritesResponse({ serverUrl, userId });
   if (userId === undefined) {
     const saved = await getSavedUser().catch(() => null);
     userId = saved?.id ?? null;
@@ -389,6 +392,7 @@ export const removeCachedCatalog = async (key, options = {}) => {
  */
 export const clearCatalogCache = async (options = {}) => {
   const targetUserId = options.userId;
+  clearFavoritesResponse({ userId: targetUserId });
 
   if (targetUserId !== undefined && targetUserId !== null) {
     const userStr = String(targetUserId).trim();
@@ -475,6 +479,7 @@ export const clearCatalogCache = async (options = {}) => {
 
 // Invalidate one server/account namespace, including in-flight writes.
 export function clearProfileCatalog({ serverUrl, userId }) {
+  clearFavoritesResponse({ serverUrl: normalizeServerUrl(serverUrl), userId });
   const prefix = getCacheKey('', serverUrl, userId);
   namespaceGenerations.set(prefix, (namespaceGenerations.get(prefix) || 0) + 1);
   for (const [key, controller] of inFlightAbortControllers) {
@@ -723,17 +728,19 @@ export const fetchCatalogWithCache = async (endpoint, options = {}) => {
       if (typeof options.onNetworkStart === 'function') {
         options.onNetworkStart();
       }
-      const response = await authFetch(endpoint, {
-        signal: internalAbortController.signal,
-      });
-
-      if (!response.ok) {
-        const error = new Error(`HTTP ${response.status}`);
-        error.status = response.status;
-        throw error;
+      const request = { signal: internalAbortController.signal };
+      let raw;
+      if (endpoint === '/api/favorites' && key === 'favorites' && userId != null) {
+        raw = await fetchFavorites({ origin: serverUrl, userId }, request);
+      } else {
+        const response = await authFetch(endpoint, request);
+        if (!response.ok) {
+          const error = new Error(`HTTP ${response.status}`);
+          error.status = response.status;
+          throw error;
+        }
+        raw = await response.json();
       }
-
-      const raw = await response.json();
       if (typeof options.validate === 'function' && !options.validate(raw)) {
         throw new Error('Validation failed for response data');
       }

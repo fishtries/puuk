@@ -4,11 +4,11 @@
  * to the expo-audio player instance (0.0 to 1.0 volume range in AVPlayer).
  */
 
-export const MIN_NORMALIZATION_GAIN_DB = -12.0;
+export const MIN_NORMALIZATION_GAIN_DB = -18.0;
 export const MAX_NORMALIZATION_GAIN_DB = 12.0;
 
 /**
- * Clamps dB gain to safe range [-12 dB, +12 dB].
+ * Clamps dB gain to safe range [-18 dB, +12 dB].
  * @param {number} gainDb
  * @returns {number}
  */

@@ -29,7 +29,8 @@ function readExperiment() {
 export const experiment = readExperiment();
 export const selectExperiment = mode => storage().setItemAsync(experimentKey, mode);
 
-const origin = tracingTabs ? performance.now() : 0;
+const traceTime = () => globalThis.performance?.now?.() ?? Date.now();
+const origin = tracingTabs ? traceTime() : 0;
 const events = [];
 const observers = [];
 const captureMs = 90000;
@@ -42,27 +43,28 @@ function add(name, when, detail) {
 }
 
 export function markTabTrace(name, detail) {
-  if (tracingTabs) add(name, performance.now(), detail);
+  if (tracingTabs) add(name, traceTime(), detail);
 }
 
 // Call around synchronous work only. Waiting for I/O is not time spent blocking JS.
 export function measureTabTraceSync(operation, work) {
   if (!tracingTabs) return work();
-  const start = performance.now();
+  const start = traceTime();
   if (start - origin > captureMs) return work();
   try {
     return work();
   } finally {
-    const durationMs = Math.round(performance.now() - start);
+    const durationMs = Math.round(traceTime() - start);
     if (durationMs >= 20) add('sync-work', start, { operation, durationMs });
   }
 }
 
 export function recordTabTouch(phase, event) {
-  const now = performance.now();
+  if (!tracingTabs) return;
+  const now = traceTime();
   // On Fabric/iOS UITouch.timestamp and performance.now() use the same uptime clock.
   const native = event.nativeEvent.timestamp;
-  const deliveryMs = Number.isFinite(native) && native > 0 && native <= now
+  const deliveryMs = globalThis.performance?.now && Number.isFinite(native) && native > 0 && native <= now
     ? Math.round(now - native) : null;
   add('tab-touch-' + phase, now, { deliveryMs });
 }
@@ -90,9 +92,9 @@ export function startTabTrace() {
     } catch { markTabTrace('unavailable-' + type); }
   }
   // A delayed timer also catches long microtask chains between RN scheduler tasks.
-  let last = performance.now();
+  let last = traceTime();
   const heartbeat = setInterval(() => {
-    const now = performance.now();
+    const now = traceTime();
     const lateMs = Math.round(now - last - 100);
     if (lateMs >= 50) add('js-timer-late', now, { lateMs });
     last = now;

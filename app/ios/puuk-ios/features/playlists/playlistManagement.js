@@ -1,6 +1,7 @@
 import { Alert } from 'react-native';
 import { authFetch, SERVER_URL } from '../../shared/api/api';
 import { removeCachedCatalog } from '../../shared/api/apiCache';
+import { removePinnedCollection } from '../library/pinnedCollections';
 
 export const playlistManagementActions = [
   { id: 'edit', label: 'editPlaylist', image: 'pencil' },
@@ -36,6 +37,10 @@ export function confirmDeletePlaylist(playlist, { translate, userId, onDeleted }
             const response = await authFetch(playlistPath(playlist.id), { method: 'DELETE' });
             if (!response.ok) throw new Error('HTTP ' + response.status);
             await invalidatePlaylistCatalog(userId);
+            await removePinnedCollection(
+              { serverUrl: SERVER_URL, userId },
+              `playlist-${playlist.id}`,
+            ).catch(() => {});
             onDeleted();
           } catch {
             Alert.alert(translate('error'), translate('deletePlaylistFailed'));

@@ -1,11 +1,12 @@
 import React from 'react';
 import TestRenderer, { act } from 'react-test-renderer';
-import { FlatList, Keyboard, TextInput, TouchableOpacity, Text } from 'react-native';
+import { AccessibilityInfo, AppState, Dimensions, FlatList, Keyboard, ScrollView, TextInput, TouchableOpacity, Text } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import ArtistPreviewMenu from '../../../shared/components/ArtistPreviewMenu';
 import TabContentPlaceholder from '../../../shared/components/TabContentPlaceholder';
 import SearchScreen from '../SearchScreen';
 import SearchTracksScreen from '../SearchTracksScreen';
+import { GenreWaveCapsule } from '../GenreMixScreens';
 import { SearchHistoryProvider, useSearchHistory } from '../useSearchHistory';
 import * as Storage from '../historyStorage';
 import { authFetch, getAuthSessionGeneration } from '../../../shared/api/api';
@@ -70,6 +71,69 @@ describe('SearchScreen - Stage 8 Slice 4 track normalization & identity', () => 
 
   afterEach(() => {
     jest.useRealTimers();
+  });
+
+  test('only portraits crossing the viewport change on scroll, including after search and rotation', async () => {
+    const previousState = AppState.currentState;
+    const window = Dimensions.get('window');
+    const motion = jest.spyOn(AccessibilityInfo, 'isReduceMotionEnabled').mockResolvedValue(false);
+    const families = ['First', 'Second'].map((name_en, i) => ({ id: name_en, name_en, track_count: 2 - i }));
+    const commits = jest.fn();
+    let tree;
+    try {
+      AppState.currentState = 'active';
+      Dimensions.set({ window: { ...window, width: 390, height: 600 } });
+      await act(async () => {
+        tree = TestRenderer.create(
+          <React.Profiler id="search" onRender={commits}>
+            <SearchScreen navigation={mockNavigation} genreCatalog={{ families }} />
+          </React.Profiler>,
+        );
+      });
+      const scrollView = () => tree.root.findByType(ScrollView).props;
+      const scroll = y => act(() => scrollView().onScroll({ nativeEvent: { contentOffset: { y } } }));
+      const layout = (y, height) => ({ nativeEvent: { layout: { y, height } } });
+      const grid = () => tree.root.findByProps({ testID: 'genre-family-grid' });
+      const measure = () => act(() => {
+        grid().props.onLayout(layout(20, 800));
+        tree.root.findByProps({ accessibilityLabel: 'First' }).props.onLayout(layout(0, 80));
+        tree.root.findByProps({ accessibilityLabel: 'Second' }).props.onLayout(layout(680, 80));
+      });
+      const active = () => tree.root.findAllByType(GenreWaveCapsule)
+        .filter(node => node.props.isActive).map(node => node.props.item.id);
+      expect(scrollView().scrollEventThrottle).toBe(100);
+      measure();
+      expect(active()).toEqual(['First']);
+      commits.mockClear();
+      scroll(-0.25);
+      scroll(99.75);
+      expect(commits).not.toHaveBeenCalled();
+      scroll(100);
+      expect(active()).toEqual([]);
+      scroll(100.25);
+      expect(active()).toEqual(['Second']);
+      const input = tree.root.findByType(TextInput);
+      act(() => input.props.onFocus());
+      commits.mockClear();
+      scroll(0);
+      expect(commits).not.toHaveBeenCalled();
+      act(() => input.props.onChangeText('test'));
+      commits.mockClear();
+      scroll(130);
+      expect(commits).not.toHaveBeenCalled();
+      await act(async () => { tree.root.findByProps({ accessibilityLabel: 'Cancel' }).props.onPress(); });
+      measure();
+      expect(active()).toEqual(['Second']);
+      act(() => Dimensions.set({ window: { ...window, width: 640, height: 570 } }));
+      expect(active()).toEqual([]);
+      act(() => grid().props.onLayout(layout(19.75, 800)));
+      expect(active()).toEqual(['Second']);
+    } finally {
+      act(() => tree?.unmount());
+      AppState.currentState = previousState;
+      Dimensions.set({ window });
+      motion.mockRestore();
+    }
   });
 
   test('switching accounts hides the previous history during restore and ignores stale edits', async () => {
@@ -414,6 +478,37 @@ describe('SearchScreen - Stage 8 Slice 4 track normalization & identity', () => 
       );
     } finally {
       act(() => renderer.unmount());
+    }
+  });
+
+  test('track rows keep their keys and call the latest player after a history update', async () => {
+    const tracks = [{ track_id: 0, title: 'Zero', artist: 'A' }, { id: 'one', title: 'One', artist: 'A' }];
+    authFetch.mockResolvedValueOnce({ ok: true, json: async () => ({ tracks, next_offset: null }) });
+    const initial = jest.fn();
+    const latest = jest.fn();
+    const screen = play => (
+      <SearchHistoryProvider userId={1} serverUrl="https://puuk.app">
+        <SearchTracksScreen route={{ params: { query: 'A' } }} currentTrack={{ id: 'one' }} isPlaying onPlayTrack={play} />
+      </SearchHistoryProvider>
+    );
+    let tree;
+    await act(async () => { tree = TestRenderer.create(screen(initial)); });
+    try {
+      const list = () => tree.root.findByType(FlatList).props;
+      const before = list();
+      expect(before.data.map(before.keyExtractor)).toEqual(['0', 'one']);
+      await act(async () => { tree.update(screen(latest)); });
+      const button = tree.root.findAllByType(TouchableOpacity)
+        .find(node => node.props.accessibilityLabel === 'Play Zero by A');
+      await act(async () => { button.props.onPress(); });
+      expect(initial).not.toHaveBeenCalled();
+      expect(latest).toHaveBeenCalledWith(before.data[0], { source: 'search' });
+      expect(JSON.parse(Storage.setItemAsync.mock.calls.at(-1)[1]).queries).toEqual(['A']);
+      expect(list().data).toBe(before.data);
+      expect(list().keyExtractor).toBe(before.keyExtractor);
+      expect(list().renderItem).toBe(before.renderItem);
+    } finally {
+      act(() => tree.unmount());
     }
   });
 

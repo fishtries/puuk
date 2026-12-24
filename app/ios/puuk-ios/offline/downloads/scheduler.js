@@ -34,10 +34,11 @@ export function createDownloadScheduler({
   index, transport, resolveTicket, getNetworkPolicy, onState = () => {},
   onTransferSnapshot = () => {}, orderJobs = async (_session, jobs) => jobs,
   promoteCache,
-  now = Date.now, ticketNow = () => performance.now(), parallelism = 2,
+  now = Date.now, ticketNow = () => globalThis.performance.now(), parallelism = 2,
 }) {
   const jobs = new Map();
   const attached = new Set();
+  let trackSnapshot;
   let timer;
   let dirty = false;
   let running;
@@ -53,6 +54,23 @@ export function createDownloadScheduler({
   const networkAllows = policy => policy?.connected === true &&
     (policy.allowCellular === true || policy.type === 'WIFI');
   const compatible = transfer => getNetworkPolicy()?.allowCellular === true || !transfer.allowCellular;
+
+  // Keep the decoded display data only for this session's last successful read.
+  // The same job can be requeued with different metadata, even for the same ID.
+  async function readJobs(session) {
+    const previous = trackSnapshot?.session === session ? trackSnapshot.tracks : null;
+    const next = new Map();
+    const saved = await index.listDownloadJobs(session, {
+      parseScheduledTrack(json) {
+        const track = previous?.has(json) ? previous.get(json) : JSON.parse(json);
+        next.set(json, track);
+        return track;
+      },
+    });
+    if (!current(session)) return [];
+    trackSnapshot = { session, tracks: next };
+    return saved;
+  }
 
   function register(session, job) {
     const existing = jobs.get(job.jobId);
@@ -171,7 +189,7 @@ export function createDownloadScheduler({
   }
 
   async function run(session) {
-    const saved = await index.listDownloadJobs(session);
+    const saved = await readJobs(session);
     if (!current(session)) return;
     const known = new Set(saved.map(job => job.jobId));
     for (const jobId of jobs.keys()) if (!known.has(jobId)) jobs.delete(jobId);
@@ -291,7 +309,9 @@ export function createDownloadScheduler({
     const busy = new Set(tasks.map(task => task.jobId));
     if (saved.some(job => job.operationId && !busy.has(job.jobId) && !isIdle(job))) {
       // The index can finish its own journaled publication during reconciliation.
-      for (const entry of await index.listDownloadJobs(session)) {
+      const reconciled = await readJobs(session);
+      if (!current(session)) return;
+      for (const entry of reconciled) {
         if (entry.state === 'ready' && !busy.has(entry.jobId)) register(session, entry);
       }
     }
@@ -420,19 +440,21 @@ export function createDownloadScheduler({
       return mutate(async () => {
         const session = index.getOfflineSession();
         if (!current(session)) return;
-        for (const job of await index.listDownloadJobs(session)) {
+        for (const job of await readJobs(session)) {
           if (job.state === 'space') await update(session, register(session, job), 'queued');
         }
       });
     },
     wake,
     sessionChanged() {
+      trackSnapshot = undefined;
       activeController?.abort();
       clearOrphans = !index.getOfflineSession();
       return wake();
     },
     stop() {
       stopped = true;
+      trackSnapshot = undefined;
       activeController?.abort();
       clearTimeout(timer);
       subscription?.remove();

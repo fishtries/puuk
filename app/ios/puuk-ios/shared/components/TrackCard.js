@@ -2,6 +2,7 @@ import React, { createContext, useCallback, useContext, useRef, useState } from 
 import { StyleSheet, Text, TouchableOpacity, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { MenuView } from '@react-native-menu/menu';
+import { useCommittedCallback } from '../../hooks/useCommittedCallback';
 import TrackRowMenu, {
   hasNativeTrackMenu,
   TrackMenuContext,
@@ -19,6 +20,54 @@ export const TrackSwipeEdgesContext = createContext(false);
 
 export default React.memo(function TrackCard({
   track,
+  current,
+  playing,
+  liked,
+  onFavorite,
+  showFavoriteButton = true,
+  upcoming = false,
+  accentColor,
+  onPress,
+  onPressEllipsis,
+  ...rowProps
+}) {
+  const player = useContext(TrackCardContext);
+  const activeTrack = player?.currentTrack;
+  const sameEntry =
+    track.playlist_entry_id == null ||
+    activeTrack?.playlist_entry_id == null ||
+    track.playlist_entry_id === activeTrack.playlist_entry_id;
+  const selected = !upcoming && (current ?? (sameEntry && areTrackIdsEqual(track, activeTrack)));
+  const isPlaying = selected && (playing ?? player?.isPlaying);
+  const isLiked = player?.getLiked?.(track, liked) ?? liked ?? !!track.is_liked;
+  const favorite = useCommittedCallback(player?.toggleLike ?? onFavorite);
+  const openMenu = useCommittedCallback(onPressEllipsis);
+  const play = useCommittedCallback(() => {
+    if (selected && player?.togglePlayPause) player.togglePlayPause();
+    else onPress?.(track);
+  });
+  const showHeart = !upcoming && showFavoriteButton && isLiked && favorite;
+  const accent = isPlaying || showHeart ? accentColor ?? player?.accentColor ?? '#FFDAB9' : undefined;
+
+  return (
+    <TrackCardRow
+      {...rowProps}
+      track={track}
+      upcoming={upcoming}
+      selected={selected}
+      isPlaying={isPlaying}
+      isLiked={upcoming ? undefined : isLiked}
+      showHeart={showHeart}
+      accent={accent}
+      favorite={favorite}
+      onPress={play}
+      onPressEllipsis={openMenu}
+    />
+  );
+});
+
+const TrackCardRow = React.memo(function TrackCardRow({
+  track,
   coverSource,
   onPress,
   onPressEllipsis,
@@ -33,20 +82,19 @@ export default React.memo(function TrackCard({
   swipeRemove,
   swipeEnabled = true,
   disabled = false,
-  upcoming = false,
-  current,
-  playing,
-  liked,
-  onFavorite,
-  showFavoriteButton = true,
-  accentColor,
+  upcoming,
+  selected,
+  isPlaying,
+  isLiked,
+  showHeart,
+  favorite,
+  accent,
   testID,
   playTestID,
   menuTestID,
   accessibilityLabel,
   menuLabel,
 }) {
-  const player = useContext(TrackCardContext);
   const menus = useContext(TrackMenuContext);
   const swipeFromEdges = useContext(TrackSwipeEdgesContext);
   const translate = useTranslation();
@@ -54,15 +102,6 @@ export default React.memo(function TrackCard({
   const [menuVisible, setMenuVisible] = useState(false);
   const title = musicLabel(track.title, translate) || translate('unknownTrack');
   const artist = musicLabel(track.artist, translate) || translate('unknownArtist');
-  const activeTrack = player?.currentTrack;
-  const sameEntry =
-    track.playlist_entry_id == null ||
-    activeTrack?.playlist_entry_id == null ||
-    track.playlist_entry_id === activeTrack.playlist_entry_id;
-  const selected = !upcoming && (current ?? (sameEntry && areTrackIdsEqual(track, activeTrack)));
-  const isPlaying = selected && (playing ?? player?.isPlaying);
-  const isLiked = player?.getLiked?.(track, liked) ?? liked ?? !!track.is_liked;
-  const favorite = player?.toggleLike ?? onFavorite;
   const menu = onPressEllipsis ?? menus?.onOpenFallback;
   const trackMenu = useTrackMenu(track, {
     ...menuProps,
@@ -74,11 +113,9 @@ export default React.memo(function TrackCard({
     ({ nativeEvent: { event } }) => trackMenu.selectAction(event),
     [trackMenu.selectAction],
   );
-  const accent = accentColor ?? player?.accentColor ?? '#FFDAB9';
   const play = () => {
     if (swipeRef.current?.close()) return;
-    if (selected && player?.togglePlayPause) player.togglePlayPause();
-    else onPress?.(track);
+    onPress();
   };
   const playLabel = accessibilityLabel ?? translate('playItemBy', { title, artist });
   const buttonProps = {
@@ -137,7 +174,7 @@ export default React.memo(function TrackCard({
       )}
       {detail ? <Text style={styles.detail}>{detail}</Text> : null}
       {accessory}
-      {!upcoming && showFavoriteButton && isLiked && favorite && (
+      {showHeart && (
         <TouchableOpacity
           style={styles.control}
           accessibilityRole="button"

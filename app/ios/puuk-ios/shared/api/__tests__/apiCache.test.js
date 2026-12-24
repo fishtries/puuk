@@ -117,6 +117,8 @@ jest.mock('../api', () => {
   return {
     SERVER_URL: 'https://web.puuk.fun',
     authFetch: jest.fn(),
+    getCachedUser: jest.fn(),
+    getAuthSessionGeneration: () => 1,
     getSavedUser: jest.fn().mockResolvedValue({ id: 10, username: 'tester' }),
   };
 });
@@ -140,15 +142,67 @@ import {
   normalizeServerUrl,
   hashString,
 } from '../apiCache';
-import { authFetch } from '../api';
+import { authFetch, getCachedUser, SERVER_URL } from '../api';
+import { fetchFavorites } from '../conditionalJson';
 import * as trackAdapter from '../../domain/trackAdapter';
 import { Paths } from 'expo-file-system';
 
 describe('utils/apiCache - Local catalog cache & SWR', () => {
   beforeEach(async () => {
     jest.clearAllMocks();
+    getCachedUser.mockReset();
     mockFs.clear();
     resetMemoryCache();
+  });
+
+  it('revalidates the original favorites through a catalog refresh and keeps tags off disk', async () => {
+    const owner = { origin: SERVER_URL, userId: 10 };
+    const key = 'favorites';
+    const path = '/api/favorites';
+    const tag = 'W/"' + 'a'.repeat(64) + '"';
+    const raw = [{ id: 'song', title: 'Original' }];
+    const profile = { serverUrl: SERVER_URL, userId: 10 };
+    const options = { ...profile, key, validate: Array.isArray };
+    const headers = { get: () => tag };
+    const full = { status: 200, ok: true, headers, text: async () => JSON.stringify(raw) };
+    const hit = { status: 304, ok: false, headers };
+    getCachedUser.mockReturnValue({ id: 10 });
+    authFetch.mockResolvedValueOnce(full).mockResolvedValueOnce(hit).mockResolvedValueOnce(hit);
+    await fetchFavorites(owner, { retry: 0 }, SERVER_URL + path);
+    const first = await fetchCatalogWithCache(path, {
+      ...options,
+      transform: tracks => {
+        tracks[0].title = 'Projection';
+        return tracks;
+      },
+    });
+    expect(first.data[0].title).toBe('Projection');
+    expect(authFetch.mock.calls[1][1].headers['If-None-Match']).toBe(tag);
+    expect((await fetchCatalogWithCache(path, options)).fromCache).toBe(true);
+    expect(authFetch).toHaveBeenCalledTimes(2);
+    const onFreshData = jest.fn();
+    const next = await fetchCatalogWithCache(path, { ...options, forceRefresh: true, onFreshData });
+    expect(next).toEqual({ data: raw, fromCache: false, isStale: false });
+    expect(onFreshData).toHaveBeenCalledWith(raw);
+    expect(authFetch.mock.calls[2][1].headers['If-None-Match']).toBe(tag);
+    const file = getCacheFile(getCacheKey(key, SERVER_URL, 10));
+    expect(JSON.parse(await file.text()).data).toEqual(raw);
+    expect(await file.text()).not.toContain('a'.repeat(64));
+    clearProfileCatalog({ ...profile, serverUrl: 'https://other.test' });
+    await clearCatalogCache({ userId: 99 });
+    await removeCachedCatalog(key, { ...profile, userId: 99 });
+    authFetch.mockResolvedValueOnce(hit);
+    expect(await fetchFavorites(owner)).toEqual(raw);
+    expect(authFetch.mock.calls.at(-1)[1].headers['If-None-Match']).toBe(tag);
+    for (const clear of [
+      () => removeCachedCatalog(key, profile), () => clearProfileCatalog(profile),
+      resetMemoryCache, () => clearCatalogCache(),
+    ]) {
+      await clear();
+      authFetch.mockResolvedValueOnce(full);
+      await fetchFavorites(owner);
+      expect(authFetch.mock.calls.at(-1)[1].headers['If-None-Match']).toBeUndefined();
+    }
   });
 
   it('deletes only one profile and prevents late reads from restoring deleted history', async () => {

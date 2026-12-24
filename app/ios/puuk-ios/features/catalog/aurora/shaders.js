@@ -35,8 +35,16 @@ void main(){
     float z=(float(i)+.5)/float(samples);
     float x=(u-.5)*(1.+.27*(z-.5))+.5+.10*(z-.5)*c;
     float deep=1.-smoothstep(.15,.83,z);
+    #ifdef AMBER_ARC
+    // Two depths of the same curtain curl around a quiet center.
+    float axis=.54+.055*s+.05*(z-.5);
+    float arc=cos(6.7*(x-axis));
+    float sweep=.40+.245*arc+.045*sin(10.*x+t);
+    float fore=.54+.185*arc+.036*sin(8.*x-t);
+    #else
     float sweep=.49-.44*(x-.35)+.070*sin(6.0*x-1.6+.95*s)+.039*sin(10.*x+1.06*c)-.067*(2.*smoothstep(.34,.66,x-.135*s)-1.);
     float fore=.665+.111*sin(5.2*x-.95+.93*c)-.032*x+.031*sin(9.*x-.93*s2);
+    #endif
     float seam=mix(fore,sweep,deep)+.020*sin(7.*z+5.*x+t)+.021*(z-.5)*s2;
     float roll=13.*x+2.45*sin(5.2*x-t+2.7*z)+2.9*z-t;
     seam+=(.018+.023*deep)*sin(roll)+.019*sin(6.7*x-2.*t+2.4*z);

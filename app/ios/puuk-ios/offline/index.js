@@ -104,34 +104,37 @@ export function displayTrack(track) {
   };
 }
 
+// SQLite may accept JSON in a BLOB and iOS may truncate TEXT at a raw NUL.
+// Check the stored value before crossing the native boundary in either reader.
+const collectionText = "typeof(tracks)='text' AND instr(tracks, char(0))=0";
+
 export function readCollection(session, { kind, collectionId }) {
   return withOfflineIndex(session, null, (db, owner) => measureTabTraceSync('collections.read-snapshot', () => {
     const row = db.getFirstSync(
-      'SELECT * FROM collection WHERE owner=? AND kind=? AND id=?',
+      `SELECT title, updated_at, CASE WHEN ${collectionText} THEN tracks END AS tracks
+       FROM collection WHERE owner=? AND kind=? AND id=?`,
       owner,
       kind,
       String(collectionId),
     );
-    return (
-      row && {
-        title: row.title,
-        tracks: JSON.parse(row.tracks),
-        updatedAt: row.updated_at,
-      }
-    );
+    if (!row) return row;
+    const tracks = JSON.parse(row.tracks);
+    if (!Array.isArray(tracks)) throw new SyntaxError('Invalid collection tracks');
+    return { title: row.title, tracks, updatedAt: row.updated_at };
   }));
 }
 
-// Refreshes need only the title and revision. Keep the old parse failure for
-// damaged snapshots without copying every valid track into JS.
+// A refresh only needs the title and revision. Validate the snapshot without
+// copying every track into JS or treating a damaged collection as missing.
 export function readCollectionHeader(session, { kind, collectionId }) {
   return withOfflineIndex(session, null, (db, owner) => {
     const row = db.getFirstSync(
-      `SELECT title, updated_at, CASE WHEN NOT json_valid(tracks) THEN tracks END AS invalidTracks
+      `SELECT title, updated_at, CASE WHEN ${collectionText} AND json_valid(tracks)
+         THEN json_type(tracks)='array' ELSE 0 END AS valid
        FROM collection WHERE owner=? AND kind=? AND id=?`,
       owner, kind, String(collectionId),
     );
-    if (row?.invalidTracks != null) JSON.parse(row.invalidTracks);
+    if (row && !row.valid) throw new SyntaxError('Invalid collection tracks');
     return row && { title: row.title, updatedAt: row.updated_at };
   });
 }
@@ -427,24 +430,31 @@ function playableRows(db, owner, batch) {
 }
 
 // Check only the displayed collection or reserve, yielding between batches on large libraries.
-export async function readPlayableIds(session, trackIds, files) {
+export async function readPlayableIds(session, trackIds, files, { queue = false } = {}) {
   if (files && (!files.current() || !isOfflineSessionCurrent(session))) return new Set();
   files?.rows.clear();
   files?.dirty.clear();
   const ids = uniqueTrackIds(trackIds);
-  return files ? readProgressIds(session, ids, files) : readSelectedIds(session, ids);
+  return files ? readProgressIds(session, ids, files) : readSelectedIds(session, ids, undefined, queue);
 }
 
 function rememberFile(files, row) {
   files?.rows.set(row.track_id, { track_id: row.track_id, path: row.path, bytes: row.bytes });
 }
 
-async function readSelectedIds(session, selected, files) {
+const queueTime = () => globalThis.performance?.now?.() ?? Date.now();
+
+async function readSelectedIds(session, selected, files, queue = false) {
   const ids = [...selected];
   const ready = new Set();
   const batchSize = 32;
+  let sliceStart = queue && ids.length > batchSize ? queueTime() : 0;
   for (let start = 0; start < ids.length; start += batchSize) {
-    if (start) await new Promise(resolve => setTimeout(resolve, 0));
+    // Let quick queue reads share a turn. Keep a hard cap if the clock stalls.
+    if (start && (!queue || start % (2 * batchSize) === 0 || queueTime() - sliceStart >= 1)) {
+      await new Promise(resolve => setTimeout(resolve, 0));
+      if (queue) sliceStart = queueTime();
+    }
     if (!isOfflineSessionCurrent(session) || (files && !files.current())) return new Set();
     const batch = ids.slice(start, start + batchSize);
     await withOfflineIndex(session, null, (db, owner) => {
@@ -914,7 +924,8 @@ export async function reconcileTransfers(
     await publishVerifiedDownload(session, completion);
   const jobs = await withOfflineIndex(session, [], (db, owner) =>
     db.getAllSync(
-      "SELECT * FROM job WHERE owner=? AND activation_id=? AND state IN ('transferring','verifying')",
+      `SELECT id, owner, operation_id, transport, schedule_state, verified FROM job
+       WHERE owner=? AND activation_id=? AND state IN ('transferring','verifying')`,
       owner,
       session.activationId,
     ),
@@ -953,7 +964,8 @@ export async function reapInactiveTransfers(session, liveOperations, { foregroun
   if (!stillCurrent()) return;
   const live = new Set(liveOperations);
   const rows = db.getAllSync(
-    "SELECT * FROM job WHERE state IN ('transferring','verifying') AND (? IS NULL OR activation_id<>? OR owner<>?)",
+    `SELECT id, operation_id, transport, staging_path, final_path FROM job
+     WHERE state IN ('transferring','verifying') AND (? IS NULL OR activation_id<>? OR owner<>?)`,
     session?.activationId ?? null, session?.activationId ?? null, session ? ownerKey(session.owner) : '',
   );
   for (const row of rows) {
@@ -990,12 +1002,12 @@ export async function readDownloadStates(session, ids) {
   return states;
 }
 
-function downloadJob(row) {
+function downloadJob(row, parseTrack = JSON.parse) {
   return {
     jobId: row.id,
     operationId: row.operation_id,
     trackId: row.track_id,
-    track: row.track ? JSON.parse(row.track) : null,
+    track: row.track ? parseTrack(row.track) : null,
     state: row.schedule_state,
     attempt: row.attempt,
     nextAttemptAt: row.next_attempt_at,
@@ -1020,12 +1032,21 @@ export function cancellableDownloadJobId(session, trackId) {
   )?.id ?? null);
 }
 
-export function listDownloadJobs(session) {
+export function listDownloadJobs(session, { parseScheduledTrack } = {}) {
+  // Keep the full order, including jobs that can be requeued if a file goes
+  // missing. Leave malformed rows to the same JS parser. SQLite can accept
+  // JSON stored as a blob or ignore text after an embedded NUL.
+  const track = parseScheduledTrack
+    ? `CASE WHEN schedule_state='ready' AND typeof(track)='text'
+            AND instr(track, char(0))=0 AND json_valid(track) THEN NULL ELSE track END`
+    : 'track';
   return withOfflineIndex(session, [], (db, owner) => measureTabTraceSync('downloads.read-jobs', () =>
     db.getAllSync(
-      "SELECT * FROM job WHERE owner=? AND activation_id=? AND transport='background'",
+      `SELECT id, operation_id, track_id, ${track} AS track, schedule_state, attempt, next_attempt_at,
+              handled_operation, reason FROM job
+       WHERE owner=? AND activation_id=? AND transport='background'`,
       owner, session.activationId,
-    ).map(downloadJob),
+    ).map(row => downloadJob(row, parseScheduledTrack)),
   ));
 }
 

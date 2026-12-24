@@ -15,6 +15,7 @@ import {
   waitForOutboxDrain,
 } from '../outbox/runtime';
 import { authFetch } from '../../shared/api/api';
+import { fetchFavorites } from '../../shared/api/conditionalJson';
 import { subscribeBackgroundDownloadStatus } from '../downloads/runtime';
 import {
   saveOfflineCollection,
@@ -42,6 +43,33 @@ export function overlayFavorites(tracks, ratings) {
     }
   }
   return result;
+}
+
+async function applyFavoritesOverlay(session) {
+  const guard = captureFavoritesSnapshotGuard(session);
+  let snapshot;
+  try {
+    snapshot = await readCollection(session, FAVORITES_COLLECTION);
+  } catch {
+    // An unreadable snapshot must keep its reasons. A missing one can start empty.
+    return;
+  }
+  const overlay = await getRatingOverlay(session);
+  if (!isOfflineSessionCurrent(session)) return;
+  const tracks = snapshot?.tracks || [];
+  await saveOfflineCollection(
+    session,
+    FAVORITES_COLLECTION,
+    {
+      title: snapshot?.title || '',
+      tracks: overlay.length ? overlayFavorites(tracks, overlay) : tracks,
+    },
+    {
+      snapshotTracks: tracks,
+      expectedUpdatedAt: snapshot?.updatedAt ?? null,
+      guard,
+    },
+  );
 }
 
 let running;
@@ -74,19 +102,21 @@ export function startCollectionSync() {
           ];
           for (const key of keys) {
             if (stopped || !isOfflineSessionCurrent(session)) break;
-            const before = await readCollectionHeader(session, key);
-            const guard =
-              key === FAVORITES_COLLECTION
-                ? captureFavoritesSnapshotGuard(session)
-                : () => true;
             try {
-              const path =
+              const before = await readCollectionHeader(session, key);
+              const guard =
                 key === FAVORITES_COLLECTION
-                  ? '/api/favorites'
-                  : `/api/${key.kind === 'album' ? 'albums' : 'playlists'}/${encodeURIComponent(key.collectionId)}`;
-              const response = await authFetch(path, { retry: 0 });
-              if (!response.ok) continue;
-              const data = await response.json();
+                  ? captureFavoritesSnapshotGuard(session)
+                  : () => true;
+              let data;
+              if (key === FAVORITES_COLLECTION) {
+                data = await fetchFavorites(session.owner, { retry: 0 });
+              } else {
+                const path = `/api/${key.kind === 'album' ? 'albums' : 'playlists'}/${encodeURIComponent(key.collectionId)}`;
+                const response = await authFetch(path, { retry: 0 });
+                if (!response.ok) continue;
+                data = await response.json();
+              }
               const tracks = key === FAVORITES_COLLECTION ? data : data?.tracks;
               if (
                 !Array.isArray(tracks) ||
@@ -122,29 +152,11 @@ export function startCollectionSync() {
               if (saved && !stopped && isOfflineSessionCurrent(session))
                 probeReadyVersions(session, tracks);
             } catch {
-              /* Keep the last complete snapshot on any transport failure. */
+              /* A damaged snapshot or failed request only affects this collection. */
             }
           }
         }
-        const guard = captureFavoritesSnapshotGuard(session);
-        const snapshot = await readCollection(session, FAVORITES_COLLECTION);
-        const overlay = await getRatingOverlay(session);
-        if (isOfflineSessionCurrent(session)) {
-          const tracks = snapshot?.tracks || [];
-          await saveOfflineCollection(
-            session,
-            FAVORITES_COLLECTION,
-            {
-              title: snapshot?.title || '',
-              tracks: overlay.length ? overlayFavorites(tracks, overlay) : tracks,
-            },
-            {
-              snapshotTracks: tracks,
-              expectedUpdatedAt: snapshot?.updatedAt ?? null,
-              guard,
-            },
-          );
-        }
+        await applyFavoritesOverlay(session);
         if (isOfflineSessionCurrent(session)) await reconcileRetention(session);
       }
     } finally {

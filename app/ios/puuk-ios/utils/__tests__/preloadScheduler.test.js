@@ -2,7 +2,7 @@ function mockResolveMedia(track) {
   return Promise.resolve({ uri: this.getStreamUrl(track), headers: {}, delivery: 'direct', cacheable: true });
 }
 async function flushTickets() { for (let i=0; i<12; i++) await Promise.resolve(); }
-import { PreloadScheduler, TRACK_STATUS } from '../preloadScheduler';
+import defaultPreloadScheduler, { PreloadScheduler, TRACK_STATUS } from '../preloadScheduler';
 
 let mockNetworkPolicy = { type: 'wifi', maxConcurrent: 2, lookahead: 2 };
 
@@ -293,6 +293,83 @@ describe('PreloadScheduler', () => {
 
     expect(scheduler.getStatus(88)).toBe(TRACK_STATUS.FAILED);
     expect(scheduler.getError(88)?.message).toBe('Network failure');
+  });
+
+  test('keeps current errors, releases finished attempts and retries a returning track', async () => {
+    scheduler.syncQueue({ id: 1 }, [{ id: 0 }]);
+    await flushTickets();
+    const failure = new Error('offline');
+    activeFetches.get('0').reject(failure);
+    await flushTickets();
+    scheduler.syncQueue({ id: 0 }, [{ id: 2 }]);
+    await flushTickets();
+    expect(scheduler.getError(0)).toBe(failure);
+    scheduler.syncQueue({ id: 3 }, [], { force: true });
+    expect(scheduler.getError(0)).toBeNull();
+    expect(scheduler.getStatus(0)).toBe(TRACK_STATUS.IDLE);
+    expect(scheduler.getStatus(2)).toBe(TRACK_STATUS.CANCELLED);
+    await flushTickets();
+    scheduler.syncQueue({ id: 3 }, [{ track_id: '0' }]);
+    await flushTickets();
+    expect(scheduler.getStatus(2)).toBe(TRACK_STATUS.IDLE);
+    expect(scheduler.getStatus(0)).toBe(TRACK_STATUS.DOWNLOADING);
+    activeFetches.get('0').resolve();
+    await flushTickets();
+    expect(scheduler.getStatus(0)).toBe(TRACK_STATUS.READY);
+    expect(scheduler.getError(0)).toBeNull();
+  });
+
+  test('a ready durable download remains ready outside the cache and preload window', async () => {
+    mockCache.getOrFetch.mockResolvedValueOnce('file:///offline/A.mp3');
+    scheduler.syncQueue(null, [{ id: 'A' }]);
+    await flushTickets();
+    expect(mockCache.isCached('A')).toBe(false);
+    scheduler.syncQueue(null, [{ id: 'B' }]);
+    await flushTickets();
+    scheduler.syncQueue(null, [{ id: 'A' }], { force: true });
+    await flushTickets();
+    expect(scheduler.getStatus('A')).toBe(TRACK_STATUS.READY);
+    expect(mockCache.getOrFetch.mock.calls.map(([id]) => id)).toEqual(['A', 'B']);
+  });
+
+  test('the default scheduler releases session-ready IDs and queue options on account change', async () => {
+    const { setAuthToken } = require('../../shared/api/api');
+    const cache = jest.spyOn(defaultPreloadScheduler.cache, 'getCachedUri').mockReturnValueOnce('file:///old');
+    try {
+      defaultPreloadScheduler.syncQueue(null, [{ id: 'A' }], { headers: { example: 'old' } });
+      expect(defaultPreloadScheduler.getStatus('A')).toBe(TRACK_STATUS.READY);
+      await setAuthToken('test-session');
+      expect(defaultPreloadScheduler.getStatus('A')).toBe(TRACK_STATUS.IDLE);
+      expect(defaultPreloadScheduler.lastCurrentTrack).toBeUndefined();
+      expect(defaultPreloadScheduler.lastUpNextQueue).toEqual([]);
+      expect(defaultPreloadScheduler.lastOptions).toEqual({});
+    } finally {
+      cache.mockRestore();
+      await setAuthToken(null);
+    }
+  });
+
+  test.each(['resolves', 'rejects'])('a previous session download that %s late cannot replace a new attempt', async outcome => {
+    let settle;
+    const old = new Promise((resolve, reject) => {
+      settle = () => outcome === 'resolves' ? resolve('file:///old') : reject(new Error('old'));
+    });
+    const state = { status: 'downloading', promise: old };
+    mockCache.getDownloadState.mockReturnValueOnce(state).mockReturnValueOnce(state);
+    mockCache.getOngoingPromise.mockReturnValueOnce(old);
+    scheduler.syncQueue({ id: 'C' }, [{ id: 'A' }], { headers: { example: 'old' } });
+    const joined = Promise.allSettled([scheduler.cacheCurrent({ id: 'A' }), scheduler.preloadImmediate({ id: 'A' })]);
+    scheduler.init();
+    scheduler.syncQueue(null, [{ id: 'A' }]);
+    await flushTickets();
+    settle();
+    await joined;
+    await flushTickets();
+    expect(scheduler.getStatus('A')).toBe(TRACK_STATUS.DOWNLOADING);
+    expect(scheduler.getError('A')).toBeNull();
+    activeFetches.get('A').resolve();
+    await flushTickets();
+    expect(scheduler.getStatus('A')).toBe(TRACK_STATUS.READY);
   });
 
   test('preloadImmediate promotes existing queued task to priority 0 and preempts lower priority task', async () => {

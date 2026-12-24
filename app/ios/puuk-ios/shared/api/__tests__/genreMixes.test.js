@@ -45,6 +45,45 @@ test('search resolves Russian and original-name aliases independent of case', ()
   expect(searchGenreStyles(catalog, '')).toEqual([]);
 });
 
+test('style lookup preserves order, identity and Unicode substring rules on a reused catalog', () => {
+  const first = { id: 'a', name_ru: 'Рок', name_en: 'Rock', aliases: ['  ＣＡＦÉ  ', 'A  B'] };
+  const second = { id: 'b', name_ru: 'Поп', name_en: 'Pop', aliases: ['cafe\u0301 noir'] };
+  const source = { styles: [second, first, second] };
+  const hits = searchGenreStyles(source, '  aFe\u0301  ');
+  expect(hits).toEqual(source.styles);
+  expect(hits[1]).toBe(first);
+  expect(searchGenreStyles(source, 'a b')).toEqual([]);
+  expect(searchGenreStyles(source, 'a  b')).toEqual([first]);
+  expect(searchGenreStyles(source, 'кrock')).toEqual([]);
+  expect(searchGenreStyles(source, '   ')).toEqual([]);
+  second.aliases[0] = 'House';
+  first.name_ru = 'Хаус';
+  expect(searchGenreStyles(source, 'afé')).toEqual([first]);
+  expect(searchGenreStyles(source, 'ХАУ')).toEqual([first]);
+  expect(searchGenreStyles({ styles: [{ ...first, name_en: 'New' }] }, 'rock')).toEqual([]);
+});
+
+test('non-object entries cannot break the search or enter the name cache', () => {
+  const rock = { name_en: 'Rock' };
+  const source = { styles: ['legacy', null, 3, rock, false] };
+  expect(searchGenreStyles(source, 'rock')).toEqual([rock]);
+  expect(searchGenreStyles(source, 'ro')[0]).toBe(rock);
+});
+
+test('typing folds only the new query after preparing the same names once', () => {
+  const source = { styles: [{ name_ru: 'Джаз', name_en: 'Jazz', aliases: ['Bebop'] }] };
+  const normalize = jest.spyOn(String.prototype, 'normalize');
+  try {
+    searchGenreStyles(source, 'be');
+    normalize.mockClear();
+    const hits = searchGenreStyles(source, 'beb');
+    expect(normalize).toHaveBeenCalledTimes(1);
+    expect(hits).toEqual(source.styles);
+  } finally {
+    normalize.mockRestore();
+  }
+});
+
 test('online catalog validates and saves the synchronized projection for its owner', async () => {
   const session = { owner: { origin: SERVER_URL, userId: 'u1' } };
   getOfflineSession.mockReturnValue(session);

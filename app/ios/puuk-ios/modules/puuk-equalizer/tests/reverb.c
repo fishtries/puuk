@@ -102,11 +102,36 @@ static void checkLiveChanges(void) {
   PUReverbDestroy(r);
 }
 
+// A ramp that reaches its target inside a block must sound identical to
+// the same ramp followed by blocks that start at the steady mix.
+static void checkBlockBoundaries(unsigned rate) {
+  const unsigned levels[] = {1, 37, 100, 50, 0, 100, 3, 0};
+  PUReverb *whole = PUReverbCreate(rate, 1);
+  PUReverb *parts = PUReverbCreate(rate, 1);
+  assert(whole && parts);
+  enum { frames = 4096 };
+  float a[2 * frames], b[2 * frames];
+  for (size_t level = 0; level < sizeof levels / sizeof levels[0]; ++level) {
+    for (unsigned i = 0; i < frames; ++i) {
+      a[2*i] = -.375f;
+      a[2*i+1] = (float)((int)(i % 31) - 15) / 32;
+    }
+    memcpy(b, a, sizeof a);
+    PUReverbProcess(whole, a + 1, frames, 2, levels[level], PUReverbDefaults);
+    for (unsigned i = 0; i < frames; i += 64)
+      PUReverbProcess(parts, b + 2*i + 1, 64, 2, levels[level], PUReverbDefaults);
+    assert(!memcmp(a, b, sizeof a));
+  }
+  PUReverbDestroy(whole);
+  PUReverbDestroy(parts);
+}
+
 int main(void) {
   checkParameters();
   checkLiveChanges();
   const unsigned rates[] = {44100, 48000, 96000};
   for (size_t i = 0; i < sizeof rates / sizeof rates[0]; ++i) {
+    checkBlockBoundaries(rates[i]);
     for (unsigned channel = 0; channel < 2; ++channel) {
       assert(impulseTail(rates[i], 0, channel) == 0);
       double half = impulseTail(rates[i], 50, channel);

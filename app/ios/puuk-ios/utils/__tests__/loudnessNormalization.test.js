@@ -16,8 +16,8 @@ describe('loudnessNormalization', () => {
     });
 
     test('clamps values below MIN_NORMALIZATION_GAIN_DB', () => {
-      expect(clampGainDb(-18.0)).toBe(MIN_NORMALIZATION_GAIN_DB);
-      expect(clampGainDb(-12.0)).toBe(-12.0);
+      expect(clampGainDb(-20.0)).toBe(MIN_NORMALIZATION_GAIN_DB);
+      expect(clampGainDb(-16.0)).toBe(-16.0);
     });
 
     test('preserves values within range', () => {
@@ -77,7 +77,7 @@ describe('loudnessNormalization', () => {
         loudness_status: 'analyzed',
         normalization_gain_db: -20.0,
       };
-      expect(computeTrackNormalizationGainDb(loudTrack, true)).toBe(-12.0);
+      expect(computeTrackNormalizationGainDb(loudTrack, true)).toBe(-18.0);
 
       const quietTrack = {
         loudness_status: 'analyzed',

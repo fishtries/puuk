@@ -58,12 +58,26 @@ export async function getTrackAuroraHint(id, signal) {
 }
 
 const fold = text => String(text ?? '').normalize('NFKC').trim().toLowerCase();
+const styleNames = new WeakMap();
+
+function foldedNames(style) {
+  const cached = styleNames.get(style);
+  const { name_ru, name_en, aliases } = style;
+  if (cached && cached.name_ru === name_ru && cached.name_en === name_en &&
+      cached.aliases.length === (aliases?.length ?? 0) &&
+      cached.aliases.every((alias, index) => alias === aliases[index])) return cached.names;
+
+  const copy = [...(aliases ?? [])];
+  const names = [name_ru, name_en, ...copy].map(fold);
+  styleNames.set(style, { name_ru, name_en, aliases: copy, names });
+  return names;
+}
 
 export function searchGenreStyles(catalog, query) {
   const term = fold(query);
   if (!term) return [];
   return (catalog?.styles ?? []).filter(style =>
-    [style.name_ru, style.name_en, ...(style.aliases ?? [])].some(name => fold(name).includes(term)));
+    style && typeof style === 'object' && foldedNames(style).some(name => name.includes(term)));
 }
 
 export async function getGenrePage(request, options = {}) {

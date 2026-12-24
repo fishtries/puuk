@@ -1288,8 +1288,9 @@ function withoutPitchInheritance(source) {
 
 function installHistoricalGeneration(ios, generation) {
   const previousScript = path.join(path.dirname(ios), 'historical-patch.cjs');
-  let source = fs.readFileSync(script, 'utf8')
-    .replace('  patchSelectionIntent();', '');
+  let source = fs.readFileSync(script, 'utf8');
+  if (generation < 16) source = source.replace('  patchLockScreenUpdates();', '');
+  if (generation < 15) source = source.replace('  if (!hasSelectionIntent) patchSelectionIntent();', '');
   if (generation < 14) source = source.replace('  if (!hasPlaybackReliability) patchPlaybackReliability();', '');
   if (generation < 13) source = source.replace('  if (!hasLyricsClock) patchLyricsClock();', '');
   if (generation < 12) source = source.replace('  if (!hasFavoriteTitles) patchFavoriteTitles();', '');
@@ -1391,6 +1392,54 @@ test('upgrades the localized favorite build and reads only the matching playback
   expect(clock).toContain('context.item.currentTime().seconds');
 });
 
+describe('lock screen command reuse (Generation 16)', () => {
+  test.each([14, 15])('upgrades generation %i to the same full output as a clean install', generation => {
+    const { ios } = pristine();
+    installHistoricalGeneration(ios, generation);
+    const before = contents(ios);
+    expect(before['MediaController.swift']).not.toContain('remoteCommandOwner');
+    success(run(ios));
+    expect(contents(ios)).toEqual(expected);
+    success(run(ios));
+    expect(contents(ios)).toEqual(expected);
+  });
+
+  test('keeps both metadata phases and rebinds commands after resets or changed settings', () => {
+    const media = expected['MediaController.swift'];
+    const activate = method(media, '  private func setActivePlayableOnMain(', '  private func updateNowPlayingInfoOnMain(');
+    expect(activate).toContain('enableRemoteCommands(options: options)\n      updateNowPlayingInfoOnMain(for: playable)');
+    const enable = method(media, '  private func enableRemoteCommands(', '  private func removeRemoteCommandTargets()');
+    const guard = enable.split('    removeRemoteCommandTargets()')[0];
+    expect(guard).toContain('ObjectIdentifier(activePlayable)');
+    expect(guard).toContain('remoteCommandOwner == owner, !remoteCommandTargets.isEmpty');
+    expect(guard).toContain('changePlaybackPositionCommand.isEnabled == !isLiveStream');
+    for (const direction of ['Forward', 'Backward']) {
+      expect(guard).toContain(`skip${direction}Command.isEnabled == showSeek${direction}`);
+      expect(guard).toContain(`skip${direction}Command.preferredIntervals == ${direction.toLowerCase()}Intervals`);
+    }
+    expect(enable.match(/\.addTarget \{/g)).toHaveLength(9);
+    expect(enable.indexOf('remoteCommandOwner = owner')).toBeGreaterThan(enable.lastIndexOf('.addTarget'));
+    expect(media).toContain('private func removeRemoteCommandTargets() {\n    remoteCommandOwner = nil');
+    expect(media).toContain('performOnMain { self.remoteCommandOwner = nil }');
+    for (const handler of ['handleAudioSessionInterruption', 'handleAudioSessionRouteChange', 'handleMediaServicesReset']) {
+      const body = method(expected['AudioModule.swift'], `private func ${handler}(`, '\n  }');
+      expect(body).toContain('MediaController.shared.invalidateRemoteCommandRegistration()');
+    }
+  });
+
+  test('publishes the immediate play state once and preserves the deferred start update', () => {
+    const player = expected['AudioPlayer.swift'];
+    const play = method(player, '  func play(at rate:', '  func setSamplingEnabled(');
+    expect(play).toContain('if context == nil { emitIntentBetweenItems() }');
+    expect(play).toContain('updateStatus(with: ["nativeEvent": "intent"], context: context, updateNowPlaying: false)');
+    expect(play.match(/updateNowPlayingInfo\(for: self\)/g)).toHaveLength(1);
+    expect(play).toContain('sessionChecked: false');
+    const start = method(player, '  private func continuePlaybackStart(', '  func play(at rate:');
+    expect(start.match(/sessionChecked: true/g)).toHaveLength(2);
+    expect(start).toContain('if sessionChecked && isActiveForLockScreen {\n      MediaController.shared.updateNowPlayingInfo(for: self)');
+  });
+});
+
 describe('playback audio reliability (Generation 14 + PuukEqualizer coordination)', () => {
   test('upgrades the lyrics-clock generation and repeats byte-identically', () => {
     const { ios } = pristine();
@@ -1398,7 +1447,8 @@ describe('playback audio reliability (Generation 14 + PuukEqualizer coordination
     const before = contents(ios);
     success(run(ios));
     expect(contents(ios)).toEqual(expected);
-    for (const name of ['MediaController.swift', 'AudioComponentRegistry.swift', 'AudioUtils.swift'])
+    expect(contents(ios)['MediaController.swift']).toContain('remoteCommandOwner');
+    for (const name of ['AudioComponentRegistry.swift', 'AudioUtils.swift'])
       expect(contents(ios)[name]).toBe(before[name]);
     success(run(ios));
     expect(contents(ios)).toEqual(expected);

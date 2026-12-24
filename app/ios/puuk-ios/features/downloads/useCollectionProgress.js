@@ -57,7 +57,7 @@ function sameProgress(previous, next) {
   );
 }
 
-export default function useCollectionProgress(session, key, tracks, enabled) {
+export default function useCollectionProgress(session, key, tracks, enabled, refreshRef) {
   const { kind, collectionId } = key;
   const [progress, setProgress] = useState(null);
 
@@ -119,11 +119,12 @@ export default function useCollectionProgress(session, key, tracks, enabled) {
           // An exclusion can arrive between two SQL batches. Do not show
           // a completed download until we have applied the queued changes.
           if (ready === tracks.length && (full || pending.size)) continue;
-          if (lastPublished === readyIds) continue;
-          lastPublished = readyIds;
-          setProgress((previous) =>
-            sameProgress(previous, next) ? previous : next,
-          );
+          const previous = lastPublished;
+          lastPublished = next;
+          if (previous?.readyIds === readyIds || sameProgress(previous, next)) continue;
+          // Only the first result can match state from a previous subscription.
+          if (previous) setProgress(next);
+          else setProgress(state => sameProgress(state, next) ? state : next);
         } catch {
           // Keep the displayed count. The next event must also retry failed IDs.
           snapshot = null;
@@ -153,13 +154,15 @@ export default function useCollectionProgress(session, key, tracks, enabled) {
         else void refresh(String(trackId));
       } else if (!unrelatedEvents.has(event.type)) void refresh();
     });
+    if (refreshRef) refreshRef.current = refresh;
     void refresh();
     return () => {
       active = false;
+      if (refreshRef) refreshRef.current = null;
       unsubscribe();
       files.close();
     };
-  }, [session, kind, collectionId, tracks, enabled]);
+  }, [session, kind, collectionId, tracks, enabled, refreshRef]);
 
   return enabled &&
     progress &&

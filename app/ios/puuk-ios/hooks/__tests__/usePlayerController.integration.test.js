@@ -9,6 +9,7 @@ import {
   authFetch,
 } from '../../shared/api/api';
 import { recordPlayStart } from '../../shared/api/artists';
+import { MediaDeliveryError } from '../../shared/api/media';
 import { resolveLockScreenCover } from '../../shared/media/CoverImage';
 import { createOfflineOutbox } from '../../offline/outbox';
 import { recordOutcome, recordStarted } from '../../offline/outbox/runtime';
@@ -20,11 +21,13 @@ const mockSession = { owner: { userId: 1, origin: 'https://puuk.app' }, activati
 let mockActiveSession;
 const mockAcquirePlayable = jest.fn();
 const mockReadMediaKey = jest.fn();
+const mockReadPlayableIds = jest.fn();
 let mockCurrentNetworkPolicy;
 jest.mock('../../offline', () => ({
   ...jest.requireActual('../../offline'),
   acquirePlayable: (...args) => mockAcquirePlayable(...args),
   readMediaKey: (...args) => mockReadMediaKey(...args),
+  readPlayableIds: (...args) => mockReadPlayableIds(...args),
 }));
 jest.mock('../../offline/session', () => ({
   getOfflineSession: () => mockActiveSession,
@@ -250,6 +253,29 @@ describe('usePlayerController with accepted real coordinator', () => {
       await flush();
     });
   }
+
+  function holdNextTicket() {
+    const ticket = {};
+    jest.spyOn(mockCoordinator, 'resolveMedia').mockImplementationOnce(item => new Promise((resolve, reject) => {
+      ticket.release = () => resolve({ uri: 'https://puuk.app/api/stream/' + item.id, headers: {} });
+      ticket.fail = () => reject(new MediaDeliveryError('ticket_error', 503));
+    }));
+    return ticket;
+  }
+
+  // The native revision changes immediately, even when the bridge has not
+  // delivered the command and the next item is still waiting for its ticket.
+  function nativeCommand(intent, { delayed = false } = {}) {
+    mockPlayer.intent = intent;
+    mockPlayer.revision++;
+    const event = mockPlayer.event({
+      nativeEvent: 'intent',
+      playing: Boolean(mockPlayer.attempt) && intent === 'play',
+    });
+    if (!delayed) mockPlayer.emit(event);
+    return event;
+  }
+
   beforeEach(async () => {
     jest.useFakeTimers();
     jest.clearAllMocks();
@@ -264,6 +290,7 @@ describe('usePlayerController with accepted real coordinator', () => {
     getCachedAuthHeaders.mockReturnValue({ Authorization: 'Bearer synthetic' });
     authFetch.mockReset().mockResolvedValue({ ok: true, json: async () => [] });
     mockReadMediaKey.mockReset().mockResolvedValue('local://fixture');
+    mockReadPlayableIds.mockReset().mockImplementation(async (_, ids) => new Set(ids.map(String)));
     await updateSetting('genreMixEndMode', 'suggest');
     mockStatus = {
       playing: false,
@@ -341,6 +368,27 @@ describe('usePlayerController with accepted real coordinator', () => {
       await flush();
     });
     expect(controller.currentTrack.id).toBe('A');
+    expect(mockPlayer.replaceWithAttempt).toHaveBeenCalledTimes(1);
+  });
+
+  test.each(['pause', 'interrupted', 'reserve'])('Wave buffering checks the installed item before replacing it after %s', async action => {
+    authFetch.mockResolvedValueOnce({ ok: true, json: async () => [track('A'), track('B')] });
+    const reserve = { tracks: [track('C')], reserveIds: new Set(['C']) };
+    selectLocalWaveTracks.mockResolvedValue(reserve);
+    mockAcquirePlayable.mockImplementation(async (_, id) => id === 'C' ? { uri: 'file:///C', release() {} } : null);
+    await act(async () => { await controller.startWave(); await flush(); });
+    expect(controller.currentPlayback.status).toBe('starting');
+    let release;
+    if (action === 'reserve') {
+      selectLocalWaveTracks.mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
+      await advance(650);
+    }
+    const event = nativeCommand(action === 'interrupted' ? 'interrupted' : 'pause', { delayed: true });
+    if (action === 'reserve') await act(async () => { release(reserve); await flush(); });
+    else await advance(650);
+    expect(controller.currentPlayback).toMatchObject({ trackId: 'A', intent: 'pause' });
+    await act(async () => { mockPlayer.emit(event); });
+    expect(controller.upNextQueue.map(t => t.id)).toEqual(['B']);
     expect(mockPlayer.replaceWithAttempt).toHaveBeenCalledTimes(1);
   });
 
@@ -447,6 +495,28 @@ describe('usePlayerController with accepted real coordinator', () => {
     await progress(2);
     expect(recordPlayStart).toHaveBeenCalledTimes(1);
     expect(recordPlayStart).toHaveBeenCalledWith('A', { retry: 1 });
+  });
+
+  test('late progress, seeks and reselecting A after B count only confirmed logical starts', async () => {
+    await select('A');
+    await progress(0.1);
+    const old = mockPlayer.event({ nativeEvent: 'progress', currentTime: 0.2 });
+    await select('B');
+    await progress(0.1);
+    await select('A');
+    await act(async () => { mockPlayer.emit(old); await flush(); });
+    expect(recordPlayStart).toHaveBeenCalledTimes(2);
+    expect(recordStarted).toHaveBeenCalledTimes(2);
+    await progress(0.1);
+    await act(async () => { await controller.seekTo(0); await flush(); });
+    await progress(0.1);
+    await progress(0.2);
+    await select('A');
+    await progress(0.1);
+    const expected = ['A', 'B', 'A', 'A'];
+    expect(recordPlayStart.mock.calls.map(([id]) => id)).toEqual(expected);
+    expect(recordStarted.mock.calls.map(([, play]) => play.trackId)).toEqual(expected);
+    expect(new Set(recordStarted.mock.calls.map(([, play]) => play.playbackId)).size).toBe(4);
   });
 
   test('a failed source cannot start before the play command is accepted', async () => {
@@ -813,6 +883,249 @@ describe('usePlayerController with accepted real coordinator', () => {
     expect(mockPlayer.intent).toBe('play');
     expect(controller.currentPlayback.status).toBe('starting');
   });
+
+  test.each(['pause', 'interrupted'])('a delayed resume after %s starts the new item exactly once', async blocker => {
+    await select();
+    await progress();
+    const ticket = holdNextTicket();
+    await select('B');
+    expect(mockPlayer.attempt).toBeNull();
+    mockPlayer.playForAttempt.mockClear();
+    await act(async () => { nativeCommand(blocker); });
+    expect(controller.currentPlayback.intent).toBe('pause');
+    const resume = nativeCommand('play', { delayed: true });
+    await act(async () => {
+      ticket.release();
+      await flush();
+      expect(mockPlayer.attempt).not.toBeNull();
+      mockPlayer.emit(resume);
+    });
+    expect(mockPlayer.playForAttempt).toHaveBeenCalledTimes(1);
+    expect(recordPlayStart).toHaveBeenCalledTimes(1);
+    await progress();
+    await progress(2);
+    expect(controller.currentPlayback).toMatchObject({ trackId: 'B', status: 'playing', error: null });
+    expect(recordPlayStart.mock.calls.map(([id]) => id)).toEqual(['A', 'B']);
+  });
+
+  test('a loaded snapshot cannot hide a newer pause during installation', async () => {
+    await select();
+    mockPlayer.onInstall = () => {
+      nativeCommand('pause', { delayed: true });
+      mockPlayer.emit({ nativeEvent: 'loaded' });
+    };
+    await select('B');
+    expect(mockPlayer.playForAttempt).toHaveBeenCalledTimes(1);
+    expect(controller.currentPlayback).toMatchObject({ trackId: 'B', status: 'paused', error: null });
+  });
+
+  test.each(['double seek', 'app Play', 'pause before seek', 'pause after seek'])(
+    'a guarded start waits for the matching user seek after %s',
+    async action => {
+      await select('A');
+      await progress();
+      const ticket = holdNextTicket();
+      await select('B');
+      if (action !== 'double seek') {
+        await act(async () => { nativeCommand('pause'); await controller.togglePlayPause(); });
+      }
+      const events = [];
+      const seeks = action === 'double seek' ? 2 : 1;
+      mockPlayer.playForSelection = jest.fn((attempt, revision) => {
+        if (attempt !== mockPlayer.attempt || revision !== mockPlayer.revision) return false;
+        if (mockPlayer.playForSelection.mock.calls.length <= seeks) {
+          if (action === 'pause before seek') events.push(nativeCommand('pause', { delayed: true }));
+          mockPlayer.revision++;
+          events.push(mockPlayer.event({ nativeEvent: 'seekIntent', seekOrigin: 'user', seekTargetSeconds: 5 }));
+          events.push(mockPlayer.event({ nativeEvent: 'seek', seekOrigin: 'user', seekCompleted: true, currentTime: 5 }));
+          return false;
+        }
+        nativeCommand('play');
+        return true;
+      });
+      await act(async () => { ticket.release(); await flush(); });
+      expect(controller.currentPlayback.error).toBeNull();
+      expect(mockPlayer.playForSelection).toHaveBeenCalledTimes(seeks);
+      await act(async () => {
+        if (action === 'pause after seek') events.push(nativeCommand('pause', { delayed: true }));
+        events.forEach(event => mockPlayer.emit(event));
+        await flush();
+      });
+      if (action.startsWith('pause')) {
+        expect(mockPlayer.playForSelection).toHaveBeenCalledTimes(seeks);
+        expect(controller.currentPlayback.intent).toBe('pause');
+        return;
+      }
+      expect(mockPlayer.playForSelection).toHaveBeenCalledTimes(seeks + 1);
+      await progress(6);
+      expect(controller.currentPlayback.status).toBe('playing');
+      expect(recordPlayStart.mock.calls.map(([id]) => id)).toEqual(['A', 'B']);
+    },
+  );
+
+  test.each(['play', 'seek', 'pause', 'interrupted', 'refusal'])(
+    'a guarded start reconciles %s at the native revision check',
+    async command => {
+      await select();
+      await progress();
+      mockPlayer.playForAttempt.mockClear();
+      let playing = false;
+      Object.defineProperty(mockPlayer, 'currentStatus', { get: () => mockPlayer.event({ playing }) });
+      mockPlayer.playForSelection = jest.fn((attempt, revision) => {
+        if (mockPlayer.playForSelection.mock.calls.length === 1) {
+          if (command === 'refusal') return false;
+          if (command === 'seek') mockPlayer.seekForAttempt(attempt, 3, null);
+          else {
+            playing = command === 'play';
+            nativeCommand(command, { delayed: true });
+          }
+        }
+        if (revision !== mockPlayer.revision) return false;
+        return mockPlayer.playForAttempt(attempt, revision);
+      });
+      await select('B');
+      expect(mockPlayer.playForSelection).toHaveBeenCalledTimes(command === 'seek' ? 2 : 1);
+      expect(mockPlayer.playForAttempt).toHaveBeenCalledTimes(command === 'seek' ? 1 : 0);
+      expect(recordPlayStart).toHaveBeenCalledTimes(1);
+      if (command === 'refusal') {
+        expect(controller.currentPlayback.status).toBe('error');
+      } else if (command === 'pause' || command === 'interrupted') {
+        expect(controller.currentPlayback).toMatchObject({
+          status: command === 'pause' ? 'paused' : 'interrupted', intent: 'pause', error: null,
+        });
+      } else {
+        expect(controller.currentPlayback).toMatchObject({ status: 'starting', error: null });
+        await progress(4);
+        await progress(5);
+        expect(controller.currentPlayback.status).toBe('playing');
+        expect(recordPlayStart.mock.calls.map(([id]) => id)).toEqual(['A', 'B']);
+      }
+    },
+  );
+
+  test.each(['pause', 'interrupted', 'resume'])('a genre selection keeps its queue across %s during the ticket', async action => {
+    await act(async () => { controller.playTrackList([track('A'), track('OLD')]); await flush(); });
+    await progress();
+    const ticket = holdNextTicket();
+    authFetch.mockResolvedValueOnce({
+      ok: true, json: async () => ({ tracks: [track('B'), track('NEW')], exhausted: true, next_cursor: null }),
+    });
+    let start;
+    await act(async () => {
+      start = controller.startGenreMix({ kind: 'family', id: 'electronic' });
+      await flush();
+      expect(mockPlayer.attempt).toBeNull();
+      nativeCommand(action === 'interrupted' ? 'interrupted' : 'pause');
+      if (action === 'resume') nativeCommand('play');
+      ticket.release();
+      expect(await start).toBe(true);
+    });
+    expect(controller.currentTrack.id).toBe('B');
+    expect(controller.activeGenreScope.id).toBe('electronic');
+    expect(controller.history.map(t => t.id)).toEqual(['A']);
+    expect(controller.upNextQueue.map(t => t.id)).toEqual(['NEW']);
+    if (action !== 'resume') {
+      expect(controller.currentPlayback.intent).toBe('pause');
+      expect(mockPlayer.playForAttempt).toHaveBeenCalledTimes(1);
+      await act(async () => { nativeCommand('play'); });
+    }
+    await progress();
+    await act(async () => { mockPlayer.emit({ nativeEvent: 'finish', didJustFinish: true }); await flush(); });
+    expect(controller.currentTrack.id).toBe('NEW');
+    expect(controller.history.map(t => t.id)).toEqual(['A', 'B']);
+  });
+
+  test.each(['suggest', 'parent'])('a resumed genre continuation commits the parent once in %s mode', async mode => {
+    const pages = [
+      { tracks: [track('A')], exhausted: true, next_cursor: null },
+      { tracks: [track('B'), track('NEW')], exhausted: true, next_cursor: null },
+    ];
+    authFetch.mockImplementation(async () => ({ ok: true, json: async () => pages.shift() }));
+    await act(async () => {
+      await updateSetting('genreMixEndMode', mode);
+      controller.queueControls.toggleAutoplay();
+      await controller.startGenreMix({ kind: 'style', id: 'jungle', parent_id: 'electronic' });
+    });
+    await progress();
+    if (mode === 'suggest') await act(async () => { await controller.fetchNextTrack({ finished: true }); });
+    const ticket = holdNextTicket();
+    await act(async () => {
+      const operation = mode === 'suggest'
+        ? controller.continueGenreMix(controller.genreContinuation.offerId)
+        : controller.fetchNextTrack({ finished: true });
+      await flush();
+      nativeCommand('interrupted');
+      nativeCommand('play');
+      ticket.release();
+      const accepted = await operation;
+      if (mode === 'suggest') expect(accepted).toBe(true);
+    });
+    expect(controller.activeGenreScope.id).toBe('electronic');
+    expect(controller.genreContinuation).toBeNull();
+    expect(controller.history.map(t => t.id)).toEqual(['A']);
+    await progress();
+    await act(async () => { await controller.fetchNextTrack({ finished: true }); });
+    expect(controller.currentTrack.id).toBe('NEW');
+    expect(authFetch).toHaveBeenCalledTimes(2);
+  });
+
+  test.each(['opening', 'next', 'pause', 'reserve-pause', 'logout', 'replace'])(
+    'Wave ticket 503 respects the current selection and intent during %s',
+    async action => {
+      const next = action === 'next';
+      authFetch.mockResolvedValueOnce({
+        ok: true, json: async () => (next ? ['A', 'B', 'NEW'] : ['B', 'NEW']).map(track),
+      });
+      const reserve = { tracks: [track('C'), track('D')], reserveIds: new Set(['C', 'D']) };
+      selectLocalWaveTracks.mockResolvedValue(reserve);
+      mockAcquirePlayable.mockImplementation(async (_, id) =>
+        ['C', 'D'].includes(id) ? { uri: 'file:///' + id, release() {} } : null);
+      await act(async () => {
+        if (next) await controller.startWave();
+        else controller.playTrackList([track('A'), track('OLD')]);
+        await flush();
+      });
+      await progress();
+      const ticket = holdNextTicket();
+      let operation;
+      await act(async () => {
+        operation = next ? controller.fetchNextTrack() : controller.startWave();
+        await flush();
+      });
+      expect(controller.currentTrack.id).toBe('B');
+      expect(mockPlayer.attempt).toBeNull();
+      await act(async () => {
+        let releaseReserve;
+        if (action === 'reserve-pause') {
+          selectLocalWaveTracks.mockImplementationOnce(() => new Promise(resolve => { releaseReserve = resolve; }));
+        }
+        nativeCommand(next ? 'interrupted' : 'pause');
+        if (action !== 'pause') nativeCommand('play');
+        if (action === 'logout') for (const callback of mockAuthListeners) callback(null);
+        if (action === 'replace') controller.playTrackList([track('X'), track('Y')]);
+        ticket.fail();
+        if (action === 'reserve-pause') {
+          await flush();
+          nativeCommand('pause', { delayed: true });
+          releaseReserve(reserve);
+        }
+        await operation;
+        await flush();
+      });
+      if (action !== 'opening' && !next) {
+        expect(controller.currentTrack?.id ?? null).toBe({ pause: 'B', 'reserve-pause': 'B', logout: null, replace: 'X' }[action]);
+        expect(mockPlayer.playForAttempt).toHaveBeenCalledTimes(action === 'replace' ? 2 : 1);
+        if (action === 'pause') expect(controller.currentPlayback.intent).toBe('pause');
+        if (action === 'replace') expect(controller.upNextQueue.map(t => t.id)).toEqual(['Y']);
+        return;
+      }
+      expect(controller.currentPlayback).toMatchObject({ trackId: 'C', source: 'local', error: null });
+      expect(controller.upNextQueue.map(t => t.id)).toEqual(['D']);
+      expect(controller.history.map(t => t.id)).toEqual(['A']);
+      await progress();
+      expect(recordPlayStart.mock.calls.map(([id]) => id)).toEqual(['A', 'C']);
+    },
+  );
 
   test('native pause during a Wave ticket stops the automatic switch to a download', async () => {
     authFetch.mockResolvedValueOnce({ ok: true, json: async () => [track('A'), track('B')] });
@@ -1297,7 +1610,7 @@ describe('usePlayerController with accepted real coordinator', () => {
     expect(authFetch).not.toHaveBeenCalled();
   });
 
-  test('immutable installation error delivered FIFO triggers one recovery after play admission', async () => {
+  test.each([false, true])('immutable installation error delivered FIFO triggers one recovery after play admission (newer Play snapshot %s)', async newerPlay => {
     const queued = [];
     const deliver = mockPlayer.emit;
     mockPlayer.emit = (patch = {}, name = 'playbackStatusUpdate') => {
@@ -1305,11 +1618,13 @@ describe('usePlayerController with accepted real coordinator', () => {
       queued.push([event, name]);
       return event;
     };
-    mockPlayer.onInstall = () =>
+    mockPlayer.onInstall = () => {
       mockPlayer.emit({
         nativeEvent: 'error',
         error: 'queued installation failure',
       });
+      if (newerPlay) nativeCommand('play');
+    };
     await select();
     mockPlayer.onInstall = null;
     const sourceEvents = queued.filter(
@@ -1576,18 +1891,47 @@ describe('usePlayerController with accepted real coordinator', () => {
     await act(async () => { controller.playTrack(track('OLD')); await flush(); });
     await act(async () => { controller.queueControls.enqueue(track('D')); await flush(); });
     await act(async () => { await controller.startGenreMix({ kind: 'style', id: 'jungle' }); await flush(); });
-    mockReadMediaKey.mockImplementation(async (_, id) => id === 'B' ? 'local://B' : null);
+    mockReadPlayableIds.mockResolvedValueOnce(new Set(['B']));
     mockAcquirePlayable.mockImplementation(async (_, id) => id === 'B' ? { uri: 'file:///B', release() {} } : null);
     mockCurrentNetworkPolicy = { isConnected: false };
     await act(async () => { await controller.fetchNextTrack({ finished: true }); await flush(); });
     expect(controller.currentTrack.id).toBe('B');
-    expect(mockReadMediaKey).toHaveBeenCalledWith(mockSession, 'D');
-    expect(mockReadMediaKey).toHaveBeenCalledWith(mockSession, 'B');
+    expect(mockReadPlayableIds).toHaveBeenCalledWith(mockSession, ['D', 'B'], undefined, { queue: true });
+    expect(mockReadMediaKey).not.toHaveBeenCalled();
+    expect(mockAcquirePlayable.mock.lastCall.slice(0, 2)).toEqual([mockSession, 'B']);
     expect(mockCoordinator.getState().current.source).toBe('local');
     await progress(0.1);
     expect(recordStarted).toHaveBeenCalledWith(mockSession, expect.objectContaining({
       trackId: 'B', context: 'genre', playbackId: 'play-1',
     }));
+  });
+
+  it.each([false, true])('keeps duplicates before genre entries offline, including on file error (%s)', async fileError => {
+    authFetch.mockResolvedValueOnce({ ok: true, json: async () => ({
+      tracks: [track('A'), track('B')], exhausted: true, next_cursor: null,
+    }) });
+    await act(async () => { await controller.startGenreMix({ kind: 'style', id: 'jungle' }); });
+    await act(async () => {
+      for (const id of ['0', 'bad', '0']) controller.queueControls.enqueue(track(id), 'next');
+    });
+    const [first, , second, genre] = controller.upNextQueue;
+    if (fileError) mockReadPlayableIds.mockRejectedValueOnce(new Error('Invalid offline file path'));
+    else mockReadPlayableIds.mockResolvedValueOnce(new Set(['0', 'B']));
+    mockReadMediaKey.mockImplementation(async (_, id) => {
+      if (id === 'bad') throw new Error('Invalid offline file path');
+      return { trackId: id };
+    });
+    mockAcquirePlayable.mockImplementation(async (_, id) => ({ uri: 'file:///' + id, release() {} }));
+    mockCurrentNetworkPolicy = { isConnected: false };
+    await act(async () => { await controller.fetchNextTrack({ finished: true }); await flush(); });
+    expect(mockReadPlayableIds).toHaveBeenCalledWith(mockSession, ['0', 'bad', '0', 'B'], undefined, { queue: true });
+    if (fileError) expect(mockReadMediaKey).toHaveBeenCalledWith(mockSession, 'bad');
+    else expect(mockReadMediaKey).not.toHaveBeenCalled();
+    expect(controller.currentTrack).toBe(first);
+    expect(controller.upNextQueue[0]).toBe(second);
+    expect(controller.upNextQueue[1]).toBe(genre);
+    expect(controller.upNextQueue).toHaveLength(2);
+    expect(mockCoordinator.getState().current.source).toBe('local');
   });
 
   it('clears loading and rejects a late initial page after queue clear or source replacement', async () => {

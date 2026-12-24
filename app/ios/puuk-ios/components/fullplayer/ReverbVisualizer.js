@@ -1,11 +1,11 @@
-import React, { useEffect } from 'react';
-import { StyleSheet, View } from 'react-native';
+import React, { useEffect, useState } from 'react';
+import { AccessibilityInfo, StyleSheet, View } from 'react-native';
 import Animated, {
   cancelAnimation,
   Easing,
+  ReduceMotion,
   useAnimatedProps,
   useDerivedValue,
-  useReducedMotion,
   useSharedValue,
   withRepeat,
   withTiming,
@@ -69,7 +69,29 @@ const ReverbVisualizer = React.memo(function ReverbVisualizer({
   settings = DEFAULT_REVERB_SETTINGS,
   disabled,
 }) {
-  const reducedMotion = useReducedMotion();
+  // Each opening mounts a new room. Keep it still until iOS replies, and
+  // let a newer event take precedence over that first asynchronous read.
+  const [reducedMotion, setReducedMotion] = useState(true);
+  useEffect(() => {
+    let useInitialSetting = true;
+    const subscription = AccessibilityInfo.addEventListener(
+      'reduceMotionChanged',
+      (enabled) => {
+        useInitialSetting = false;
+        setReducedMotion(enabled);
+      },
+    );
+    AccessibilityInfo.isReduceMotionEnabled().then(
+      (enabled) => {
+        if (useInitialSetting) setReducedMotion(enabled);
+      },
+      () => {},
+    );
+    return () => {
+      useInitialSetting = false;
+      subscription.remove();
+    };
+  }, []);
   const angle = useSharedValue(0);
   useEffect(() => {
     if (disabled || reducedMotion) return;
@@ -78,6 +100,9 @@ const ReverbVisualizer = React.memo(function ReverbVisualizer({
       withTiming(TAU, { duration: 18000, easing: Easing.linear }),
       -1,
       false,
+      undefined,
+      // The live iOS setting above supersedes Reanimated's startup value.
+      ReduceMotion.Never,
     );
     return () => cancelAnimation(angle);
   }, [angle, disabled, reducedMotion]);
