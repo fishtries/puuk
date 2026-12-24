@@ -1,5 +1,6 @@
 import test_db_path  # noqa: F401
 
+from contextlib import closing
 import hashlib
 import wave
 import pytest
@@ -87,7 +88,7 @@ def test_partial_album_split_keeps_manual_credits(library):
     tracks.add_or_update_track('t2', 'missing/audio.wav', 'Song 2', album, 'A')
     from repositories.artist_credits import CreditSource, ingest_artist_credits
     from repositories.base import get_connection
-    with get_connection() as conn:
+    with closing(get_connection()) as conn, conn:
         ingest_artist_credits(conn, 'album', album, CreditSource('provider', ['Provider']))
     revision = get_credit_states('album', [album])[str(album)]['revision']
     set_album_artists(album, [{'name': 'A'}, {'name': 'B'}], revision, admin, '')
@@ -185,7 +186,7 @@ def test_real_old_web_payloads_keep_artists_out_of_audio_patches(tmp_path, monke
     # Force editor reconciliation from disk; manual empty is authoritative and independent of album credits.
     cleared = set_track_artists('web', [], editor['artists_revision'], admin, '')
     from repositories.base import get_connection
-    with get_connection() as conn:
+    with closing(get_connection()) as conn, conn:
         conn.execute("UPDATE tracks SET file_mtime_ns=0 WHERE id='web'")
     editor = metadata_service.get_track_metadata_details('web', admin, '')
     assert editor['artists'] == [] and editor['album_id'] == album
@@ -263,12 +264,12 @@ def test_recovery_album_is_read_only_after_track_disappears(library):
     from repositories.artist_credits import get_recovery_album
     from repositories.base import get_connection, get_catalog_version
     album = library[1]
-    with get_connection() as conn:
+    with closing(get_connection()) as conn, conn:
         conn.execute("DELETE FROM tracks WHERE id='t'")
     version = get_catalog_version()
     recovered = get_recovery_album('t')
     assert recovered['id'] == album and recovered['album_artist'] == 'A'
-    with get_connection() as conn:
+    with closing(get_connection()) as conn, conn:
         assert get_recovery_album('t', conn=conn)['id'] == album
         assert conn.execute("SELECT count(*) FROM tracks WHERE id='t'").fetchone()[0] == 0
     assert get_recovery_album('missing') is None and get_catalog_version() == version
@@ -374,7 +375,7 @@ def test_album_permission_requires_every_track_and_system_admin(library):
 def test_legacy_missing_file_only_credit_edit(library):
     from repositories.base import get_connection
     admin = {'id': 1, 'role': 'admin'}
-    with get_connection() as conn:
+    with closing(get_connection()) as conn, conn:
         conn.execute("UPDATE tracks SET file_path='missing/none.mp3' WHERE id='t'")
     with patch('services.track_metadata_service.resolve_track_file_path', side_effect=AssertionError('file access')):
         dto = mutate_track_metadata('t', TrackEditPayload(artist='Solo'), admin)

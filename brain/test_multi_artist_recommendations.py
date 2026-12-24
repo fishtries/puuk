@@ -1,4 +1,5 @@
 import test_db_path  # noqa: F401
+from contextlib import closing
 import logging
 from types import SimpleNamespace
 import pytest
@@ -19,7 +20,7 @@ def library(tmp_path, monkeypatch):
     schema.init_db()
     for tid, names in [('a',['A']), ('b',['B']), ('ab',['A','B']), ('ac',['A','C']), ('d',['D']), ('empty',[])]:
         tracks.add_or_update_track(tid, str(tmp_path / (tid + '.mp3')), tid, None, 'stale', genre='Rock')
-        with get_connection() as conn:
+        with closing(get_connection()) as conn, conn:
             state = credits.get_credit_states('track', [tid], conn=conn)[tid]
             credits.replace_artist_credits(conn, 'track', tid, [{'name': n} for n in names], expected_revision=state['revision'])
     return tmp_path
@@ -58,7 +59,7 @@ def test_caps_penalty_and_unique_refill(library):
 
 
 def test_recent_counts_event_window_and_tiebreak(library):
-    with get_connection() as conn:
+    with closing(get_connection()) as conn, conn:
         for tid in ['a','b','ab','ac']:
             conn.execute("INSERT INTO user_history(user_id,track_id,played_at) VALUES (1,?, '2025-01-01')", (tid,))
         conn.execute("INSERT INTO user_wave_feedback(user_id,track_id,event_type,created_at) VALUES (1,'ab','skip','2025-01-01')")

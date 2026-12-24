@@ -11,6 +11,7 @@ import re
 import shutil
 import signal
 import socket
+import stat
 import sys
 import tempfile
 import time
@@ -28,7 +29,7 @@ from mutagen.oggopus import OggOpus
 from mutagen.oggvorbis import OggVorbis
 from mutagen.wave import WAVE
 import requests
-from colorthief import ColorThief
+from services.cover_colors import ColorThief
 
 import db
 from config import get_effective_music_dir
@@ -44,7 +45,7 @@ from metadata import (
 from repositories import delivery
 from repositories.artist_credits import hydrate_track_credits
 from repositories.base import bump_catalog_version, get_connection
-from repositories.share_entities import IdentityNotClaimed, normalize_rel_path
+from repositories.share_entities import IdentityNotClaimed, normalize_rel_path, recovery_allowed, replacement_stem
 from services.cover_extractor import extract_cover_bytes
 from services.delivery_service import observe
 from services.embedding_queue_service import publish_import_analysis
@@ -441,11 +442,22 @@ async def stage_audio_from_link(url: str, staging_dir: Path) -> Tuple[Path, str,
     return normalized_path, digest, detected_ext
 
 
-def _sha256_file(path: Path) -> str:
+def _sha256_file(path, expected_stat=None) -> Optional[str]:
+    """Do not certify a file that was swapped or edited while we read it."""
     h = hashlib.sha256()
-    with path.open("rb") as handle:
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as handle:
+        before = os.fstat(handle.fileno())
+        if not stat.S_ISREG(before.st_mode):
+            return None
+        expected = delivery.fingerprint(expected_stat or before)
+        if delivery.fingerprint(before) != expected:
+            return None
         while chunk := handle.read(1024 * 1024):
             h.update(chunk)
+        if delivery.fingerprint(os.fstat(handle.fileno())) != expected:
+            return None
+    if delivery.fingerprint(os.lstat(path)) != expected:
+        return None
     return h.hexdigest()
 
 
@@ -573,16 +585,17 @@ def _choose_target_rel_path(conn, track_id, old_rel_path, root, checksum, new_ex
             ).fetchone()
         )
 
+    stem = None
     if not old_rel_path.startswith("telegram/"):
-        stem = re.sub(r"\.puuk-[0-9a-f]{12}$", "", os.path.splitext(old_rel_path)[0])
+        stem = replacement_stem(conn, track_id, old_rel_path)
         for candidate in (stem + new_ext, f"{stem}.puuk-{checksum[:12]}{new_ext}"):
             if available(candidate):
-                return candidate
+                return candidate, os.path.basename(stem)
 
     base = f"telegram/{checksum[:2]}/{checksum}"
     for candidate in (base + new_ext, f"{base}-{uuid.uuid4().hex[:8]}{new_ext}"):
         if available(candidate):
-            return candidate
+            return candidate, os.path.basename(stem) if stem else None
     raise _http_error(409, "replacement_path_busy", "Путь к новому файлу уже занят.")
 
 
@@ -594,19 +607,22 @@ def _sync_directory(directory):
         os.close(fd)
 
 
-def _file_identity(st):
-    # Linking and unlinking the staging name both change ctime.
-    return f"{st.st_dev}:{st.st_ino}:{st.st_size}:{st.st_mtime_ns}"
-
-
-def _reserve_cleanup(conn, track_id, rel_path, st):
+def _reserve_cleanup(conn, track_id, rel_path, st, checksum, *, staged=False):
+    # The staging link changes ctime twice. A retired original has no such
+    # exception. Both require a byte-for-byte match after detaching the name.
+    identity = delivery.fingerprint(st)
+    reservation = json.dumps({
+        "token": uuid.uuid4().hex,
+        "identity": identity[:4] if staged else identity,
+        "sha256": checksum,
+    }, separators=(",", ":"))
     conn.execute(
         "INSERT INTO track_replacement_cleanup(rel_path, track_id, fingerprint) VALUES (?,?,?)",
-        (rel_path, track_id, _file_identity(st)),
+        (rel_path, track_id, reservation),
     )
 
 
-def _install_replacement(source_path, root, track_id, rel_path):
+def _install_replacement(source_path, root, track_id, rel_path, checksum):
     """Reserve the exact inode before making it visible to other processes."""
     target = validate_safe_path(rel_path, root)
     if target != os.path.join(root, rel_path):
@@ -620,37 +636,82 @@ def _install_replacement(source_path, root, track_id, rel_path):
         with delivery.transaction(time.monotonic() + 0.5) as conn:
             if _path_in_use(conn, rel_path, root):
                 raise _http_error(409, "replacement_path_busy", "Путь к новому файлу уже занят.")
-            _reserve_cleanup(conn, track_id, rel_path, staged_stat)
+            _reserve_cleanup(conn, track_id, rel_path, staged_stat, checksum, staged=True)
         # link is atomic and cannot replace a file created since path selection.
         os.link(staged.name, target)
+    installed = os.lstat(target)
+    if delivery.fingerprint(installed)[:4] != delivery.fingerprint(staged_stat)[:4]:
+        raise _http_error(409, "replacement_conflict", "Файл изменился во время замены.")
     _sync_directory(parent)
-    return target, staged_stat
+    return target, installed
+
+
+def _remove_reserved_file(root, rel_path, reservation):
+    """Detach a reserved name, then verify the actual contents outside SQLite."""
+    path = validate_safe_path(rel_path, root)
+    if path != os.path.join(root, rel_path):
+        return False
+    try:
+        record = json.loads(reservation)
+        token, expected, checksum = record["token"], record["identity"], record["sha256"]
+        if (not re.fullmatch("[0-9a-f]{32}", token) or len(expected) not in (4, 5)
+                or not re.fullmatch("[0-9a-f]{64}", checksum)):
+            return False
+    except (ValueError, KeyError, TypeError):
+        # Pre-upgrade rows lack a content identity. Never delete by inode alone.
+        return not os.path.lexists(path)
+
+    parent = os.path.dirname(path)
+    detached = os.path.join(parent, ".puuk-retired-" + token)
+    with delivery.transaction(time.monotonic() + .5) as conn:
+        if _path_in_use(conn, rel_path, root):
+            return False
+        if not os.path.lexists(detached):
+            try:
+                current = os.lstat(path)
+            except FileNotFoundError:
+                return True
+            if delivery.fingerprint(current)[:len(expected)] != expected:
+                return False
+            os.rename(path, detached)
+            _sync_directory(parent)
+
+    # Rename changes ctime. The original path may have been swapped just
+    # before rename, or an interrupted cleanup may have left a changed file.
+    moved = os.lstat(detached)
+    if (delivery.fingerprint(moved)[:4] != expected[:4]
+            or _sha256_file(detached, moved) != checksum):
+        try:
+            os.link(detached, path, follow_symlinks=False)
+        except FileExistsError:
+            return False
+        _sync_directory(parent)
+        if os.path.samestat(os.lstat(path), os.lstat(detached)):
+            os.unlink(detached)
+            _sync_directory(parent)
+        return False
+    os.remove(detached)
+    _sync_directory(parent)
+    return not os.path.lexists(path)
 
 
 def _cleanup_replacements(track_id, root):
-    """Caller owns the track lock. SQLite determines which file is expendable."""
+    """Caller owns the track lock. A reservation excludes scans until cleanup."""
     try:
-        with delivery.transaction(time.monotonic() + 0.5) as conn:
+        with closing(get_connection()) as conn:
             pending = conn.execute(
                 "SELECT rel_path, fingerprint FROM track_replacement_cleanup WHERE track_id=?",
                 (track_id,),
             ).fetchall()
-            for rel_path, expected in pending:
-                path = validate_safe_path(rel_path, root)
-                if path != os.path.join(root, rel_path) or _path_in_use(conn, rel_path, root):
-                    # Keep the reservation. A later scan must not claim a path
-                    # while the exact old inode still needs reconciliation.
-                    continue
-                try:
-                    if _file_identity(os.stat(path, follow_symlinks=False)) != expected:
-                        # A different file now occupies this path. Leave the
-                        # durable row for diagnosis instead of deleting it.
-                        continue
-                    os.remove(path)
-                    _sync_directory(os.path.dirname(path))
-                except FileNotFoundError:
-                    pass
-                conn.execute("DELETE FROM track_replacement_cleanup WHERE rel_path=?", (rel_path,))
+        for rel_path, expected in pending:
+            if not _remove_reserved_file(root, rel_path, expected):
+                logger.warning("Replacement cleanup blocked for track %s", track_id)
+                continue
+            with delivery.transaction(time.monotonic() + .5) as conn:
+                conn.execute(
+                    "DELETE FROM track_replacement_cleanup WHERE rel_path=? AND track_id=? AND fingerprint=?",
+                    (rel_path, track_id, expected),
+                )
     except Exception:
         # The durable reservation still blocks scans. A restart can retry safely.
         logger.exception("Deferred audio replacement cleanup for %s", track_id)
@@ -669,14 +730,15 @@ def reconcile_replacements():
             logger.warning("Audio replacement still busy for %s", track_id)
 
 
-def _switch_replacement_path(conn, db_track, root, old_rel, old_stat, new_rel, staged_stat):
+def _switch_replacement_path(conn, db_track, root, old_rel, old_stat, old_checksum, new_rel, staged_stat):
     """Transfer ownership and the cleanup reservation in the same transaction."""
     track_id = db_track["id"]
     current = db.get_track(track_id, conn=conn)
-    if (not current or any(current.get(field) != db_track.get(field)
+    if (not current or not recovery_allowed(track_id, conn=conn)
+            or any(current.get(field) != db_track.get(field)
                            for field in ("file_path", "file_size", "file_mtime_ns", "added_by_user_id"))
             or _path_in_use(conn, new_rel, root)
-            or _file_identity(os.stat(os.path.join(root, new_rel), follow_symlinks=False)) != _file_identity(staged_stat)):
+            or delivery.fingerprint(os.lstat(os.path.join(root, new_rel))) != delivery.fingerprint(staged_stat)):
         raise _http_error(409, "replacement_conflict", "Трек изменился во время замены.")
     delivery.reserve_retirement(conn, track_id)
     changed = conn.execute(
@@ -700,7 +762,7 @@ def _switch_replacement_path(conn, db_track, root, old_rel, old_stat, new_rel, s
     if not _path_in_use(conn, old_rel, root):
         conn.execute("INSERT INTO retired_import_paths VALUES (?,?)", (old_rel, track_id))
         if old_stat:
-            _reserve_cleanup(conn, track_id, old_rel, old_stat)
+            _reserve_cleanup(conn, track_id, old_rel, old_stat, old_checksum)
     conn.execute(
         "INSERT INTO track_mutation_journal(track_id,status,old_size,old_mtime_ns) VALUES (?,'committed',?,?)",
         (track_id, old_stat.st_size if old_stat else None, old_stat.st_mtime_ns if old_stat else None),
@@ -763,6 +825,8 @@ def _commit_track_replacement(
         )
 
     final_checksum = _sha256_file(prepared_path)
+    if not final_checksum:
+        raise _http_error(409, "replacement_conflict", "Файл изменился во время замены.")
     try:
         old_rel_path = normalize_rel_path(db_track.get("file_path"))
     except IdentityNotClaimed:
@@ -770,24 +834,30 @@ def _commit_track_replacement(
 
     with track_mutation_lock(track_id, effective_dir):
         # A basename or Qdrant fallback is not proof of ownership of the old file.
-        old_stat = None
+        old_stat = old_checksum = None
         if old_abs_path == os.path.join(effective_dir, old_rel_path) and os.path.isfile(old_abs_path):
-            old_stat = os.stat(old_abs_path)
+            old_stat = os.lstat(old_abs_path)
+            version = delivery.ready_version(track_id, old_stat)
+            old_checksum = version and version["content_version"] or _sha256_file(old_abs_path, old_stat)
+            if not old_checksum:
+                raise _http_error(409, "replacement_conflict", "Файл изменился во время замены.")
         try:
             with closing(get_connection()) as conn:
-                new_rel_path = _choose_target_rel_path(
+                new_rel_path, fallback_title = _choose_target_rel_path(
                     conn, track_id, old_rel_path, effective_dir, final_checksum, detected_ext
                 )
             new_abs_path, staged_stat = _install_replacement(
-                prepared_path, effective_dir, track_id, new_rel_path
+                prepared_path, effective_dir, track_id, new_rel_path, final_checksum
             )
             actual_meta = read_audio_metadata(new_abs_path)
+            if getattr(actual_meta, "title_from_filename", False):
+                actual_meta.title = fallback_title or db_track.get("title") or actual_meta.title
             actual_meta.file_size = staged_stat.st_size
             actual_meta.file_mtime_ns = staged_stat.st_mtime_ns
 
             with delivery.transaction() as conn:
                 _switch_replacement_path(
-                    conn, db_track, effective_dir, old_rel_path, old_stat, new_rel_path, staged_stat
+                    conn, db_track, effective_dir, old_rel_path, old_stat, old_checksum, new_rel_path, staged_stat
                 )
 
                 if metadata_mode == "from_audio":
@@ -927,6 +997,8 @@ async def replace_track_audio(
         raise _http_error(404, "track_not_found", "Трек не найден.")
 
     check_track_edit_permissions(db_track, current_user)
+    if not recovery_allowed(track_id):
+        raise _http_error(409, "replacement_conflict", "Не удалось подтвердить путь трека.")
 
     effective_dir = get_music_dir()
     temp_root = os.path.join(effective_dir, ".tmp_mutations")

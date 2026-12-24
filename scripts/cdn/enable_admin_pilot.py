@@ -5,6 +5,7 @@ Root operator tool. Existing media is read only; no library warm-up, credentials
 or signed URLs in output. Leaves delivery enabled only after readiness and a real
 admin CDN ticket/range check pass. Physical client acceptance remains separate.
 """
+from contextlib import closing
 from datetime import datetime, timezone
 import http.client
 import importlib.util
@@ -35,7 +36,7 @@ def main():
     values = dict(s.split('=', 1) for s in old.decode().splitlines() if '=' in s and not s.startswith('#'))
     if any(values.get(k) != v for k, v in {'CDN_DELIVERY_ENABLED': 'false', 'CDN_ORIGIN_ENABLED': 'true', 'CDN_PURGE_ENABLED': 'true'}.items()):
         raise ValueError('direct_protected_origin_purge_required')
-    with sqlite3.connect('file:' + str(mode.DB) + '?mode=ro', uri=True, timeout=1) as db:
+    with closing(sqlite3.connect('file:' + str(mode.DB) + '?mode=ro', uri=True, timeout=1)) as db:
         if db.execute('SELECT username,role FROM users WHERE id=1').fetchone() != ('admin', 'admin'):
             raise ValueError('admin_identity_changed')
         track = db.execute("SELECT t.id,t.file_path,v.content_version,v.content_length FROM tracks t JOIN delivery_versions v ON t.id=v.track_id WHERE v.state='ready' AND v.content_length>100 AND t.file_path NOT LIKE '.cdn-acceptance/%' ORDER BY v.content_length LIMIT 1").fetchone()
@@ -61,7 +62,7 @@ def main():
                 pid = mode.command('systemctl', 'show', 'puuk-brain', '--property=MainPID', '--value')
                 env = dict(os.fsdecode(s).split('=', 1) for s in Path('/proc/' + pid + '/environ').read_bytes().split(b'\0') if b'=' in s)
                 flags = all(env.get(k) == v for k, v in {'CDN_DELIVERY_ENABLED': 'true', 'CDN_PILOT_USER_IDS': '1', 'CDN_DELIVERY_EPOCH': epoch, 'CDN_ORIGIN_ENABLED': 'true', 'CDN_PURGE_ENABLED': 'true'}.items())
-                with sqlite3.connect('file:' + str(mode.DB) + '?mode=ro', uri=True, timeout=1) as db:
+                with closing(sqlite3.connect('file:' + str(mode.DB) + '?mode=ro', uri=True, timeout=1)) as db:
                     row = db.execute("SELECT value FROM delivery_control WHERE key='purge_heartbeat'").fetchone()
                 if flags and row and started <= float(row[0]) <= time.time():
                     break

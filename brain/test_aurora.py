@@ -1,4 +1,5 @@
 """The visual genre hint is independent of playlist membership and ranking."""
+from contextlib import closing
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -75,7 +76,7 @@ def test_lookup_uses_audio_for_an_untagged_track_without_changing_metadata(api_c
     assert calls[0]["ids"] == [track_id] and calls[0]["with_vectors"]
     assert db.get_track(track_id) == before
     assert api_client.get(path + str(uuid.uuid4())).json() == {"aurora_family": None}
-    with db.get_connection() as conn:
+    with closing(db.get_connection()) as conn, conn:
         conn.execute("UPDATE tracks SET audio_review_blocked=1 WHERE id=?", (track_id,))
     assert api_client.get(path + track_id).json() == {"aurora_family": None}
     assert len(calls) == 1

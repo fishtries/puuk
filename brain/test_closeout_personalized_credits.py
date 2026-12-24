@@ -5,6 +5,7 @@ artists_revision/album_artists/album_artists_revision, а смешанный
 Qdrant+SQLite refill отдавал незагидратированные строки.
 """
 import test_db_path  # noqa: F401
+from contextlib import closing
 from types import SimpleNamespace
 
 import pytest
@@ -28,7 +29,7 @@ def library(tmp_path, monkeypatch):
     monkeypatch.setenv('MUSIC_DIR', str(tmp_path))
     monkeypatch.setenv('PUUK_DB_PATH', str(tmp_path / 'test.db'))
     schema.init_db()
-    with get_connection() as conn:
+    with closing(get_connection()) as conn, conn:
         conn.execute("INSERT INTO albums(id,title,album_artist) VALUES (1,'Shared','Album Owner')")
         conn.execute("INSERT INTO albums(id,title,album_artist) VALUES (2,'Other','Other Owner')")
         conn.execute("INSERT INTO albums(id,title,album_artist) VALUES (3,'Empty','Empty Owner')")
@@ -43,14 +44,14 @@ def library(tmp_path, monkeypatch):
     for tid, album_id, names in spec:
         tracks.add_or_update_track(
             tid, str(tmp_path / (tid + '.mp3')), tid, album_id, 'stale', genre='Rock')
-        with get_connection() as conn:
+        with closing(get_connection()) as conn, conn:
             if names:
                 state = credits.get_credit_states('track', [tid], conn=conn)[tid]
                 credits.replace_artist_credits(
                     conn, 'track', tid, [{'name': n} for n in names],
                     expected_revision=state['revision'])
     # Ручное обнуление трековых кредов, в т.ч. пустой список [].
-    with get_connection() as conn:
+    with closing(get_connection()) as conn, conn:
         state = credits.get_credit_states('track', ['empty'], conn=conn)['empty']
         credits.replace_artist_credits(conn, 'track', 'empty', [], expected_revision=state['revision'])
         # Независимые альбомные креды (не совпадают с именем исполнителя).

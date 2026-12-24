@@ -11,14 +11,17 @@ import json
 import os
 import re
 import socket
+from contextlib import closing
 from functools import lru_cache
 from urllib.parse import urlparse
 from typing import Optional, Dict, Any, Tuple
 import requests
 from fastapi import HTTPException, status
-from colorthief import ColorThief
+from services.cover_colors import ColorThief
 
 import db
+from repositories import share_entities
+from repositories.base import read_connection
 from metadata import (
     AudioMetadata,
     MetadataPatch,
@@ -215,6 +218,28 @@ def _album_for_audio_metadata(db_track, meta):
     return db.resolve_album(meta.album, album_artist=observed_artist, year=meta.year)
 
 
+def restore_replacement_title(meta: AudioMetadata, track, *, conn=None, title_cleared=False):
+    """Keep the logical title even when a replacement file has no title tag."""
+    if not track or not getattr(meta, "title_from_filename", False):
+        return
+    with read_connection(conn) as conn:
+        if not conn.execute("""
+            SELECT 1 FROM track_mutation_journal AS j
+            WHERE j.track_id=? AND j.status='committed'
+              AND EXISTS (SELECT 1 FROM retired_import_paths WHERE track_id=j.track_id)
+            LIMIT 1
+        """, (track["id"],)).fetchone():
+            return
+        path = track["file_path"]
+        # A cleared tag and an old row containing the generated file stem
+        # both need the logical filename, not a previously displayed title.
+        if (title_cleared or not track.get("title")
+                or track["title"] == os.path.splitext(os.path.basename(path))[0]):
+            meta.title = os.path.basename(share_entities.replacement_stem(conn, track["id"], path))
+        else:
+            meta.title = track["title"]
+
+
 def get_track_metadata_details(track_id: str, current_user: Optional[Dict[str, Any]], base_url: str = "") -> Dict[str, Any]:
     """
     Reads track details. For the editor, reads live from audio file on disk
@@ -232,25 +257,22 @@ def get_track_metadata_details(track_id: str, current_user: Optional[Dict[str, A
     
     from services.delivery_service import observe
     with track_mutation_lock(track_id, effective_dir):
+        if not share_entities.recovery_allowed(track_id):
+            raise HTTPException(status_code=404, detail="Track not found")
         observe(track_id, abs_path)
+        actual_meta = read_audio_metadata(abs_path)
+        stat = os.stat(abs_path)
 
-    # Read live from disk
-    actual_meta = read_audio_metadata(abs_path)
-
-    # Check for desynchronization
-    file_stem = os.path.splitext(os.path.basename(abs_path))[0]
-    stat = os.stat(abs_path)
-    if stat.st_mtime_ns != db_track.get("file_mtime_ns") or stat.st_size != db_track.get("file_size"):
-        # Auto-resync SQLite with actual file state
-        album_id = _album_for_audio_metadata(db_track, actual_meta)
-
-        if (not actual_meta.title or actual_meta.title == file_stem) and db_track.get("title"):
+        if (not actual_meta.title or getattr(actual_meta, "title_from_filename", False)) and db_track.get("title"):
             actual_meta.title = db_track["title"]
-        if (not actual_meta.artist or actual_meta.artist == "Неизвестный исполнитель") and db_track.get("artist"):
-            actual_meta.artist = db_track["artist"]
 
-        db.update_track_metadata_from_audio(track_id, actual_meta, album_id=album_id, cover_version_inc=False)
-        db_track = db.get_track(track_id)
+        if stat.st_mtime_ns != db_track.get("file_mtime_ns") or stat.st_size != db_track.get("file_size"):
+            # Keep the live read and auto-resync under the same file lock.
+            album_id = _album_for_audio_metadata(db_track, actual_meta)
+            if (not actual_meta.artist or actual_meta.artist == "Неизвестный исполнитель") and db_track.get("artist"):
+                actual_meta.artist = db_track["artist"]
+            db.update_track_metadata_from_audio(track_id, actual_meta, album_id=album_id, cover_version_inc=False)
+            db_track = db.get_track(track_id)
 
     from services.telegram_import_service import CATALOG_FIELDS, has_catalog_metadata, track_cover
     if has_catalog_metadata(track_id):
@@ -261,11 +283,10 @@ def get_track_metadata_details(track_id: str, current_user: Optional[Dict[str, A
 
     album_name = actual_meta.album or "Unknown Album"
     if not actual_meta.album and db_track.get("album_id"):
-        conn = db.get_connection()
-        c = conn.cursor()
-        c.execute("SELECT title FROM albums WHERE id = ?", (db_track["album_id"],))
-        alb = c.fetchone()
-        conn.close()
+        with closing(db.get_connection()) as conn:
+            c = conn.cursor()
+            c.execute("SELECT title FROM albums WHERE id = ?", (db_track["album_id"],))
+            alb = c.fetchone()
         if alb and alb["title"]:
             album_name = alb["title"]
 
@@ -287,10 +308,6 @@ def get_track_metadata_details(track_id: str, current_user: Optional[Dict[str, A
         except Exception:
             auto_genres_val = None
 
-    effective_title = actual_meta.title
-    if (not effective_title or effective_title == file_stem) and db_track.get("title"):
-        effective_title = db_track["title"]
-
     effective_artist = actual_meta.artist
     if (not effective_artist or effective_artist == "Неизвестный исполнитель") and db_track.get("artist"):
         effective_artist = db_track["artist"]
@@ -306,7 +323,7 @@ def get_track_metadata_details(track_id: str, current_user: Optional[Dict[str, A
         "album_artists": artist_shares(credit_row.get("album_artists", [])),
         "album_artists_revision": credit_row.get("album_artists_revision", 0),
         "id": track_id,
-        "title": effective_title or db_track["title"],
+        "title": actual_meta.title or db_track["title"],
         "artist": credit_row.get("artist", ""),
         "album": album_name,
         "album_artist": credit_row.get("album_artist", ""),
@@ -501,6 +518,8 @@ def mutate_track_metadata(track_id: str, payload, current_user: Dict[str, Any], 
         import time
         try:
             with delivery.transaction(time.monotonic()+.1) as conn:
+                if not share_entities.recovery_allowed(track_id, conn=conn):
+                    raise HTTPException(409, detail="Конфликт при восстановлении аудиофайла")
                 delivery.reserve_retirement(conn, track_id)
                 journal_id = conn.execute("INSERT INTO track_mutation_journal(track_id,status,old_size,old_mtime_ns) VALUES (?,'prepared',?,?)", (track_id,stat.st_size,stat.st_mtime_ns)).lastrowid
         except (TimeoutError,):
@@ -509,6 +528,7 @@ def mutate_track_metadata(track_id: str, payload, current_user: Dict[str, Any], 
         try:
             actual_meta = safe_replace_audio_file(abs_path, patch)
             db.update_mutation_journal(journal_id, "replaced")
+            restore_replacement_title(actual_meta, db_track, title_cleared="title" in fs)
 
             # Sync SQLite with actual metadata
             album_id = None
@@ -582,7 +602,10 @@ def resync_track_from_disk(track_id: str, current_user: Optional[Dict[str, Any]]
     abs_path, effective_dir = resolve_track_file_path(db_track)
 
     with track_mutation_lock(track_id, effective_dir):
+        if not share_entities.recovery_allowed(track_id):
+            raise HTTPException(409, detail="Конфликт при восстановлении аудиофайла")
         actual_meta = read_audio_metadata(abs_path)
+        restore_replacement_title(actual_meta, db_track)
         from services.delivery_service import observe
         observe(track_id, abs_path, retry_failed=True)
         album_id = _album_for_audio_metadata(db_track, actual_meta)

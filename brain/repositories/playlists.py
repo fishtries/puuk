@@ -12,53 +12,48 @@ def get_all_playlists(user_id: int = None):
     Если user_id не указан — возвращает все плейлисты.
     Каждая запись дополнена track_count (число связей в playlist_tracks).
     """
-    conn = get_connection()
-    cursor = conn.cursor()
-    if user_id is not None:
-        cursor.execute("""
-            SELECT p.*, (p.user_id = ? OR EXISTS (
-                SELECT 1 FROM user_saved_playlists s WHERE s.user_id = ? AND s.playlist_id = p.id
-            )) AS is_saved, (
-                SELECT COUNT(*) FROM playlist_tracks pt WHERE pt.playlist_id = p.id
-            ) AS track_count, (
-                SELECT pt.track_id FROM playlist_tracks pt WHERE pt.playlist_id = p.id
-                ORDER BY pt.position ASC, pt.id ASC LIMIT 1
-            ) AS cover_track_id
-            FROM playlists p
-            WHERE p.user_id = ? OR p.is_public = 1
-            ORDER BY p.created_at DESC
-        """, (user_id, user_id, user_id))
-    else:
-        cursor.execute("""
-            SELECT p.*, (
-                SELECT COUNT(*) FROM playlist_tracks pt WHERE pt.playlist_id = p.id
-            ) AS track_count
-            FROM playlists p
-            ORDER BY p.created_at DESC
-        """)
-    playlists = [dict(row) for row in cursor.fetchall()]
-    conn.close()
-    return playlists
+    with closing(get_connection()) as conn:
+        cursor = conn.cursor()
+        if user_id is not None:
+            cursor.execute("""
+                SELECT p.*, (p.user_id = ? OR EXISTS (
+                    SELECT 1 FROM user_saved_playlists s WHERE s.user_id = ? AND s.playlist_id = p.id
+                )) AS is_saved, (
+                    SELECT COUNT(*) FROM playlist_tracks pt WHERE pt.playlist_id = p.id
+                ) AS track_count, (
+                    SELECT pt.track_id FROM playlist_tracks pt WHERE pt.playlist_id = p.id
+                    ORDER BY pt.position ASC, pt.id ASC LIMIT 1
+                ) AS cover_track_id
+                FROM playlists p
+                WHERE p.user_id = ? OR p.is_public = 1
+                ORDER BY p.created_at DESC
+            """, (user_id, user_id, user_id))
+        else:
+            cursor.execute("""
+                SELECT p.*, (
+                    SELECT COUNT(*) FROM playlist_tracks pt WHERE pt.playlist_id = p.id
+                ) AS track_count
+                FROM playlists p
+                ORDER BY p.created_at DESC
+            """)
+        return [dict(row) for row in cursor.fetchall()]
 
 def create_playlist(name: str, user_id: int = 1, is_public: bool = False):
-    conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute("""
-        INSERT INTO playlists (name, user_id, is_public)
-        VALUES (?, ?, ?)
-    """, (name, user_id, 1 if is_public else 0))
-    conn.commit()
-    playlist_id = cursor.lastrowid
-    conn.close()
-    return playlist_id
+    with closing(get_connection()) as conn:
+        cursor = conn.cursor()
+        cursor.execute("""
+            INSERT INTO playlists (name, user_id, is_public)
+            VALUES (?, ?, ?)
+        """, (name, user_id, 1 if is_public else 0))
+        conn.commit()
+        return cursor.lastrowid
 
 def get_playlist(playlist_id: int):
-    conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute("""SELECT p.*, EXISTS(SELECT 1 FROM telegram_playlist_imports i
-        WHERE i.playlist_id=p.id) AS is_imported FROM playlists p WHERE p.id=?""", (playlist_id,))
-    row = cursor.fetchone()
-    conn.close()
+    with closing(get_connection()) as conn:
+        cursor = conn.cursor()
+        cursor.execute("""SELECT p.*, EXISTS(SELECT 1 FROM telegram_playlist_imports i
+            WHERE i.playlist_id=p.id) AS is_imported FROM playlists p WHERE p.id=?""", (playlist_id,))
+        row = cursor.fetchone()
     return dict(row) if row else None
 
 
@@ -75,19 +70,17 @@ def save_playlist_to_library(user_id: int, playlist_id: int):
         return True
 
 def get_playlist_tracks(playlist_id: int):
-    conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute(f"""
-        SELECT {TRACK_SUMMARY_COLUMNS}, a.title AS album, pt.added_at, pt.id AS playlist_entry_id
-        FROM tracks t
-        JOIN playlist_tracks pt ON t.id = pt.track_id
-        LEFT JOIN albums a ON a.id = t.album_id
-        WHERE pt.playlist_id = ?
-        ORDER BY pt.position ASC, pt.id ASC
-    """, (playlist_id,))
-    tracks = hydrate_track_credits([dict(row) for row in cursor.fetchall()], conn=conn)
-    conn.close()
-    return tracks
+    with closing(get_connection()) as conn:
+        cursor = conn.cursor()
+        cursor.execute(f"""
+            SELECT {TRACK_SUMMARY_COLUMNS}, a.title AS album, pt.added_at, pt.id AS playlist_entry_id
+            FROM tracks t
+            JOIN playlist_tracks pt ON t.id = pt.track_id
+            LEFT JOIN albums a ON a.id = t.album_id
+            WHERE pt.playlist_id = ?
+            ORDER BY pt.position ASC, pt.id ASC
+        """, (playlist_id,))
+        return hydrate_track_credits([dict(row) for row in cursor.fetchall()], conn=conn)
 
 def add_track_to_playlist(playlist_id: int, track_id: str) -> bool:
     return add_playlist_entry(playlist_id, track_id) is not None
@@ -95,8 +88,8 @@ def add_track_to_playlist(playlist_id: int, track_id: str) -> bool:
 
 def add_playlist_entry(playlist_id: int, track_id: str) -> int | None:
     conn = get_connection()
-    cursor = conn.cursor()
     try:
+        cursor = conn.cursor()
         conn.execute("BEGIN IMMEDIATE")
         removed = cursor.execute("""SELECT slot FROM telegram_playlist_positions
             WHERE playlist_id=? AND track_id=? AND removed=1 ORDER BY source_rank LIMIT 1""",
@@ -138,8 +131,8 @@ def reorder_playlist_tracks(playlist_id: int, track_ids: list, *, by_entry=False
     Возвращает True, если порядок успешно записан (одна транзакция).
     """
     conn = get_connection()
-    cursor = conn.cursor()
     try:
+        cursor = conn.cursor()
         conn.execute("BEGIN IMMEDIATE")
         cursor.execute("SELECT id FROM playlists WHERE id = ?", (playlist_id,))
         if cursor.fetchone() is None:
@@ -185,22 +178,20 @@ def _remember_removed_slots(conn, playlist_id, removed):
         WHERE playlist_id=? AND slot=?""", [(playlist_id, row[0]) for row in removed if row[0]])
 
 def delete_playlist(playlist_id: int):
-    conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute("DELETE FROM playlists WHERE id = ?", (playlist_id,))
-    conn.commit()
-    conn.close()
+    with closing(get_connection()) as conn:
+        cursor = conn.cursor()
+        cursor.execute("DELETE FROM playlists WHERE id = ?", (playlist_id,))
+        conn.commit()
 
 def update_playlist(playlist_id: int, new_name: str, is_public: bool = None):
-    conn = get_connection()
-    cursor = conn.cursor()
-    if is_public is not None:
-        cursor.execute("""
-            UPDATE playlists
-            SET name = ?, is_public = ?
-            WHERE id = ?
-        """, (new_name, 1 if is_public else 0, playlist_id))
-    else:
-        cursor.execute("UPDATE playlists SET name = ? WHERE id = ?", (new_name, playlist_id))
-    conn.commit()
-    conn.close()
+    with closing(get_connection()) as conn:
+        cursor = conn.cursor()
+        if is_public is not None:
+            cursor.execute("""
+                UPDATE playlists
+                SET name = ?, is_public = ?
+                WHERE id = ?
+            """, (new_name, 1 if is_public else 0, playlist_id))
+        else:
+            cursor.execute("UPDATE playlists SET name = ? WHERE id = ?", (new_name, playlist_id))
+        conn.commit()

@@ -4,6 +4,7 @@ Registry rows never cascade or get reused. Path ownership is retired separately,
 so a deliberate import after deletion obtains a fresh identity.
 """
 import os
+import re
 import uuid
 from repositories.base import get_connection
 
@@ -27,6 +28,19 @@ def normalize_rel_path(path):
     return path
 
 
+def replacement_stem(conn, track_id, rel_path):
+    """Only undo a generated suffix if this track owned the unsuffixed path."""
+    stem = os.path.splitext(rel_path)[0]
+    original = re.sub(r"\.puuk-[0-9a-f]{12}$", "", stem)
+    if original != stem:
+        rows = conn.execute(
+            "SELECT rel_path FROM retired_import_paths WHERE track_id=?", (track_id,)
+        )
+        if any(os.path.splitext(row[0])[0] == original for row in rows):
+            return original
+    return stem
+
+
 def register(conn, entity_type, public_id):
     key = str(public_id)
     row = conn.execute('SELECT state FROM share_entities WHERE entity_type=? AND public_id=?', (entity_type,key)).fetchone()
@@ -39,8 +53,13 @@ def recovery_allowed(track_id, *, conn=None):
     own = conn is None
     conn = get_connection() if own else conn
     try:
-        row = conn.execute("SELECT state FROM share_entities WHERE entity_type='track' AND public_id=?", (str(track_id),)).fetchone()
-        return row is None or row['state'] == 'active'
+        # A rolled-back DELETE may still own only its backup. Neither a live
+        # registry entry nor an old media ticket proves ownership of the path.
+        return bool(conn.execute("""
+            SELECT NOT EXISTS (SELECT 1 FROM track_deletion_files WHERE track_id=?1)
+               AND NOT EXISTS (SELECT 1 FROM share_entities
+                               WHERE entity_type='track' AND public_id=?1 AND state<>'active')
+        """, (str(track_id),)).fetchone()[0])
     finally:
         if own:
             conn.close()
@@ -50,10 +69,20 @@ def claim_track_identity(conn, rel_path, source, expected_track_id=None):
     rel_path = normalize_rel_path(rel_path)
     if source not in ('import','recovery'):
         raise ValueError('invalid_ingest_source')
-    if conn.execute('SELECT 1 FROM retired_import_paths WHERE rel_path=?', (rel_path,)).fetchone():
+    # Older catalogs may not yet have a claim. Reserve the name as well as
+    # the track ID until deletion recovery has verified the original inode.
+    reserved, pending = conn.execute("""
+        SELECT EXISTS (SELECT 1 FROM retired_import_paths WHERE rel_path=?1)
+            OR EXISTS (SELECT 1 FROM track_replacement_cleanup WHERE rel_path=?1),
+               EXISTS (SELECT 1 FROM track_deletion_files)
+    """, (rel_path,)).fetchone()
+    if reserved:
         return None
-    if conn.execute('SELECT 1 FROM track_replacement_cleanup WHERE rel_path=?', (rel_path,)).fetchone():
-        return None
+    if pending:
+        from config import get_effective_music_dir
+        path = os.path.join(get_effective_music_dir(), rel_path)
+        if conn.execute("SELECT 1 FROM track_deletion_files WHERE original_path=?", (path,)).fetchone():
+            return None
     claim = conn.execute('SELECT track_id FROM track_path_claims WHERE rel_path=?', (rel_path,)).fetchone()
     if source == 'recovery':
         if expected_track_id is None or not recovery_allowed(expected_track_id, conn=conn):

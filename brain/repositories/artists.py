@@ -220,10 +220,10 @@ def save_profile(artist_id, profile):
 
 def replace_artwork_atomically(artist_id: str, staged_path: str, target_path: str, *, profile=None, credit=None) -> int:
     """Serialize artwork replacement and its version update across processes."""
-    conn = get_connection()
     backup_path = f"{target_path}.{uuid.uuid4().hex}.bak"
     had_previous = False
     installed = False
+    conn = get_connection()
     try:
         conn.execute("BEGIN IMMEDIATE")
         if os.path.exists(target_path):
@@ -267,9 +267,9 @@ def _discard_artwork_backup(path: str) -> None:
 
 
 def remove_artwork_atomically(artist_id: str, path: str) -> None:
-    conn = get_connection()
     backup_path = f"{path}.{uuid.uuid4().hex}.bak"
     moved = False
+    conn = get_connection()
     try:
         conn.execute("BEGIN IMMEDIATE")
         if os.path.exists(path):

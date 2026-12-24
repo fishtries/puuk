@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
-from colorthief import ColorThief
+from services.cover_colors import ColorThief
 from fastapi import HTTPException
 from PIL import Image
 

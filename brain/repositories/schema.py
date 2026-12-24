@@ -1,4 +1,5 @@
 """Schema bootstrap: tables, indexes, migrations, default admin seeding."""
+from contextlib import closing
 import os
 import secrets
 import sys
@@ -225,7 +226,11 @@ def _ensure_playlist_track_positions(cursor):
 
 def init_db():
     """Создает схему БД, применяет миграции, сеет дефолтного админа."""
-    conn = get_connection()
+    with closing(get_connection()) as conn:
+        _initialize_schema(conn)
+
+
+def _initialize_schema(conn):
     cursor = conn.cursor()
 
     # 1. Режим WAL для высокой производительности и параллельного чтения
@@ -491,4 +496,3 @@ def init_db():
     cursor.execute("UPDATE playlists SET user_id = ? WHERE user_id IS NULL", (admin_id,))
 
     conn.commit()
-    conn.close()

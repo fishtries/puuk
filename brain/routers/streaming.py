@@ -19,6 +19,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Query
 from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel
 from repositories.base import read_connection
+from repositories.share_entities import recovery_allowed
 from services.recommendation_service import client
 from services.cover_extractor import (
     PREVIEW_JPEG_QUALITY, extract_cover_bytes, extract_cover_preview, resize_cover_image, extract_dominant_hex,
@@ -190,6 +191,8 @@ def get_cover_art(
     # Pair the ETag with imported artwork from the same snapshot. Close it
     # before resolving files, contacting Qdrant or decoding the image.
     with read_connection() as conn:
+        if not recovery_allowed(track_id, conn=conn):
+            raise HTTPException(status_code=404, detail="Трек не найден")
         db_track = db.get_track_cover_identity(track_id, conn=conn)
         etag = _cover_etag(track_id, db_track)
         if size is not None:
@@ -245,7 +248,10 @@ def get_track_color(
         raise HTTPException(status_code=400, detail="Невалидный track_id")
 
     # 1. Проверяем наличие закешированного цвета в SQLite
-    db_track = db.get_track(track_id)
+    with read_connection() as conn:
+        if not recovery_allowed(track_id, conn=conn):
+            raise HTTPException(status_code=404, detail="Трек не найден")
+        db_track = db.get_track(track_id, conn=conn)
     if db_track and db_track.get("cover_color"):
         return {"color": db_track["cover_color"]}
 

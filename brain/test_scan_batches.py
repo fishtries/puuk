@@ -207,11 +207,13 @@ def test_changed_point_cannot_reset_another_revision_during_publication(library,
     assert db.get_catalog_version() == expected["version"]
 
 
-@pytest.mark.parametrize("mode", ["fresh", "sftp", "stale", "ambiguous", "invalid", "wrong_path"])
+@pytest.mark.parametrize("mode", [
+    "fresh", "sftp", "stale", "ambiguous", "restored_second", "restored_fraction", "invalid", "wrong_path",
+])
 def test_file_stamp_update_preserves_only_verified_recent_worker_results(library, mode):
     path, tid = make_file(library, "measured.mp3")
-    timestamp = 1_700_000_000_050_000_000
     second = 1_700_000_000_000_000_000
+    timestamp = second if mode == "restored_second" else second + 210_000_000
     os.utime(path, ns=(timestamp, timestamp))
     size = path.stat().st_size
     payload = dict(
@@ -224,6 +226,10 @@ def test_file_stamp_update_preserves_only_verified_recent_worker_results(library
     )
     if mode == "stale":
         payload["loudness_file_mtime_ns"] -= 1
+    if mode.startswith("restored_"):
+        # A previous worker copied the original file's timestamp from SQLite
+        # while measuring a different recording within the same second.
+        payload["file_mtime_ns"] = second + 800_000_000
     client = Mock()
     client.retrieve.return_value = [SimpleNamespace(id=tid, payload=payload, vector=[0.7] * 400)]
     scan._scan_once(client, library)

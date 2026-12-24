@@ -15,7 +15,7 @@ logger = logging.getLogger(__name__)
 
 TARGET_LUFS: float = -14.0
 MAX_BOOST_DB: float = 12.0
-MAX_ATTENUATION_DB: float = -12.0
+MAX_ATTENUATION_DB: float = -18.0
 TRUE_PEAK_CEILING_DB: float = -1.0
 ANALYSIS_VERSION: str = "r128-v1"
 MIN_MEASURABLE_LUFS: float = -70.0  # Audio below -70 LUFS (near digital silence) is considered non-measurable
@@ -55,13 +55,9 @@ class LoudnessMeasurement:
 
 
 def calculate_normalization_gain(measured_lufs: float, true_peak_db: float) -> float:
-    """Calculates safe normalization gain in dB.
+    """Attenuate toward target LUFS, limiting only boosts by true peak.
 
-    1. Base correction = TARGET_LUFS - measured_lufs
-    2. Clamp to [MAX_ATTENUATION_DB, MAX_BOOST_DB]
-    3. Peak safety limit = TRUE_PEAK_CEILING_DB - true_peak_db
-    4. Safe gain = min(clamped_gain, safe_gain_by_peak)
-    5. Final clamp to [MAX_ATTENUATION_DB, MAX_BOOST_DB]
+    A track at or below target never gets quieter, even above the peak ceiling.
     """
     if (
         measured_lufs is None
@@ -75,21 +71,12 @@ def calculate_normalization_gain(measured_lufs: float, true_peak_db: float) -> f
             f"Invalid measurement values: lufs={measured_lufs}, tp={true_peak_db}"
         )
 
-    # 1. Base gain
     raw_gain = TARGET_LUFS - measured_lufs
-
-    # 2. First clamp to [-12, +12]
-    clamped_raw_gain = max(MAX_ATTENUATION_DB, min(MAX_BOOST_DB, raw_gain))
-
-    # 3. Peak safety: ceiling is -1 dBTP
-    safe_gain_by_peak = TRUE_PEAK_CEILING_DB - true_peak_db
-
-    # 4. Limit by peak
-    normalization_gain = min(clamped_raw_gain, safe_gain_by_peak)
-
-    # 5. Final clamp to [-12, +12]
-    final_gain = max(MAX_ATTENUATION_DB, min(MAX_BOOST_DB, normalization_gain))
-
+    if raw_gain <= 0:
+        final_gain = max(MAX_ATTENUATION_DB, raw_gain)
+    else:
+        safe_boost_by_peak = max(0.0, TRUE_PEAK_CEILING_DB - true_peak_db)
+        final_gain = min(MAX_BOOST_DB, raw_gain, safe_boost_by_peak)
     return round(final_gain, 2)
 
 
@@ -187,6 +174,7 @@ def measure_file_loudness(
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
             text=True,
+            errors="replace",  # File metadata in stderr can contain non-UTF-8 bytes.
             timeout=timeout,
             check=False,
         )

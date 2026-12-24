@@ -10,13 +10,13 @@ sys.path.insert(0, os.path.dirname(__file__))
 import test_db_path  # noqa: F401 — изолирует тестовую БД, должен идти до db/config
 
 import db
-from _test_wave_fixtures import use_local_wave_catalog
+from _test_wave_fixtures import empty_wave_catalog, use_local_wave_catalog
 import auth
 from security import hash_password
 from api import app, apply_diversity_penalty
 from user_profile import compute_user_embedding, should_recompute_embedding
 from fastapi.testclient import TestClient
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 class TestWavePersonalization(unittest.TestCase):
     @classmethod
@@ -157,7 +157,8 @@ class TestWavePersonalization(unittest.TestCase):
             "listen_duration_ms": 75000,
             "track_duration_ms": 180000
         }
-        resp = self.client.post("/api/wave/feedback", json=payload, headers=self.headers)
+        with patch("routers.wave.get_qdrant_client", empty_wave_catalog):
+            resp = self.client.post("/api/wave/feedback", json=payload, headers=self.headers)
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(resp.json(), {"status": "ok"})
 

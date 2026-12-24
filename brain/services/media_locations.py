@@ -207,11 +207,12 @@ def _read_ingest_metadata(safe_path, source, payload, deadline):
         if payload:
             # File tags win when present; payload only fills unknown legacy tags.
             for field in ('title','artist','album','album_artist','year'):
-                if not getattr(meta,field,None) or getattr(meta,field,None) in ('Неизвестный исполнитель','Неизвестный альбом') or (field=='title' and meta.title==os.path.splitext(os.path.basename(safe_path))[0]):
+                if not getattr(meta,field,None) or getattr(meta,field,None) in ('Неизвестный исполнитель','Неизвестный альбом') or (field=='title' and getattr(meta,'title_from_filename',False)):
                     setattr(meta,field,payload.get(field) or getattr(meta,field,None))
     else:
         data=payload or {}
         meta=AudioMetadata(title=str(data.get('title') or os.path.splitext(os.path.basename(safe_path))[0]),
+            title_from_filename=not data.get('title'),
             artist=str(data.get('artist') or ''),album=str(data.get('album') or data.get('album_title') or ''),
             album_artist=data.get('album_artist') or data.get('albumartist'),year=data.get('year'),
             genre=data.get('genre'),duration=float(data.get('duration') or 0),lyrics=data.get('lyrics'))
@@ -304,6 +305,9 @@ def ingest_music_file(file_path, *, source, expected_track_id=None, payload=None
                                 and conn.execute('SELECT 1 FROM telegram_track_imports WHERE track_id=?',
                                                  (canonical,)).fetchone()):
                             return previous
+                        if previous and getattr(meta, 'title_from_filename', False):
+                            from services.track_metadata_service import restore_replacement_title
+                            restore_replacement_title(meta, previous, conn=conn)
                         album_id=resolve_import_album(canonical,meta.album,meta.album_artist,year=meta.year,
                             artist_source=payload_artist_source(payload,'album_artists') if payload else audio_artist_source(meta,album=True),conn=conn) if meta.album else None
                         if album_id and conn.execute('SELECT 1 FROM telegram_album_detachments WHERE track_id=? AND album_id=?',

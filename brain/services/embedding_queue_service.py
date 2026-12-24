@@ -11,8 +11,8 @@ Design constraints:
     placeholders; the worker performs the actual analysis.
   * The Qdrant client is always injected so the logic is testable without a
     live instance.
-  * Reconciliation leaves existing points untouched. A replacement import
-    may refresh payload fields on an existing point, preserving the vector.
+  * Reconciliation restores missing-file jobs once audio is available again.
+    It preserves existing vectors and leaves ready and active jobs untouched.
 
 Concurrency note: the minimum supported Qdrant client lacks conditional
 "insert only if absent" upserts. Full reconciles are serialized per process.
@@ -48,6 +48,8 @@ DEFAULT_LOUDNESS_ANALYSIS_VERSION = "r128-v1"
 RETRIEVE_BATCH_SIZE = 250
 UPSERT_BATCH_SIZE = 100
 _CANONICAL_UUID = re.compile(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}")
+_RECORDING_FIELDS = ("file_path", "file_size", "file_mtime_ns")
+_QUEUE_FIELDS = ["needs_embedding", "embedding_status"]
 
 # Serializes reconciles inside a single process (API periodic task, scan, bot).
 _RECONCILE_LOCK = threading.Lock()
@@ -97,6 +99,26 @@ def coerce_point_id(track_id: Any) -> Optional[Any]:
         if 0 <= value < 2 ** 64:
             return value
     return None
+
+
+def recording_filter(point_id, payload, **state) -> Optional[models.Filter]:
+    """Return no selector when Qdrant cannot match the original fields exactly."""
+    conditions = [models.HasIdCondition(has_id=[point_id])]
+    identity = {key: payload.get(key) for key in _RECORDING_FIELDS}
+    for key, value in {**identity, **state}.items():
+        if value is None:
+            # Legacy points may have neither file stamp. A newer stamped point
+            # with the same path must not match this unstamped job.
+            conditions.append(models.IsEmptyCondition(is_empty=models.PayloadField(key=key)))
+        elif (type(value) not in (bool, int, str)
+              or (type(value) is int and not -(2**63) <= value < 2**63)
+              or (key == "file_path" and not isinstance(value, str))):
+            # Never round a float timestamp or drop a field from the condition.
+            logger.warning("Некорректное поле %s в точке Qdrant %s, пропускаю.", key, point_id)
+            return None
+        else:
+            conditions.append(models.FieldCondition(key=key, match=models.MatchValue(value=value)))
+    return models.Filter(must=conditions)
 
 
 def _resolve_audio_file(file_path: Any, music_root: str) -> Optional[Tuple[str, os.stat_result]]:
@@ -190,20 +212,16 @@ def _build_payload(track: Any, rel_path: str, stat: os.stat_result) -> Dict[str,
     return payload
 
 
-def retrieve_existing_keys(client, point_ids: List[Any]) -> set:
-    """Returns the string keys of ids that already exist in Qdrant.
-
-    Any read failure is surfaced as ``EmbeddingQueueError``: treating an error
-    as "no points" would overwrite live vectors with zero placeholders.
-    """
-    keys: set = set()
+def _retrieve_points(client, point_ids, *, fields=False):
+    """Never treat a read error as permission to overwrite a live vector."""
+    points = {}
     for start in range(0, len(point_ids), RETRIEVE_BATCH_SIZE):
         batch = point_ids[start:start + RETRIEVE_BATCH_SIZE]
         try:
             records = client.retrieve(
                 collection_name=COLLECTION_NAME,
                 ids=batch,
-                with_payload=False,
+                with_payload=fields,
                 with_vectors=False,
             )
         except Exception as exc:  # noqa: BLE001 - boundary: normalize client errors
@@ -215,8 +233,16 @@ def retrieve_existing_keys(client, point_ids: List[Any]) -> set:
             pid = record.id if record.id in requested else coerce_point_id(record.id)
             if pid not in requested:
                 raise EmbeddingQueueError("Неожиданный ID в ответе Qdrant при сверке очереди")
-            keys.add(str(pid))
-    return keys
+            points[str(pid)] = (record.payload or {}) if fields else {}
+    return points
+
+
+def retrieve_existing_keys(client, point_ids: List[Any]) -> set:
+    return set(_retrieve_points(client, point_ids))
+
+
+def _missing_file_job(payload):
+    return payload.get("needs_embedding") is True and payload.get("embedding_status") == "missing_file"
 
 
 class _Candidate(NamedTuple):
@@ -224,6 +250,7 @@ class _Candidate(NamedTuple):
     track: Any
     relative: str
     fingerprint: list[int]
+    retry: bool = False
 
 
 def _valid_candidates(tracks, root, counters):
@@ -248,21 +275,26 @@ def _valid_candidates(tracks, root, counters):
 
 
 def _catalog_file(track):
-    return track["file_path"], track["file_size"], track["file_mtime_ns"]
+    return tuple(_value(track, key) for key in _RECORDING_FIELDS)
 
 
-def _upsert_placeholders(client, batch, root, catalog, details) -> Tuple[int, int]:
+def _publish_candidates(client, batch, root, catalog, details) -> Tuple[int, int]:
     """Preserve newly ready vectors and skip recordings that changed during I/O."""
-    recheck = retrieve_existing_keys(client, [item.point_id for item in batch])
-    batch = [item for item in batch if str(item.point_id) not in recheck]
-    if not batch:
-        return 0, 0
+    fields = [*_QUEUE_FIELDS, *_RECORDING_FIELDS] if any(item.retry for item in batch) else False
+    recheck = _retrieve_points(client, [item.point_id for item in batch], fields=fields)
     if catalog is not None:
         ids = [item.track["id"] for item in batch]
         current = {row["id"]: _catalog_file(row) for row in get_embedding_candidates(catalog, ids)}
 
-    points = []
+    points, retries = [], []
+    invalid = 0
     for item in batch:
+        existing = recheck.get(str(item.point_id))
+        if item.retry:
+            if not existing or not _missing_file_job(existing):
+                continue
+        elif existing is not None:
+            continue
         track = item.track
         if catalog is not None:
             key = item.track["id"]
@@ -273,17 +305,39 @@ def _upsert_placeholders(client, batch, root, catalog, details) -> Tuple[int, in
         stat = _verified_file_stat(track["file_path"], root, item.relative, item.fingerprint)
         if stat is None:
             continue
+        if item.retry:
+            # Preserve the vector and unrelated payload, including a loudness
+            # result that may have arrived while the file was unavailable.
+            changes = {"embedding_status": None}
+            if _catalog_file(existing) != (item.relative, stat.st_size, stat.st_mtime_ns):
+                changes.update(_build_payload(track, item.relative, stat), auto_genres=None, auto_genre_status=None)
+            selector = recording_filter(item.point_id, existing, needs_embedding=True, embedding_status="missing_file")
+            if selector is None:
+                invalid += 1
+                continue
+            retries.append(models.SetPayloadOperation(set_payload=models.SetPayload(filter=selector, payload=changes)))
+            continue
         points.append(PointStruct(
             id=item.point_id, vector=[0.0] * VECTOR_SIZE, payload=_build_payload(track, item.relative, stat)
         ))
-    if not points:
-        return 0, 0
-    try:
-        client.upsert(collection_name=COLLECTION_NAME, points=points, wait=True)
-        return len(points), 0
-    except Exception as exc:  # noqa: BLE001 - boundary: keep processing other batches
-        logger.error("Не удалось записать %d точек очереди Qdrant: %s", len(points), exc)
-        return 0, len(points)
+    completed = 0
+    if points:
+        # Publish missing IDs immediately after the recheck. Only the
+        # conditional retries below can safely wait for another network call.
+        try:
+            client.upsert(collection_name=COLLECTION_NAME, points=points, wait=True)
+            completed += len(points)
+        except Exception as exc:
+            logger.error("Не удалось записать %d точек очереди Qdrant: %s", len(points), exc)
+    if retries:
+        try:
+            results = client.batch_update_points(collection_name=COLLECTION_NAME, update_operations=retries, wait=True)
+            if len(results) != len(retries):
+                raise EmbeddingQueueError("Неполный ответ Qdrant при восстановлении заданий")
+            completed += sum(r.status == models.UpdateStatus.COMPLETED for r in results)
+        except Exception as exc:
+            logger.error("Не удалось вернуть %d заданий в очередь Qdrant: %s", len(retries), exc)
+    return completed, invalid + len(points) + len(retries) - completed
 
 
 def _empty_counters() -> Dict[str, int]:
@@ -306,12 +360,10 @@ def enqueue_missing_tracks(
     limit: Optional[int] = None,
     catalog=None,
 ) -> Dict[str, Any]:
-    """Creates Qdrant queue points for tracks that lack one.
+    """Create absent queue points and unblock jobs that lost their file.
 
-    Existing points are left untouched so vectors and processing state survive a
-    repeated reconciliation. Only tracks whose audio file is present inside the
-    music root and whose id is a valid Qdrant point id can be enqueued. For a
-    catalog pass, read full metadata only for IDs to be written.
+    Only tracks with a valid Qdrant ID and a file inside the music root
+    can be enqueued. Read full metadata only for IDs to be written.
     """
     counters = _empty_counters()
     counters["dry_run"] = bool(dry_run)
@@ -323,11 +375,14 @@ def enqueue_missing_tracks(
     missing = 0
     # Finish all existence checks before any writes. Retain only actionable gaps.
     while batch := list(islice(candidates, RETRIEVE_BATCH_SIZE)):
-        existing = retrieve_existing_keys(client, [item.point_id for item in batch])
-        counters["existing"] += len(existing)
+        existing = _retrieve_points(client, [item.point_id for item in batch], fields=_QUEUE_FIELDS)
         for item in batch:
-            if str(item.point_id) in existing:
-                continue
+            payload = existing.get(str(item.point_id))
+            if payload is not None:
+                if not _missing_file_job(payload):
+                    counters["existing"] += 1
+                    continue
+                item = item._replace(retry=True)
             missing += 1
             if not dry_run and (limit is None or limit < 0 or missing <= limit):
                 to_create.append(item)
@@ -351,7 +406,7 @@ def enqueue_missing_tracks(
                 details = {row["id"]: row for row in rows}
         for start in range(0, len(page), UPSERT_BATCH_SIZE):
             batch = page[start:start + UPSERT_BATCH_SIZE]
-            created, failed = _upsert_placeholders(client, batch, root, catalog, details)
+            created, failed = _publish_candidates(client, batch, root, catalog, details)
             counters["enqueued"] += created
             counters["failed"] += failed
     logger.info("Очередь embedding: %s", counters)
@@ -386,6 +441,7 @@ def _delete_import_jobs(jobs):
         conn.executemany("""
             DELETE FROM telegram_import_analysis
             WHERE track_id=:track_id AND revision=:revision AND refresh=:refresh
+              AND NOT EXISTS (SELECT 1 FROM track_deletion_files WHERE track_id=:track_id)
               AND EXISTS (SELECT 1 FROM tracks WHERE id=:track_id AND audio_review_blocked=0
                           AND file_path=:file_path AND file_size IS :file_size
                           AND file_mtime_ns IS :file_mtime_ns)
@@ -397,7 +453,9 @@ def _pending_imports(root):
         rows = conn.execute("""
             SELECT i.track_id, i.revision, i.refresh, t.file_path, t.file_size, t.file_mtime_ns
             FROM telegram_import_analysis i JOIN tracks t ON t.id=i.track_id
-            WHERE t.audio_review_blocked=0 LIMIT 20
+            WHERE t.audio_review_blocked=0
+              AND NOT EXISTS (SELECT 1 FROM track_deletion_files WHERE track_id=t.id)
+            LIMIT 20
         """).fetchall()
     pending, obsolete = {}, []
     for row in rows:
@@ -485,7 +543,7 @@ def _write_imports(client, jobs, points, root):
             logger.warning("Не удалось подготовить импорт %s: %s", tid, exc)
             continue
         if pid in points:
-            payload.update(auto_genres=None, auto_genre_status=None)
+            payload.update(auto_genres=None, auto_genre_status=None, embedding_status=None)
             operation = models.SetPayloadOperation(set_payload=models.SetPayload(points=[pid], payload=payload))
         else:
             point = PointStruct(id=pid, vector=[0.0] * VECTOR_SIZE, payload=payload)

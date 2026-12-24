@@ -143,50 +143,44 @@ def add_or_get_album(title, cover_path=None, album_artist=None, year=None) -> in
 
 
 def get_all_albums():
-    conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute("SELECT * FROM albums ORDER BY title COLLATE NOCASE")
-    albums = hydrate_album_credits([dict(row) for row in cursor.fetchall()], conn=conn)
-    conn.close()
-    return albums
+    with closing(get_connection()) as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT * FROM albums ORDER BY title COLLATE NOCASE")
+        return hydrate_album_credits([dict(row) for row in cursor.fetchall()], conn=conn)
 
 
 def get_album(album_id) -> Optional[Dict[str, Any]]:
-    conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute("SELECT * FROM albums WHERE id = ?", (album_id,))
-    row = cursor.fetchone()
-    conn.close()
+    with closing(get_connection()) as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT * FROM albums WHERE id = ?", (album_id,))
+        row = cursor.fetchone()
     return dict(row) if row else None
 
 
 def find_album_by_identity(title, album_artist=None) -> Optional[Dict[str, Any]]:
-    conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute(
-        "SELECT * FROM albums WHERE title_normalized = ? AND album_artist_normalized = ?",
-        (normalize_text(title), normalize_text(album_artist)),
-    )
-    row = cursor.fetchone()
-    conn.close()
+    with closing(get_connection()) as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT * FROM albums WHERE title_normalized = ? AND album_artist_normalized = ?",
+            (normalize_text(title), normalize_text(album_artist)),
+        )
+        row = cursor.fetchone()
     return dict(row) if row else None
 
 
 def get_album_tracks(album_id):
-    conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute(f"""
-        SELECT {TRACK_SUMMARY_COLUMNS}, a.title AS album, a.album_artist AS album_title_artist,
-            t.added_by_user_id, manual.position AS manual_position
-        FROM tracks t
-        LEFT JOIN albums a ON a.id = t.album_id
-        LEFT JOIN album_track_order manual ON manual.album_id = t.album_id AND manual.track_id = t.id
-        WHERE t.album_id = ?
-        {TRACKS_ORDER_SQL}
-    """, (album_id,))
-    tracks = hydrate_track_credits([dict(row) for row in cursor.fetchall()], conn=conn)
-    conn.close()
-    return tracks
+    with closing(get_connection()) as conn:
+        cursor = conn.cursor()
+        cursor.execute(f"""
+            SELECT {TRACK_SUMMARY_COLUMNS}, a.title AS album, a.album_artist AS album_title_artist,
+                t.added_by_user_id, manual.position AS manual_position
+            FROM tracks t
+            LEFT JOIN albums a ON a.id = t.album_id
+            LEFT JOIN album_track_order manual ON manual.album_id = t.album_id AND manual.track_id = t.id
+            WHERE t.album_id = ?
+            {TRACKS_ORDER_SQL}
+        """, (album_id,))
+        return hydrate_track_credits([dict(row) for row in cursor.fetchall()], conn=conn)
 
 
 def save_album_to_library(user_id: int, album_id: int):
@@ -315,19 +309,17 @@ def update_album_fields(album_id, title=None, album_artist=None, year=UNCHANGED)
         params.append(year)
     params.append(album_id)
 
-    conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute(
-        f"UPDATE albums SET {', '.join(set_clauses)} WHERE id = ?",
-        tuple(params),
-    )
-    ingest_artist_credits(conn, 'album', album_id, legacy_artist_source(new_artist))
-    # Название альбома видно в DTO каталога треков (поле album) — двигаем версию.
-    bump_catalog_version(conn)
-    conn.commit()
-    updated = get_album(album_id)
-    conn.close()
-    return updated
+    with closing(get_connection()) as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            f"UPDATE albums SET {', '.join(set_clauses)} WHERE id = ?",
+            tuple(params),
+        )
+        ingest_artist_credits(conn, 'album', album_id, legacy_artist_source(new_artist))
+        # Название альбома видно в DTO каталога треков (поле album) — двигаем версию.
+        bump_catalog_version(conn)
+        conn.commit()
+    return get_album(album_id)
 
 
 def rebind_tracks_to_album(track_ids: List[str], target_album_id) -> int:
@@ -440,14 +432,17 @@ def backfill_album_identities(*, conn=None) -> int:
     - в конце создаётся уникальный индекс идентичности.
     Повторный запуск — no-op. Возвращает число слитых дубликатов.
     """
-    own = conn is None
-    conn = get_connection() if own else conn
+    if conn is not None:
+        return _backfill_album_identities(conn, commit=False)
+    with closing(get_connection()) as conn:
+        return _backfill_album_identities(conn, commit=True)
+
+
+def _backfill_album_identities(conn, *, commit: bool) -> int:
     cursor = conn.cursor()
     cursor.execute("PRAGMA table_info(albums)")
     cols = {row["name"].lower() for row in cursor.fetchall()}
     if "title_normalized" not in cols:
-        if own:
-            conn.close()
         return 0
 
     cursor.execute("SELECT id, title, album_artist, year FROM albums")
@@ -477,7 +472,7 @@ def backfill_album_identities(*, conn=None) -> int:
             normalize_text(display_artist),
             album["id"],
         ))
-    if own:
+    if commit:
         conn.commit()
 
     cursor.execute(
@@ -506,7 +501,7 @@ def backfill_album_identities(*, conn=None) -> int:
                 alias_album(conn, dup['id'], keeper['id'])
             cursor.execute("DELETE FROM albums WHERE id = ?", (dup["id"],))
             merged += 1
-    if own:
+    if commit:
         conn.commit()
 
     if has_registry:
@@ -517,15 +512,13 @@ def backfill_album_identities(*, conn=None) -> int:
         DELETE FROM albums
         WHERE id NOT IN (SELECT DISTINCT album_id FROM tracks WHERE album_id IS NOT NULL)
     """)
-    if own:
+    if commit:
         conn.commit()
 
     cursor.execute(
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_albums_identity "
         "ON albums(title_normalized, album_artist_normalized)"
     )
-    if own:
+    if commit:
         conn.commit()
-    if own:
-        conn.close()
     return merged

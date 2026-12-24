@@ -1,4 +1,5 @@
 """«Моя Волна» personalization: user taste embeddings, wave feedback, track stats."""
+from contextlib import closing
 from typing import Optional, Any
 
 try:
@@ -13,11 +14,10 @@ def get_user_embedding(user_id: int) -> Optional[Any]:
     """Получить кэшированный 400-мерный вектор пользователя из SQLite."""
     if np is None:
         return None
-    conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute("SELECT embedding_vector FROM user_embeddings WHERE user_id = ?", (user_id,))
-    row = cursor.fetchone()
-    conn.close()
+    with closing(get_connection()) as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT embedding_vector FROM user_embeddings WHERE user_id = ?", (user_id,))
+        row = cursor.fetchone()
     if not row or not row["embedding_vector"]:
         return None
     try:
@@ -55,11 +55,10 @@ def set_user_embedding(user_id: int, embedding: Any, track_count: int, source_re
 
 def get_user_embedding_metadata(user_id: int) -> Optional[dict]:
     """Получить метаданные эмбеддинга (track_count, updated_at) для проверки необходимости пересчета."""
-    conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute("SELECT track_count, updated_at, source_revision FROM user_embeddings WHERE user_id = ?", (user_id,))
-    row = cursor.fetchone()
-    conn.close()
+    with closing(get_connection()) as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT track_count, updated_at, source_revision FROM user_embeddings WHERE user_id = ?", (user_id,))
+        row = cursor.fetchone()
     if not row:
         return None
     return dict(row)
@@ -173,48 +172,45 @@ def get_user_listening_history(user_id: int, limit: int = 100) -> list[str]:
     Получить ID треков, отражающих позитивный интерес пользователя:
     треки из user_history + качественные прослушивания из user_wave_feedback.
     """
-    conn = get_connection()
-    cursor = conn.cursor()
-    window = _taste_window(conn, user_id)
-    cursor.execute(f"""
-        SELECT track_id
-        FROM (
-            SELECT track_id, played_at as ts
-            FROM user_history h
-            WHERE user_id = :user_id AND {_NEW_HISTORY} AND {_UNPAIRED_START}
-            UNION ALL
-            SELECT track_id, CASE WHEN playback_id IS NULL THEN created_at ELSE occurred_at END as ts
-            FROM user_wave_feedback
-            WHERE user_id = :user_id AND {_NEW_FEEDBACK} AND (
-                event_type != 'skip'
-                OR (track_duration_ms > 0 AND (listen_duration_ms * 1.0 / track_duration_ms) >= 0.3)
+    with closing(get_connection()) as conn:
+        cursor = conn.cursor()
+        window = _taste_window(conn, user_id)
+        cursor.execute(f"""
+            SELECT track_id
+            FROM (
+                SELECT track_id, played_at as ts
+                FROM user_history h
+                WHERE user_id = :user_id AND {_NEW_HISTORY} AND {_UNPAIRED_START}
+                UNION ALL
+                SELECT track_id, CASE WHEN playback_id IS NULL THEN created_at ELSE occurred_at END as ts
+                FROM user_wave_feedback
+                WHERE user_id = :user_id AND {_NEW_FEEDBACK} AND (
+                    event_type != 'skip'
+                    OR (track_duration_ms > 0 AND (listen_duration_ms * 1.0 / track_duration_ms) >= 0.3)
+                )
             )
-        )
-        ORDER BY julianday(ts) DESC
-        LIMIT :limit
-    """, dict(window, limit=limit))
-    track_ids = [row["track_id"] for row in cursor.fetchall()]
-    conn.close()
-    return track_ids
+            ORDER BY julianday(ts) DESC
+            LIMIT :limit
+        """, dict(window, limit=limit))
+        return [row["track_id"] for row in cursor.fetchall()]
 
 def get_recent_artists(user_id: int, limit: int = 5) -> list[str]:
     """Получить список последних звучавших исполнителей для diversity boost."""
-    conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute(f"""
-        SELECT t.artist
-        FROM (
-            SELECT track_id, julianday(played_at) as ts FROM user_history h WHERE user_id = ? AND {_UNPAIRED_START}
-            UNION ALL
-            SELECT track_id, julianday(CASE WHEN playback_id IS NULL THEN created_at ELSE occurred_at END) as ts FROM user_wave_feedback WHERE user_id = ?
-            ORDER BY ts DESC
-            LIMIT ?
-        ) recent
-        JOIN tracks t ON t.id = recent.track_id
-        WHERE t.artist IS NOT NULL AND t.artist != ''
-    """, (user_id, user_id, limit * 2))
-    rows = cursor.fetchall()
-    conn.close()
+    with closing(get_connection()) as conn:
+        cursor = conn.cursor()
+        cursor.execute(f"""
+            SELECT t.artist
+            FROM (
+                SELECT track_id, julianday(played_at) as ts FROM user_history h WHERE user_id = ? AND {_UNPAIRED_START}
+                UNION ALL
+                SELECT track_id, julianday(CASE WHEN playback_id IS NULL THEN created_at ELSE occurred_at END) as ts FROM user_wave_feedback WHERE user_id = ?
+                ORDER BY ts DESC
+                LIMIT ?
+            ) recent
+            JOIN tracks t ON t.id = recent.track_id
+            WHERE t.artist IS NOT NULL AND t.artist != ''
+        """, (user_id, user_id, limit * 2))
+        rows = cursor.fetchall()
     artists = []
     for r in rows:
         artist = r["artist"]
@@ -256,7 +252,8 @@ def get_recent_artist_counts(user_id: int, limit: int = 5) -> dict[str, int]:
 def update_track_stats(track_id: str, event_type: str, listen_pct: float, *, conn=None):
     """Обновить агрегированную глобальную статистику прослушиваний трека."""
     owned = conn is None
-    conn = conn or get_connection()
+    if owned:
+        conn = get_connection()
     try:
         cursor = conn.cursor()
         cursor.execute("SELECT * FROM track_stats WHERE track_id = ?", (track_id,))
@@ -297,18 +294,16 @@ def update_track_stats(track_id: str, event_type: str, listen_pct: float, *, con
 
 def get_user_profile_stats(user_id: int) -> dict:
     """Получить статистику персонализации вкуса пользователя для фронтенд-индикатора."""
-    conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute("SELECT track_count, updated_at, source_revision FROM user_embeddings WHERE user_id = ?", (user_id,))
-    meta = cursor.fetchone()
+    with closing(get_connection()) as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT track_count, updated_at, source_revision FROM user_embeddings WHERE user_id = ?", (user_id,))
+        meta = cursor.fetchone()
 
-    cursor.execute(f"SELECT COUNT(*) as total_feedback FROM user_wave_feedback WHERE user_id=:user_id AND {_NEW_FEEDBACK}", _taste_window(conn,user_id))
-    feedback_count = cursor.fetchone()["total_feedback"]
+        cursor.execute(f"SELECT COUNT(*) as total_feedback FROM user_wave_feedback WHERE user_id=:user_id AND {_NEW_FEEDBACK}", _taste_window(conn,user_id))
+        feedback_count = cursor.fetchone()["total_feedback"]
 
-    cursor.execute("SELECT COUNT(*) as fav_count FROM user_favorites WHERE user_id = ?", (user_id,))
-    fav_count = cursor.fetchone()["fav_count"]
-
-    conn.close()
+        cursor.execute("SELECT COUNT(*) as fav_count FROM user_favorites WHERE user_id = ?", (user_id,))
+        fav_count = cursor.fetchone()["fav_count"]
 
     track_count = meta["track_count"] if meta else feedback_count
     updated_at = meta["updated_at"] if meta else None
@@ -324,23 +319,21 @@ def get_user_profile_stats(user_id: int) -> dict:
 
 def get_wave_stats_summary() -> dict:
     """Получить общую сводную аналитику фидбека Волны для мониторинга."""
-    conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute("SELECT COUNT(*) as total FROM user_wave_feedback")
-    total_events = cursor.fetchone()["total"]
+    with closing(get_connection()) as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT COUNT(*) as total FROM user_wave_feedback")
+        total_events = cursor.fetchone()["total"]
 
-    cursor.execute("""
-        SELECT event_type, COUNT(*) as count,
-               AVG(CASE WHEN track_duration_ms > 0 THEN (listen_duration_ms * 1.0 / track_duration_ms) ELSE 0 END) as avg_pct
-        FROM user_wave_feedback
-        GROUP BY event_type
-    """)
-    breakdown = [dict(r) for r in cursor.fetchall()]
+        cursor.execute("""
+            SELECT event_type, COUNT(*) as count,
+                   AVG(CASE WHEN track_duration_ms > 0 THEN (listen_duration_ms * 1.0 / track_duration_ms) ELSE 0 END) as avg_pct
+            FROM user_wave_feedback
+            GROUP BY event_type
+        """)
+        breakdown = [dict(r) for r in cursor.fetchall()]
 
-    cursor.execute("SELECT COUNT(*) as active_profiles FROM user_embeddings")
-    active_profiles = cursor.fetchone()["active_profiles"]
-
-    conn.close()
+        cursor.execute("SELECT COUNT(*) as active_profiles FROM user_embeddings")
+        active_profiles = cursor.fetchone()["active_profiles"]
     return {
         "total_events": total_events,
         "active_profiles": active_profiles,

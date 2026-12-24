@@ -1,6 +1,7 @@
 """Regressions reproduced in the final artist-section review."""
 import test_db_path  # noqa: F401 — before db/config
 
+from contextlib import closing
 import json
 import time
 from unittest.mock import Mock
@@ -104,7 +105,7 @@ def test_failed_artwork_replace_preserves_previous_file_and_version(catalog, mon
         artists.replace_artwork_atomically(artist_id, str(staged), str(target))
     assert target.read_bytes() == b'old'
     assert not list(catalog.glob('*.bak'))
-    with db.get_connection() as conn:
+    with closing(db.get_connection()) as conn, conn:
         row = conn.execute('SELECT version FROM artist_artwork WHERE artist_id = ?', (artist_id,)).fetchone()
         assert row['version'] == 1
 
@@ -173,15 +174,15 @@ def test_artist_migration_on_v10_preserves_data_and_is_idempotent(tmp_path, monk
             filename for filename in listdir(path) if int(filename.split('_')[0]) <= 10
         ])
         db.init_db()
-    with db.get_connection() as conn:
+    with closing(db.get_connection()) as conn, conn:
         conn.execute("INSERT INTO tracks (id, file_path, title, artist) VALUES ('legacy-track', '/test/legacy.mp3', 'legacy-track', 'Legacy Artist')")
-    with db.get_connection() as conn:
+    with closing(db.get_connection()) as conn, conn:
         assert conn.execute('SELECT MAX(version) FROM schema_migrations').fetchone()[0] == 10
         assert not conn.execute("SELECT name FROM sqlite_master WHERE name='artist_play_starts'").fetchone()
     db.init_db()
     assert artists.record_play_start(1, 'legacy-track') == 'recorded'
     db.init_db()
-    with db.get_connection() as conn:
+    with closing(db.get_connection()) as conn, conn:
         assert conn.execute('SELECT COUNT(*) FROM schema_migrations WHERE version=11').fetchone()[0] == 1
         assert conn.execute('SELECT COUNT(*) FROM artist_play_starts').fetchone()[0] == 1
         foreign_keys = conn.execute('PRAGMA foreign_key_list(artist_play_starts)').fetchall()

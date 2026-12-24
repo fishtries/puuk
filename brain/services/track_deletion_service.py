@@ -1,9 +1,10 @@
 """Delete a track without retiring its identity before the local commit."""
 
-from contextlib import closing
+from contextlib import ExitStack, closing
 import hashlib
 import logging
 import os
+import shutil
 import time
 import uuid
 from typing import Dict, Any, List, Optional
@@ -91,31 +92,93 @@ def _backup_path(original, token):
     return os.path.join(os.path.dirname(original), ".puuk-delete-" + uuid.UUID(token).hex)
 
 
+class _DeletionConflict(Exception):
+    """Neither the backup nor a new occupant may be discarded on a retry."""
+
+
+def _owns_file(path, pending):
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return False
+    return (str(st.st_dev), str(st.st_ino)) == (pending["device"], pending["inode"])
+
+
+def _recover_detached(original, backup, pending):
+    """Recover a crash between renaming the public entry and unlinking it."""
+    detached = backup + ".detached"
+    if not os.path.lexists(detached):
+        return
+    if not _owns_file(detached, pending):
+        # A different inode arrived just before rename. Put it back only
+        # if another file has not already taken its place.
+        try:
+            os.link(detached, original, follow_symlinks=False)
+        except FileExistsError:
+            raise _DeletionConflict("New file occupies the original path") from None
+        _sync_parent(original)
+        os.unlink(detached)
+        _sync_parent(detached)
+        raise _DeletionConflict("File changed during deletion")
+    if not _owns_file(backup, pending):
+        raise _DeletionConflict("Deletion backup changed")
+    os.unlink(detached)
+    _sync_parent(detached)
+
+
 def _finish_deletion(track_id):
     """Caller holds the track lock. SQLite decides whether to restore or discard."""
-    with delivery.transaction(time.monotonic() + .25) as conn:
-        pending = conn.execute(
-            "SELECT * FROM track_deletion_files WHERE track_id=?", (track_id,)
-        ).fetchone()
-        if pending is None:
-            return
-        original = pending["original_path"]
-        if not _is_inside_roots(original, _deletion_roots()) or os.path.realpath(original) != original:
-            raise OSError("Deletion path is no longer safe")
-        backup = _backup_path(original, pending["token"])
-        if os.path.lexists(backup):
-            st = os.lstat(backup)
-            if (str(st.st_dev), str(st.st_ino)) != (pending["device"], pending["inode"]):
-                raise OSError("Deletion backup changed")
-            if db.get_track(track_id, conn=conn):
-                if not os.path.lexists(original):
-                    os.link(backup, original)
-                    _sync_parent(original)
-                elif not os.path.samefile(original, backup):
-                    raise OSError("New file occupies the original path")
-            os.unlink(backup)
-            _sync_parent(backup)
-        conn.execute("DELETE FROM track_deletion_files WHERE track_id=?", (track_id,))
+    with ExitStack() as files:
+        with delivery.transaction(time.monotonic() + .25) as conn:
+            pending = conn.execute(
+                "SELECT * FROM track_deletion_files WHERE track_id=?", (track_id,)
+            ).fetchone()
+            if pending is None:
+                return
+            original = pending["original_path"]
+            if not _is_inside_roots(original, _deletion_roots()) or os.path.realpath(original) != original:
+                raise _DeletionConflict("Deletion path is no longer safe")
+            backup = _backup_path(original, pending["token"])
+            _recover_detached(original, backup, pending)
+            restore = db.get_track(track_id, conn=conn) is not None
+            saved = None
+            if os.path.lexists(backup):
+                if not _owns_file(backup, pending):
+                    raise _DeletionConflict("Deletion backup changed")
+                if restore:
+                    if not os.path.lexists(original):
+                        try:
+                            os.link(backup, original)
+                        except FileExistsError:
+                            raise _DeletionConflict("New file occupies the original path") from None
+                        _sync_parent(original)
+                    if not _owns_file(original, pending):
+                        raise _DeletionConflict("New file occupies the original path")
+                    # Pin the bytes until after checking the restored name.
+                    saved = files.enter_context(open(backup, "rb"))
+                os.unlink(backup)
+                _sync_parent(backup)
+            if not restore or _owns_file(original, pending):
+                conn.execute("DELETE FROM track_deletion_files WHERE track_id=?", (track_id,))
+                return
+            if saved is None:
+                raise _DeletionConflict("Could not verify the original file")
+
+        # An external writer replaced the restored name during unlink. This
+        # exceptional copy runs outside the SQLite write transaction. Keep
+        # the journal and update its identity to the rescued backup.
+        with open(backup, "xb") as output:
+            shutil.copyfileobj(saved, output, 1024 * 1024)
+            output.flush()
+            os.fsync(output.fileno())
+            st = os.fstat(output.fileno())
+        _sync_parent(backup)
+        with delivery.transaction(time.monotonic() + .25) as conn:
+            conn.execute(
+                "UPDATE track_deletion_files SET device=?,inode=? WHERE track_id=? AND token=?",
+                (str(st.st_dev), str(st.st_ino), track_id, pending["token"]),
+            )
+        raise _DeletionConflict("New file occupies the original path")
 
 
 def reconcile_deletions():
@@ -126,6 +189,8 @@ def reconcile_deletions():
         try:
             with track_mutation_lock(track_id, get_effective_music_dir(), time.monotonic() + .25):
                 _finish_deletion(track_id)
+        except _DeletionConflict as exc:
+            logger.warning("Deletion recovery blocked for %s: %s", track_id, exc)
         except Exception:
             logger.exception("Could not reconcile deletion of %s", track_id)
 
@@ -137,6 +202,9 @@ def _delete_local(track_id, current_user, snapshot, roots, candidates, fingerpri
     # Persist the recovery key independently of the transaction that may roll back.
     if target:
         with delivery.transaction(time.monotonic() + .25) as conn:
+            if (_collect_deletion_candidates(snapshot["file_path"], roots) != candidates
+                    or delivery.fingerprint(os.lstat(target)) != fingerprint):
+                raise HTTPException(409, detail="Файл изменился во время удаления")
             conn.execute(
                 "INSERT INTO track_deletion_files(track_id,original_path,token,device,inode) "
                 "VALUES (?,?,?,?,?)",
@@ -171,12 +239,22 @@ def _delete_local(track_id, current_user, snapshot, roots, candidates, fingerpri
                 if (delivery.fingerprint(os.lstat(backup))[:4] != fingerprint[:4]
                         or not os.path.samefile(target, backup)):
                     raise HTTPException(409, detail="Файл изменился во время удаления")
-                os.remove(target)
+                # A writer outside our locks can swap the name after samefile().
+                # Unlink only the entry we actually moved and verified.
+                detached = backup + ".detached"
+                if os.path.lexists(detached):
+                    raise HTTPException(409, detail="Файл изменился во время удаления")
+                os.rename(target, detached)
+                if delivery.fingerprint(os.lstat(detached))[:4] != fingerprint[:4]:
+                    raise HTTPException(409, detail="Файл изменился во время удаления")
+                os.remove(detached)
                 _sync_parent(target)
     finally:
         if candidates:
             try:
                 _finish_deletion(track_id)
+            except _DeletionConflict as exc:
+                logger.warning("Deletion recovery blocked for %s: %s", track_id, exc)
             except Exception:
                 # Keep the journal for startup. A committed delete must not be undone.
                 logger.exception("Pending deletion recovery for %s", track_id)
@@ -193,14 +271,26 @@ def delete_track_everywhere(track_id: str, current_user: Dict[str, Any]) -> Dict
         raise HTTPException(status_code=404, detail="Трек не найден")
     check_track_edit_permissions(db_track, current_user)
     roots = _deletion_roots()
-    candidates = _collect_deletion_candidates(db_track.get("file_path"), roots)
-    if len(candidates) > 1:
-        raise HTTPException(409, detail="Найдено несколько файлов с совпадающим именем")
     try:
         rel = share_entities.normalize_rel_path(db_track["file_path"])
     except share_entities.IdentityNotClaimed:
         rel = "unavailable-" + track_id
     path_key = "ingest-path-" + hashlib.sha256(rel.encode()).hexdigest()
+    # Resolve an interrupted operation before selecting a target or issuing a
+    # second remote delete. A conflict must keep both files and the journal.
+    with closing(db.get_connection()) as conn:
+        pending = conn.execute("SELECT 1 FROM track_deletion_files WHERE track_id=?", (track_id,)).fetchone()
+    if pending:
+        try:
+            with track_mutation_lock(track_id, roots[0], time.monotonic() + .25):
+                _finish_deletion(track_id)
+        except _DeletionConflict:
+            raise HTTPException(409, detail="Конфликт при восстановлении аудиофайла") from None
+        except TimeoutError:
+            raise HTTPException(503, detail="Delivery busy", headers={"Retry-After": "1"}) from None
+    candidates = _collect_deletion_candidates(db_track.get("file_path"), roots)
+    if len(candidates) > 1:
+        raise HTTPException(409, detail="Найдено несколько файлов с совпадающим именем")
     fingerprint = delivery.fingerprint(os.lstat(candidates[0])) if candidates else None
 
     # Keep the existing 502 contract. No irreversible SQLite or file changes on failure.
@@ -220,6 +310,8 @@ def delete_track_everywhere(track_id: str, current_user: Dict[str, Any]) -> Dict
               track_mutation_lock(track_id, roots[0], deadline)):
             _finish_deletion(track_id)
             return _delete_local(track_id, current_user, db_track, roots, candidates, fingerprint)
+    except _DeletionConflict:
+        raise HTTPException(409, detail="Конфликт при восстановлении аудиофайла") from None
     except TimeoutError:
         raise HTTPException(503, detail={"code": "delivery_busy", "message": "Delivery busy"},
                             headers={"Retry-After": "1"}) from None

@@ -1,5 +1,6 @@
 import test_db_path  # noqa: F401
 
+from contextlib import closing
 from collections import Counter
 import random
 from types import SimpleNamespace
@@ -32,7 +33,7 @@ def library(tmp_path, monkeypatch):
         db.add_dislike(user, f"{genre}-5")
         db.add_history(user, f"{genre}-6")
     db.add_or_update_track("both", "both.mp3", "Both", None, "Duo", genre="Jazz/Rock")
-    with db.get_connection() as conn:
+    with closing(db.get_connection()) as conn, conn:
         conn.execute("UPDATE user_favorites SET before_taste_reset=1 WHERE track_id LIKE '%-2'")
         conn.execute("UPDATE tracks SET audio_review_blocked=1 WHERE id LIKE '%-7'")
     catalog = db.get_catalog_tracks()

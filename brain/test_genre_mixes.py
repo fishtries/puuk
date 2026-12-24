@@ -1,4 +1,5 @@
 """Authenticated contract tests for the genre mix catalog and paging API."""
+from contextlib import closing
 import os
 import random
 import sys
@@ -48,7 +49,7 @@ class GenreMixHttpTests(unittest.TestCase):
         self.g = _track("Jungle")
         self.track_ids = [self.a, self.b, self.c, self.d, self.e, self.f, self.g]
         self._current_run = None
-        with db.get_connection() as conn:
+        with closing(db.get_connection()) as conn, conn:
             conn.execute("UPDATE tracks SET audio_review_blocked=1 WHERE id=?", (self.g,))
         genre_mixes._SNAPSHOTS.clear()
         genre_mixes._RUNS.clear()

@@ -1,5 +1,6 @@
 import test_db_path  # noqa: F401 -- isolation before any DB/config imports
 
+from contextlib import closing
 import hashlib
 import sqlite3
 from pathlib import Path
@@ -36,7 +37,7 @@ def state(kind='track', entity_id='t'):
 
 
 def manual(names, entity_id='t', kind='track', revision=None):
-    with get_connection() as conn:
+    with closing(get_connection()) as conn, conn:
         conn.execute('BEGIN IMMEDIATE')
         current = get_credit_states(kind, [entity_id], conn=conn)[str(entity_id)]
         result = replace_artist_credits(conn, kind, entity_id, [{'name': n} for n in names],
@@ -47,14 +48,14 @@ def manual(names, entity_id='t', kind='track', revision=None):
 
 
 def imported(kind, names, entity_id='t', entity_type='track'):
-    with get_connection() as conn:
+    with closing(get_connection()) as conn, conn:
         conn.execute('BEGIN IMMEDIATE')
         return ingest_artist_credits(conn, entity_type, entity_id, CreditSource(kind, names))
 
 
 def legacy_v11(path):
     """Exercise upgrade on persisted v11, rather than the fresh schema alone."""
-    with get_connection() as conn:
+    with closing(get_connection()) as conn, conn:
         for table in ['track_artists', 'album_artists', 'artists', 'artist_credit_state', 'artist_credit_operations']:
             conn.execute(f'DROP TABLE {table}')
         conn.execute('DELETE FROM schema_migrations WHERE version >= 12')
@@ -71,7 +72,7 @@ def test_v11_backfill_repeat_preserves_ids_events_artwork_and_literal_name(datab
     before = state(entity_id='legacy')
     version = get_catalog_version()
     schema.init_db()
-    with get_connection() as conn:
+    with closing(get_connection()) as conn, conn:
         backfill_artist_credits(conn)
         assert conn.execute('SELECT 1 FROM schema_migrations WHERE version = 12').fetchone() is not None
         assert conn.execute('SELECT version FROM artist_artwork').fetchone()[0] == 7
@@ -85,13 +86,19 @@ def test_v11_backfill_repeat_preserves_ids_events_artwork_and_literal_name(datab
 def test_failed_backfill_rolls_back_schema_links_and_checkpoint(database):
     legacy_v11(database)
     original = backfill_artist_credits
+    failed_connection = None
+
     def fail(conn):
+        nonlocal failed_connection
+        failed_connection = conn
         original(conn)
         raise RuntimeError('simulated mid-migration failure')
     with patch('repositories.artist_credits.backfill_artist_credits', side_effect=fail):
         with pytest.raises(RuntimeError):
             schema.init_db()
-    with get_connection() as conn:
+    with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+        failed_connection.execute("SELECT 1")
+    with closing(get_connection()) as conn, conn:
         assert conn.execute('SELECT 1 FROM schema_migrations WHERE version=12').fetchone() is None
         assert conn.execute("SELECT 1 FROM sqlite_master WHERE name='artists'").fetchone() is None
         assert conn.execute('SELECT COUNT(*) FROM tracks WHERE id="legacy"').fetchone()[0] == 1
@@ -115,7 +122,7 @@ def test_invalid_manual_does_not_register_or_change(database, names):
     with pytest.raises(CreditValidationError):
         manual(names)
     assert state() == before
-    with get_connection() as conn:
+    with closing(get_connection()) as conn, conn:
         assert conn.execute('SELECT COUNT(*) FROM artists').fetchone()[0] == 1
 
 
@@ -125,13 +132,13 @@ def test_provider_precedence_empty_override_and_observation(database):
     original = state()
     lower = imported('tags', ['A'])
     assert lower == original
-    with get_connection() as conn:
+    with closing(get_connection()) as conn, conn:
         assert conn.execute('SELECT observed_kind,observed_names_json FROM artist_credit_state').fetchone()[:] == ('tags', '["A"]')
     cleared = manual([])
     assert cleared['manual'] and not cleared['artists']
     imported('provider', ['C'])
     assert state()['artists'] == []
-    with get_connection() as conn:
+    with closing(get_connection()) as conn, conn:
         result = ingest_artist_credits(conn, 'track', 't', None)
     assert result == state()
     assert state()['source_names'] == ['C']
@@ -159,7 +166,7 @@ def test_revision_idempotency_pin_and_stale_no_registry_write(database):
     with pytest.raises(CreditConflict) as conflict:
         manual(['B'], revision=first['revision'])
     assert conflict.value.current_state == pinned
-    with get_connection() as conn:
+    with closing(get_connection()) as conn, conn:
         assert conn.execute('SELECT 1 FROM artists WHERE normalized_name="B"').fetchone() is None
     assert state() == pinned
 
@@ -175,7 +182,7 @@ def test_missing_and_empty_and_caller_rollback(database):
     conn.rollback()
     conn.close()
     assert state() == before
-    with get_connection() as conn:
+    with closing(get_connection()) as conn, conn:
         with pytest.raises(CreditNotFound):
             replace_artist_credits(conn, 'track', 'absent', [], expected_revision=0)
 
@@ -191,7 +198,7 @@ def test_audio_fixture_bytes_stat_and_metadata_fingerprint_unchanged(database, t
     before_hash = hashlib.sha256(fixture.read_bytes()).hexdigest()
     before_stat = fixture.stat()
     add_track(file_size=before_stat.st_size, file_mtime_ns=before_stat.st_mtime_ns)
-    with get_connection() as conn:
+    with closing(get_connection()) as conn, conn:
         conn.execute('UPDATE tracks SET file_path=?,cover_version=9,loudness_status="analyzed",loudness_file_size=123 WHERE id="t"', (str(fixture),))
     raw = tracks.get_track('t')
     manual(['A','B'])
@@ -207,7 +214,7 @@ def test_accidental_row_loss_recovers_manual_empty_and_album_membership(database
     add_track(album_id=album)
     manual([])
     before = state()
-    with get_connection() as conn:
+    with closing(get_connection()) as conn, conn:
         conn.execute('DELETE FROM tracks WHERE id="t"')
     add_track(album_id=None, artist='A')
     assert state() == before
@@ -240,7 +247,7 @@ def test_manual_album_merge_conflict_atomic_and_success_preserves_track_credits(
     assert tracks.get_track('t')['album_id'] == target
     assert state('album',target)['artists'][0]['name'] == 'X'
     assert state()['artists'][0]['name'] == 'A'
-    with get_connection() as conn:
+    with closing(get_connection()) as conn, conn:
         assert conn.execute("SELECT 1 FROM artist_credit_state WHERE entity_type='album' AND entity_id=?", (str(source),)).fetchone() is None
         assert conn.execute('PRAGMA foreign_key_check').fetchall() == []
 
@@ -250,7 +257,7 @@ def test_explicit_delete_cleans_state_but_keeps_registry_and_other_links(databas
     add_track('other')
     manual(['B'])
     assert tracks.delete_track('t')
-    with get_connection() as conn:
+    with closing(get_connection()) as conn, conn:
         assert conn.execute("SELECT 1 FROM artist_credit_state WHERE entity_id='t' AND entity_type='track'").fetchone() is None
         assert conn.execute('SELECT COUNT(*) FROM artists').fetchone()[0] == 2
     assert state(entity_id='other')['artists'][0]['name'] == 'A'
@@ -302,7 +309,7 @@ def test_unchanged_import_does_not_bump_catalog(database):
 def test_existing_long_source_name_id_is_usable_without_truncation(database):
     long_name = 'X'*301
     add_track(artist=long_name)
-    with get_connection() as conn:
+    with closing(get_connection()) as conn, conn:
         result = replace_artist_credits(conn,'track','t',[{'id':artist_id_for_name(long_name)}],expected_revision=1)
     assert result['artists'][0]['name'] == long_name
 

@@ -295,13 +295,15 @@ class TestHeavyWorkerAutoGenreSync(unittest.TestCase):
         db.add_or_update_track(old_id, rel_path, "Old Track", None, "Old Artist")
 
         client = Mock()
-        client.retrieve.return_value = []
         payload = {
             "file_path": rel_path,
             "title": "Reimported Track",
             "artist": "Artist",
             "needs_embedding": True,
         }
+        # Only the new job exists. The stale local owner must be checked separately.
+        current = Mock(id=new_id, payload=payload.copy())
+        client.retrieve.side_effect = lambda ids, **kw: [current] if ids == [new_id] else []
 
         heavy_worker.update_database_records(
             client,

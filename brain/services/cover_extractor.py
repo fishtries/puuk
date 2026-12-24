@@ -109,7 +109,7 @@ def extract_dominant_hex(file_path: str) -> str:
     Доминирующий цвет встроенной обложки в HEX. Бросает исключение, если обложки нет
     или декодирование невозможно — вызывающая сторона решает про fallback.
     """
-    from colorthief import ColorThief
+    from services.cover_colors import ColorThief
 
     img_data = None
     ext = os.path.splitext(file_path)[1].lower()

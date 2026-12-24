@@ -50,6 +50,13 @@ class AudioMetadata:
     file_mtime_ns: int = 0
     has_cover: bool = False
     cover_mime: Optional[str] = None
+    title_from_filename: bool = False
+
+    def use_filename_if_untitled(self, file_path: str) -> None:
+        # A real title tag is allowed to be identical to the filename.
+        if not self.title:
+            self.title = os.path.splitext(os.path.basename(file_path))[0]
+            self.title_from_filename = True
 
 
 @dataclass
@@ -228,10 +235,7 @@ def read_mp3_metadata(file_path: str) -> AudioMetadata:
     except Exception as e:
         print(f"[metadata] Warning reading MP3 {file_path}: {e}")
 
-    if not meta.title:
-        base = os.path.splitext(os.path.basename(file_path))[0]
-        meta.title = base
-
+    meta.use_filename_if_untitled(file_path)
     return meta
 
 
@@ -265,7 +269,7 @@ def read_flac_metadata(file_path: str) -> AudioMetadata:
 
         meta.artists = _tag_values(tags, "ARTIST")
         meta.album_artists = _tag_values(tags, "ALBUMARTIST", "ALBUM ARTIST")
-        meta.title = _first("TITLE") or os.path.splitext(os.path.basename(file_path))[0]
+        meta.title = _first("TITLE") or ""
         meta.artist = _first("ARTIST") or ""
         meta.album = _first("ALBUM") or ""
         meta.album_artist = _first("ALBUMARTIST") or _first("ALBUM ARTIST")
@@ -281,9 +285,7 @@ def read_flac_metadata(file_path: str) -> AudioMetadata:
             meta.cover_mime = flac.pictures[0].mime or "image/jpeg"
     except Exception as e:
         print(f"[metadata] Warning reading FLAC {file_path}: {e}")
-        if not meta.title:
-            meta.title = os.path.splitext(os.path.basename(file_path))[0]
-
+    meta.use_filename_if_untitled(file_path)
     return meta
 
 
@@ -311,7 +313,7 @@ def read_mp4_metadata(file_path: str) -> AudioMetadata:
 
         meta.artists = _tag_values(tags, "\xa9ART")
         meta.album_artists = _tag_values(tags, "aART")
-        meta.title = _str_atom("\xa9nam") or os.path.splitext(os.path.basename(file_path))[0]
+        meta.title = _str_atom("\xa9nam") or ""
         meta.artist = _str_atom("\xa9ART") or ""
         meta.album = _str_atom("\xa9alb") or ""
         meta.album_artist = _str_atom("aART")
@@ -334,9 +336,7 @@ def read_mp4_metadata(file_path: str) -> AudioMetadata:
             meta.cover_mime = "image/png" if getattr(c, "imageformat", None) == MP4Cover.FORMAT_PNG else "image/jpeg"
     except Exception as e:
         print(f"[metadata] Warning reading MP4 {file_path}: {e}")
-        if not meta.title:
-            meta.title = os.path.splitext(os.path.basename(file_path))[0]
-
+    meta.use_filename_if_untitled(file_path)
     return meta
 
 
@@ -370,7 +370,7 @@ def read_ogg_metadata(file_path: str) -> AudioMetadata:
 
             meta.artists = _tag_values(tags, "ARTIST")
             meta.album_artists = _tag_values(tags, "ALBUMARTIST", "ALBUM ARTIST")
-            meta.title = _first("TITLE") or os.path.splitext(os.path.basename(file_path))[0]
+            meta.title = _first("TITLE") or ""
             meta.artist = _first("ARTIST") or ""
             meta.album = _first("ALBUM") or ""
             meta.album_artist = _first("ALBUMARTIST") or _first("ALBUM ARTIST")
@@ -383,9 +383,7 @@ def read_ogg_metadata(file_path: str) -> AudioMetadata:
     except Exception as e:
         print(f"[metadata] Warning reading OGG/Opus {file_path}: {e}")
 
-    if not meta.title:
-        meta.title = os.path.splitext(os.path.basename(file_path))[0]
-
+    meta.use_filename_if_untitled(file_path)
     return meta
 
 
@@ -410,7 +408,7 @@ def read_audio_metadata(file_path: str) -> AudioMetadata:
         meta.file_size = stat.st_size
         meta.file_mtime_ns = stat.st_mtime_ns
         meta.format = ext.lstrip(".")
-        meta.title = os.path.splitext(os.path.basename(file_path))[0]
+        meta.use_filename_if_untitled(file_path)
         try:
             m = mutagen.File(file_path)
             if m and m.info:

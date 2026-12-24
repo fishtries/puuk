@@ -376,3 +376,192 @@ def test_replace_track_rbac_and_validation(replace_env):
     assert updated["title"] == "Original Title"
     assert not replace_env["orig_abs"].exists()
     assert (replace_env["music_dir"] / "Artists/TestArtist/original.flac").is_file()
+
+
+@pytest.mark.parametrize("status_code", [200, 400, 403, 500])
+def test_replace_track_closes_all_multipart_files(monkeypatch, status_code):
+    from fastapi import FastAPI, HTTPException
+    from auth import get_current_user
+    from routers.tracks import router
+
+    temporary_files = []
+
+    def create_temporary_file(*args, **kwargs):
+        temporary_file = tempfile.SpooledTemporaryFile(*args, **kwargs)
+        temporary_files.append(temporary_file)
+        return temporary_file
+
+    async def replace_audio(track_id, current_user, base_url, **kwargs):
+        upload = kwargs["upload_file"]
+        assert not upload.file.closed
+        assert await upload.read() == b"selected"
+        if status_code != 200:
+            raise HTTPException(status_code=status_code, detail="Replacement failed")
+        return {"id": track_id}
+
+    monkeypatch.setattr("starlette.formparsers.SpooledTemporaryFile", create_temporary_file)
+    monkeypatch.setattr("services.track_replacement_service.replace_track_audio", replace_audio)
+    test_app = FastAPI()
+    test_app.include_router(router)
+    test_app.dependency_overrides[get_current_user] = lambda: {"id": 1}
+
+    try:
+        with TestClient(test_app) as client:
+            response = client.post(
+                "/api/tracks/test-track/replace",
+                files=[
+                    ("file", ("first.mp3", b"first", "audio/mpeg")),
+                    ("extra", ("extra.mp3", b"extra", "audio/mpeg")),
+                    ("file", ("selected.mp3", b"selected", "audio/mpeg")),
+                ],
+            )
+        assert response.status_code == status_code, response.text
+        assert len(temporary_files) == 3
+        assert all(temporary_file.closed for temporary_file in temporary_files)
+    finally:
+        for temporary_file in temporary_files:
+            temporary_file.close()
+
+
+def _replace_sample(env, audio, suffix="mp3", mode="from_audio"):
+    response = env["client"].post(
+        f"/api/tracks/{env['track_id']}/replace",
+        headers=env["owner_headers"],
+        files={"file": (f"upload.{suffix}", audio, f"audio/{suffix}")},
+        data={"metadata_mode": mode},
+    )
+    assert response.status_code == 200, response.text
+    return response.json()["track"]
+
+
+def test_untagged_replacement_uses_the_logical_name_across_scans_and_edits(replace_env):
+    from services.media_locations import ingest_music_file
+
+    env = replace_env
+    tid = env["track_id"]
+    track = _replace_sample(env, env["samples"]["repl_mp3"].read_bytes())
+    path = env["music_dir"] / track["file_path"]
+    assert path.name.startswith("original.puuk-")
+    assert track["title"] == "original"
+    assert db.get_track(tid)["title"] == "original"
+    with delivery.transaction() as conn:
+        # Simulate a catalog that was already scanned by the old implementation.
+        conn.execute("UPDATE tracks SET title=? WHERE id=?", (path.stem, tid))
+    assert ingest_music_file(str(path), source="import")["title"] == "original"
+    url = f"/api/tracks/{tid}"
+    resync = env["client"].post(url + "/resync", headers=env["owner_headers"])
+    assert resync.status_code == 200 and db.get_track(tid)["title"] == "original"
+    edit = env["client"].patch(url, json={"year": "2022"}, headers=env["owner_headers"])
+    assert edit.status_code == 200 and db.get_track(tid)["title"] == "original"
+
+    # Real tags, including an exact match for the physical stem, take precedence.
+    _tag_mp3(path, title=path.stem, artist="Artist", album="Album")
+    assert env["client"].get(url, headers=env["owner_headers"]).json()["title"] == path.stem
+    assert ingest_music_file(str(path), source="import")["title"] == path.stem
+    cleared = env["client"].patch(url, json={"title": None}, headers=env["owner_headers"])
+    assert cleared.status_code == 200 and cleared.json()["track"]["title"] == "original"
+
+
+def test_a_user_filename_with_a_similar_suffix_is_not_shortened(replace_env):
+    from services.media_locations import ingest_music_file
+
+    env = replace_env
+    name = "Song.puuk-abcdef123456"
+    original = env["orig_abs"]
+    path = original.rename(original.with_name(name + ".mp3"))
+    rel = str(path.relative_to(env["music_dir"]))
+    with delivery.transaction() as conn:
+        conn.execute("UPDATE tracks SET file_path=? WHERE id=?", (rel, env["track_id"]))
+        conn.execute("UPDATE track_path_claims SET rel_path=? WHERE track_id=?", (rel, env["track_id"]))
+    for sample in ("repl_mp3", "orig_mp3"):
+        track = _replace_sample(env, env["samples"][sample].read_bytes())
+        assert track["title"] == name
+        assert Path(track["file_path"]).name.startswith(name + ".")
+        result = ingest_music_file(track["file_path"], source="import")
+        assert result["title"] == name
+
+
+def test_wav_without_tag_keeps_catalog_title_after_scans(replace_env):
+    import wave
+    from services.media_locations import ingest_music_file
+
+    audio = io.BytesIO()
+    with wave.open(audio, "wb") as out:
+        out.setparams((1, 2, 8000, 0, "NONE", "not compressed"))
+        out.writeframes(b"\x01\x02" * 8000)
+    for _ in range(2):
+        track = _replace_sample(replace_env, audio.getvalue(), suffix="wav", mode="keep")
+        assert track["title"] == "Original Title"
+        assert ingest_music_file(track["file_path"], source="import")["title"] == "Original Title"
+
+
+@pytest.mark.parametrize("timing", ["before_cleanup", "during_rename", "swapped_inode", "after_rename", "unchanged"])
+def test_resumed_cleanup_checks_the_actual_file_after_rename(replace_env, timing):
+    from services import track_replacement_service as replacement
+
+    env, path = replace_env, replace_env["orig_abs"]
+    new = env["samples"]["repl_flac"].read_bytes()
+    st = path.stat()
+    other = b"x" * st.st_size
+    with mock.patch.object(replacement, "_cleanup_replacements"):
+        track = _replace_sample(env, new, suffix="flac")
+    with delivery.transaction() as conn:
+        row = conn.execute("SELECT fingerprint FROM track_replacement_cleanup WHERE track_id=?",
+                           (env["track_id"],)).fetchone()
+    detached = path.with_name(".puuk-retired-" + json.loads(row[0])["token"])
+
+    def rewrite(p):
+        p.write_bytes(other)
+        os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns))
+        assert delivery.fingerprint(p.stat())[:4] == delivery.fingerprint(st)[:4]
+
+    original_rename = os.rename
+
+    def race(source, target):
+        assert Path(source) == path
+        if timing == "during_rename":
+            rewrite(path)
+        elif timing == "swapped_inode":
+            sibling = path.with_suffix(".other")
+            sibling.write_bytes(other)
+            os.replace(sibling, path)
+        original_rename(source, target)
+
+    if timing == "before_cleanup":
+        rewrite(path)
+    elif timing in ("after_rename", "unchanged"):
+        original_rename(path, detached)
+        if timing == "after_rename":
+            rewrite(detached)
+    with mock.patch("os.rename", side_effect=race):
+        replacement.reconcile_replacements()
+    replacement.reconcile_replacements()
+    assert (env["music_dir"] / track["file_path"]).read_bytes() == new
+    assert not detached.exists()
+    with delivery.transaction() as conn:
+        remaining = conn.execute("SELECT count(*) FROM track_replacement_cleanup").fetchone()[0]
+    if timing == "unchanged":
+        assert not path.exists() and remaining == 0
+    else:
+        assert path.read_bytes() == other and remaining == 1
+
+
+def test_interrupted_staging_accepts_the_link_ctime_change_but_not_new_bytes(replace_env):
+    from services import track_replacement_service as replacement
+
+    env = replace_env
+    staged = env["samples"]["repl_mp3"]
+    checksum = hashlib.sha256(staged.read_bytes()).hexdigest()
+    for name in ("aborted.mp3", "changed.mp3"):
+        replacement._install_replacement(staged, str(env["music_dir"]), env["track_id"], name, checksum)
+    changed = env["music_dir"] / "changed.mp3"
+    st = changed.stat()
+    other = b"z" * st.st_size
+    changed.write_bytes(other)
+    os.utime(changed, ns=(st.st_atime_ns, st.st_mtime_ns))
+    replacement.reconcile_replacements()
+    replacement.reconcile_replacements()
+    assert not (env["music_dir"] / "aborted.mp3").exists()
+    assert changed.read_bytes() == other
+    with delivery.transaction() as conn:
+        assert [row[0] for row in conn.execute("SELECT rel_path FROM track_replacement_cleanup")] == ["changed.mp3"]

@@ -517,6 +517,64 @@ with patch('os.remove', stop_after_remove if phase == 'before_commit' else remov
         assert not conn.execute("SELECT 1 FROM track_deletion_files").fetchone()
 
 
+@pytest.mark.parametrize("legacy", [False, True])
+def test_interrupted_delete_never_binds_a_new_file_to_the_old_identity(catalog, legacy):
+    from metadata import AudioMetadata
+    from services import track_deletion_service as deletion
+    from services.media_locations import ingest_music_file
+
+    client, tid, path, data, user, headers = catalog
+    ready(tid, path)
+    db.add_history(user["id"], tid)
+    db.add_favorite(user["id"], tid)
+    url = client.post("/api/media-ticket", json={"track_id": tid}, headers=headers).json()["url"]
+    partial = {"Range": "bytes=80-125"}
+    assert client.get(url, headers=partial).content == data[80:126]
+
+    # Crash after unlink, before the local transaction committed.
+    st, token = path.stat(), uuid.uuid4().hex
+    backup = Path(deletion._backup_path(str(path), token))
+    with delivery.transaction() as conn:
+        conn.execute("INSERT INTO track_deletion_files VALUES (?,?,?,?,?)",
+                     (tid, str(path), token, str(st.st_dev), str(st.st_ino)))
+        if legacy:
+            conn.execute("DELETE FROM track_path_claims WHERE track_id=?", (tid,))
+    os.link(path, backup)
+    path.unlink()
+    other = b"another track" * 400
+    path.write_bytes(other)
+    api = "/api/tracks/" + tid
+    for _ in range(2):
+        deletion.reconcile_deletions()
+        for method in ("GET", "HEAD"):
+            assert client.request(method, url, headers=partial).status_code == 404
+            assert client.request(method, "/api/stream/" + tid, headers=headers).status_code == 404
+        assert client.post("/api/media-ticket", json={"track_id": tid}, headers=headers).status_code == 404
+        with mock.patch("metadata.read_audio_metadata", return_value=AudioMetadata(title="Other")):
+            assert ingest_music_file(str(path), source="import") is None
+        assert client.get(url, headers=partial).status_code == 404
+        assert client.get(api, headers=headers).status_code == 404
+        assert client.get("/api/cover/" + tid, headers=headers).status_code == 404
+        assert client.get("/api/color/" + tid, headers=headers).status_code == 404
+        assert client.post(api + "/resync", headers=headers).status_code == 409
+        assert client.patch(api, headers=headers, json={"title": "Edit"}).status_code == 409
+        with mock.patch.object(deletion.qdrant_client, "delete") as delete:
+            assert client.delete(api, headers=headers).status_code == 409
+            delete.assert_not_called()
+        assert path.read_bytes() == other and backup.read_bytes() == data
+        assert db.get_track(tid)["title"] == "Synthetic"
+        with delivery.transaction() as conn:
+            for table in ("track_deletion_files", "user_history", "user_favorites"):
+                assert conn.execute(f"SELECT COUNT(*) FROM {table} WHERE track_id=?", (tid,)).fetchone()[0] == 1
+
+    # Once the conflict has been resolved, the original ticket plays the
+    # original recording again. The other recording has not been edited.
+    moved = path.rename(path.with_suffix(".other"))
+    deletion.reconcile_deletions()
+    assert client.get(url).content == data
+    assert not backup.exists() and moved.read_bytes() == other
+
+
 def test_same_path_cleanup_does_not_delete_new_owner(catalog):
     c,tid,path,data,user,h=catalog
     from services.track_deletion_service import delete_track_everywhere
@@ -531,6 +589,71 @@ def test_same_path_cleanup_does_not_delete_new_owner(catalog):
         result=delete_track_everywhere(tid,user)
     assert result['file_deleted'] is False and path.read_bytes()==data
     assert db.get_track(new['id']) is not None
+
+
+def test_delete_checks_the_inode_it_moved_before_unlink(catalog):
+    from services import track_deletion_service as deletion
+
+    client, tid, path, data, _, headers = catalog
+    rename = os.rename
+
+    def replace_before_rename(source, target):
+        if Path(source) == path:
+            path.unlink()
+            path.write_bytes(b"new owner")
+        rename(source, target)
+
+    with mock.patch.object(deletion.qdrant_client, "delete"), mock.patch("os.rename", replace_before_rename):
+        response = client.delete("/api/tracks/" + tid, headers=headers)
+    assert response.status_code == 409
+    deletion.reconcile_deletions()
+    assert path.read_bytes() == b"new owner"
+    assert [p.read_bytes() for p in path.parent.glob(".puuk-delete-*")] == [data]
+    assert client.get("/api/stream/" + tid, headers=headers).status_code == 404
+
+
+@pytest.mark.parametrize("race", ["missing_both", "during_restore", "after_rename"])
+def test_delete_recovery_keeps_unverified_paths_blocked(catalog, race):
+    from services import track_deletion_service as deletion
+
+    client, tid, path, data, _, headers = catalog
+    st, token = path.stat(), uuid.uuid4().hex
+    backup = Path(deletion._backup_path(str(path), token))
+    with delivery.transaction() as conn:
+        conn.execute("INSERT INTO track_deletion_files VALUES (?,?,?,?,?)",
+                     (tid, str(path), token, str(st.st_dev), str(st.st_ino)))
+    if race == "missing_both":
+        path.unlink()
+    else:
+        os.link(path, backup)
+        if race == "after_rename":
+            path.rename(str(backup) + ".detached")
+        else:
+            path.unlink()
+
+    unlink = os.unlink
+
+    def swap_during_cleanup(sibling, *args, **kwargs):
+        if race == "during_restore" and Path(sibling) == backup:
+            unlink(path)
+            path.write_bytes(b"external writer")
+        return unlink(sibling, *args, **kwargs)
+
+    with mock.patch("os.unlink", swap_during_cleanup):
+        deletion.reconcile_deletions()
+    deletion.reconcile_deletions()
+    if race == "after_rename":
+        assert client.get("/api/stream/" + tid, headers=headers).content == data
+        assert not list(path.parent.glob(".puuk-delete-*"))
+    else:
+        assert client.get("/api/stream/" + tid, headers=headers).status_code == 404
+        with delivery.transaction() as conn:
+            assert conn.execute("SELECT 1 FROM track_deletion_files WHERE track_id=?", (tid,)).fetchone()
+        if race == "during_restore":
+            assert path.read_bytes() == b"external writer" and backup.read_bytes() == data
+            path.unlink()
+            deletion.reconcile_deletions()
+            assert client.get("/api/stream/" + tid, headers=headers).content == data
 
 
 @pytest.mark.parametrize('variant',['percent','uppercase','slash','extra','backslash','query_alias','query_zero'])

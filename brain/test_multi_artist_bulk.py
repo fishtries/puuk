@@ -1,4 +1,5 @@
 import test_db_path  # noqa: F401
+from contextlib import closing
 import hashlib
 import json
 import subprocess
@@ -30,7 +31,7 @@ def snapshot(audio):
     return hashlib.sha256(audio.read_bytes()).hexdigest(), s.st_size, s.st_mtime_ns
 
 def edit(track, names):
-    with get_connection() as conn:
+    with closing(get_connection()) as conn, conn:
         s = get_credit_states('track', [track], conn=conn)[track]
         return replace_artist_credits(conn, 'track', track, [{'name': n} for n in names], expected_revision=s['revision'])
 
@@ -122,7 +123,7 @@ def test_report_requires_confirmation_and_hash(library):
 
 def test_scope_limit_real_membership(library):
     source = artist_id_for_name('A/B')
-    with get_connection() as conn:
+    with closing(get_connection()) as conn, conn:
         conn.executemany('INSERT INTO tracks(id,file_path,title,artist) VALUES (?,?,?,?)',
                          [(f'extra{i}', f'/absent/{i}', 'Song', 'A/B') for i in range(4999)])
         conn.executemany('INSERT INTO track_artists(track_id,artist_id,position) VALUES (?,?,0)',
@@ -136,12 +137,12 @@ def test_undo_preserves_source_and_observed(library):
     source = artist_id_for_name('A/B')
     p = bulk.preview_artist_replacement(source, 'tracks', [{'name':'A'}], ADMIN)
     bulk.apply_artist_replacement(source, p['operation_id'], ADMIN)
-    with get_connection() as conn:
+    with closing(get_connection()) as conn, conn:
         conn.execute("UPDATE artist_credit_state SET observed_kind='tags', observed_names_json='[\"Observed\"]' WHERE entity_type='track' AND entity_id='one'")
         row = conn.execute("SELECT source_kind,source_names_json FROM artist_credit_state WHERE entity_type='track' AND entity_id='one'").fetchone()
         before = tuple(row)
     bulk.undo_artist_replacement(source, p['operation_id'], ADMIN)
-    with get_connection() as conn:
+    with closing(get_connection()) as conn, conn:
         row = conn.execute("SELECT source_kind,source_names_json,observed_kind,observed_names_json FROM artist_credit_state WHERE entity_type='track' AND entity_id='one'").fetchone()
         assert tuple(row[:2]) == before
         assert tuple(row[2:]) == ('tags', '["Observed"]')
@@ -159,7 +160,7 @@ def test_deleted_member_and_retained_source(library):
     source = artist_id_for_name('A/B')
     p = bulk.preview_artist_replacement(source, 'tracks', [{'id':source}, {'name':'B'}], ADMIN)
     assert [a['name'] for a in p['entries'][0]['after']] == ['A/B','B']
-    with get_connection() as conn:
+    with closing(get_connection()) as conn, conn:
         conn.execute("DELETE FROM tracks WHERE id='two'")
     with pytest.raises(HTTPException) as ex:
         bulk.apply_artist_replacement(source, p['operation_id'], ADMIN)
@@ -206,7 +207,7 @@ def test_busy_returns_contract_response_and_rolls_back(library, monkeypatch):
         lock.rollback()
         lock.close()
     assert get_credit_states('track', ['one', 'two']) == before
-    with get_connection() as conn:
+    with closing(get_connection()) as conn, conn:
         assert conn.execute('SELECT COUNT(*) FROM artist_credit_operations').fetchone()[0] == 0
 
 

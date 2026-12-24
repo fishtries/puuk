@@ -321,6 +321,9 @@ class TestLoudnessIntegration(unittest.TestCase):
         track = db.get_track(self.track_id)
         self.assertEqual(track["loudness_status"], "pending")
         self.assertIsNone(track["normalization_gain_db"])
+        self.assertIsNone(track["loudness_lufs"])
+        self.assertIsNone(track["true_peak_db"])
+        self.assertIsNone(track["loudness_analyzed_at"])
         self.assertEqual(track["loudness_file_size"], 600)
         self.assertEqual(track["loudness_file_mtime_ns"], 2000)
         self.assertEqual(track["file_size"], 600)
@@ -382,6 +385,22 @@ class TestLoudnessIntegration(unittest.TestCase):
         updated = db.get_track(test_id)
         self.assertEqual(updated["file_size"], 88888)
         self.assertEqual(updated["file_mtime_ns"], 1710000000987654321)
+
+    @patch("heavy_worker.measure_file_loudness")
+    def test_worker_uses_only_source_timestamp_precision(self, measure):
+        measure.return_value = LoudnessMeasurement(-17.0, -2.0, 1.0, ANALYSIS_VERSION)
+        second = 1_700_000_000_000_000_000
+        record = Mock(id=self.track_id, payload={"file_path": self.file_path})
+        for precision in (None, second + 800_000_000):
+            db.add_or_update_track(self.track_id, self.file_path, "Song", None, "Artist",
+                                   file_size=12345, file_mtime_ns=second + 210_000_000)
+            client, source = Mock(), Mock()
+            source.stat.return_value = Mock(st_size=12345, st_mtime=second // 1_000_000_000,
+                                            st_mtime_ns=precision)
+            self.assertTrue(heavy_worker.process_loudness_for_track(client, record, source))
+            result = client.set_payload.call_args.kwargs["payload"]
+            self.assertEqual(result["loudness_file_mtime_ns"], precision or second)
+            self.assertEqual(db.get_track(self.track_id)["loudness_file_mtime_ns"], precision or second)
 
     @patch("heavy_worker.measure_file_loudness")
     def test_process_loudness_for_track_success(self, mock_measure):

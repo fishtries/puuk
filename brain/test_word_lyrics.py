@@ -19,6 +19,7 @@ import sys
 import tempfile
 import time
 import unittest
+from contextlib import closing
 from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(__file__))
@@ -136,16 +137,15 @@ class TestWordLyrics(unittest.TestCase):
         return {**payload_no_rev, "revision": rev}
 
     def test_01_schema_has_track_word_lyrics_table(self):
-        conn = db.get_connection()
-        cur = conn.cursor()
-        cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='track_word_lyrics'")
-        self.assertIsNotNone(cur.fetchone())
-        cur.execute("PRAGMA table_info(track_word_lyrics)")
-        cols = {row["name"] for row in cur.fetchall()}
+        with closing(db.get_connection()) as conn:
+            cur = conn.cursor()
+            cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='track_word_lyrics'")
+            self.assertIsNotNone(cur.fetchone())
+            cur.execute("PRAGMA table_info(track_word_lyrics)")
+            cols = {row["name"] for row in cur.fetchall()}
         expected = {"track_id", "schema_version", "revision", "payload_json", "provenance_json",
                     "audio_sha256", "file_path", "file_size", "file_mtime_ns", "imported_at", "is_active"}
         self.assertTrue(expected.issubset(cols))
-        conn.close()
 
     def test_02_validator_accepts_valid_payload_and_rejects_corrupted(self):
         payload = self._create_test_payload(self.track_id, self.audio_sha256)
@@ -263,11 +263,9 @@ class TestWordLyrics(unittest.TestCase):
 
         # Restore original mtime_ns in DB to keep testing
         st = os.stat(self.audio_path)
-        conn = db.get_connection()
-        conn.execute("UPDATE track_word_lyrics SET file_mtime_ns = ?, file_size = ? WHERE track_id = ?",
-                     (st.st_mtime_ns, st.st_size, self.track_id))
-        conn.commit()
-        conn.close()
+        with closing(db.get_connection()) as conn, conn:
+            conn.execute("UPDATE track_word_lyrics SET file_mtime_ns = ?, file_size = ? WHERE track_id = ?",
+                         (st.st_mtime_ns, st.st_size, self.track_id))
 
         # Should be valid again
         self.assertIsNotNone(db.get_track_word_lyrics(self.track_id, verify_file_stat=True))
@@ -334,7 +332,8 @@ class TestWordLyrics(unittest.TestCase):
         input_file = os.path.join(self.tmp_dir, "no_bump.json")
         with open(input_file, "w") as f:
             json.dump({"wordLyrics": payload}, f)
-        import_word_lyrics_file(input_file, audio_path=self.audio_path, apply_changes=True)
+        import_word_lyrics_file(input_file, audio_path=self.audio_path, apply_changes=True,
+                                backup_dir=os.path.join(self.tmp_dir, "backups"))
 
         # 3. Catalog request with If-None-Match should return 304 Not Modified
         r2 = self.client.get(

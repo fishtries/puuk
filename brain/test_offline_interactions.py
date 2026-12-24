@@ -269,7 +269,7 @@ def test_http_boundaries_and_account_scoped_identity(subject, monkeypatch):
 
 
 def test_migration_reapplication(subject):
-    with db.get_connection() as conn:
+    with closing(db.get_connection()) as conn, conn:
         conn.execute('DELETE FROM schema_migrations WHERE version=17')
         conn.commit()
         db.apply_migrations(conn)

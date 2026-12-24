@@ -175,6 +175,75 @@ def test_main_finishes_original_queue_before_new_work(client, processing, monkey
         processing.sync.assert_not_called()
 
 
+def test_invalid_embedding_stamp_is_skipped_before_download(client, processing, monkeypatch):
+    add(client, 1, file_size=[12])
+    add(client, 2)
+    monkeypatch.setattr(sys, "argv", ["worker.py", "--once"])
+    monkeypatch.setattr(worker, "QdrantClient", lambda **kwargs: client)
+    monkeypatch.setattr(worker, "init_models", lambda: (object(), None))
+    monkeypatch.setattr(worker, "AUTO_GENRE_BACKFILL", False)
+    worker.main()
+    processing.analyze.assert_called_once()
+    assert read(client, 1).payload["needs_embedding"] is True
+    assert read(client, 2).payload["needs_embedding"] is False
+
+
+@pytest.mark.parametrize("stage", ["before", "download", "analysis", "write"])
+@pytest.mark.parametrize("new_path", ["new.mp3", "old.mp3"])
+def test_replace_while_queued_only_publishes_the_new_recording(client, processing, monkeypatch, stage, new_path):
+    if stage == "write" and not worker._CONDITIONAL_UPSERT:
+        pytest.skip("This client cannot condition a vector update on the recording")
+    add(client, 7, value=0.0, file_path="old.mp3", file_size=10, file_mtime_ns=101)
+    monkeypatch.setattr(sys, "argv", ["worker.py", "--once"])
+    monkeypatch.setattr(worker, "QdrantClient", lambda **kwargs: client)
+    monkeypatch.setattr(worker, "init_models", lambda: (object(), None))
+    monkeypatch.setattr(worker, "AUTO_GENRE_BACKFILL", False)
+
+    replaced = False
+
+    def replace():
+        nonlocal replaced
+        replaced = True
+        client.set_payload(worker.COLLECTION_NAME, {
+            "file_path": new_path, "file_size": 10, "file_mtime_ns": 102, "needs_embedding": True,
+        }, [7])
+
+    def download(remote, local):
+        assert Path(remote).name == (new_path if replaced else "old.mp3")
+        if not replaced and stage == "download":
+            replace()
+            raise FileNotFoundError(remote)
+        Path(local).write_bytes(b"new" if replaced else b"old")
+
+    def analyze(path, *_):
+        if path.read_bytes() == b"old":
+            if stage == "analysis":
+                replace()
+            return [1.0] * worker.VECTOR_SIZE, [], "old", "then"
+        return processing.analyze.return_value
+
+    processing.source.get.side_effect = download
+    processing.analyze.side_effect = analyze
+    if stage == "before":
+        replace()
+    if stage == "write":
+        processing.persist.side_effect = lambda *args, **kwargs: replace()
+    worker.main()
+    processing.persist.side_effect = None
+    point = read(client, 7)
+    assert point.payload["file_path"] == new_path and not point.payload.get("embedding_status")
+    if stage != "before":
+        assert point.vector == [0.0] * worker.VECTOR_SIZE
+        assert [r.id for r in worker.get_unprocessed_tracks(client)] == [7]
+    if stage in ("analysis", "download"):
+        processing.persist.assert_not_called()
+    worker.main()
+    point = read(client, 7)
+    assert point.payload["file_path"] == new_path and point.payload["file_mtime_ns"] == 102
+    assert point.vector == [2.0] * worker.VECTOR_SIZE
+    assert not point.payload["needs_embedding"] and not worker.get_unprocessed_tracks(client)
+
+
 def test_genre_write_preserves_concurrent_vector_and_metadata(client, processing):
     add(client, 0, needs_embedding=False, lyrics="original")
 

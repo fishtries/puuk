@@ -96,6 +96,18 @@ class LoudnessSyncTestBase(unittest.TestCase):
 
 
 class TestLoudnessSyncService(LoudnessSyncTestBase):
+    def test_rollback_rejects_even_exact_stamps_copied_from_a_different_recording(self):
+        second = 1_700_000_000 * NS
+        for offset in (0, 210_000_000):
+            tid = f"lsync-rollback-{offset}"
+            rel, size, mtime = self._make_file(f"{tid}.mp3", mtime_ns=second + offset)
+            self._add_track(tid, rel, size, mtime)
+            payload = _analyzed_payload(size, mtime, file_path=rel, file_size=size,
+                                        file_mtime_ns=second + 800_000_000)
+            counters = sync_loudness_from_qdrant(_client([_record(tid, payload)]))
+            self.assertEqual(counters["skipped_stale"], 1)
+            self.assertIsNone(db.get_track(tid)["normalization_gain_db"])
+
     def test_applies_result_and_preserves_real_nanosecond_identity(self):
         track_id = "lsync-apply-1"
         rel, size, mtime = self._make_file("a.mp3")

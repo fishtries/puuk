@@ -6,6 +6,7 @@ an exact Spotify WOAS track URL are eligible. Back up originals and SQLite befor
 """
 import argparse
 import ast
+from contextlib import closing
 import hashlib
 import json
 import os
@@ -72,10 +73,8 @@ def main():
     from services.media_locations import resolve_import_album
     backup_db = args.backup / 'before.db'
     if not backup_db.exists():
-        connection = db.get_connection()
-        with sqlite3.connect(backup_db) as target:
-            connection.backup(target)
-        connection.close()
+        with closing(db.get_connection()) as source, closing(sqlite3.connect(backup_db)) as target:
+            source.backup(target)
     originals = args.backup / 'audio'
     originals.mkdir(exist_ok=True)
     covers = {}
@@ -121,9 +120,8 @@ def main():
         finally:
             os.unlink(staged)
         meta = read_audio_metadata(str(path))
-        conn = db.get_connection()
-        row = conn.execute('SELECT id FROM tracks WHERE file_path = ?', (path.name,)).fetchone()
-        conn.close()
+        with closing(db.get_connection()) as conn:
+            row = conn.execute('SELECT id FROM tracks WHERE file_path = ?', (path.name,)).fetchone()
         if row:
             artist_source = CreditSource('provider', song['artists'])
             album_artists = song.get('album_artists') or [song.get('album_artist')]

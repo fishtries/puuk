@@ -7,6 +7,7 @@ import hashlib
 import json
 import sqlite3
 import sys
+from contextlib import closing
 from pathlib import Path
 
 from config import DB_PATH
@@ -14,10 +15,9 @@ from config import DB_PATH
 
 def report(path=DB_PATH):
     uri = Path(path).resolve().as_uri() + '?mode=ro'
-    conn = sqlite3.connect(uri, uri=True)
-    conn.row_factory = sqlite3.Row
     proposals = []
-    try:
+    with closing(sqlite3.connect(uri, uri=True)) as conn:
+        conn.row_factory = sqlite3.Row
         for kind, table, links, column in (('track', 'tracks', 'track_artists', 'track_id'),
                                             ('album', 'albums', 'album_artists', 'album_id')):
             rows = conn.execute(f'''SELECT e.id, s.revision, s.source_kind, s.source_names_json,
@@ -45,8 +45,6 @@ def report(path=DB_PATH):
                     'ambiguity': 'ambiguous'}
                 proposal['id'] = hashlib.sha256(json.dumps(proposal, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
                 proposals.append(proposal)
-    finally:
-        conn.close()
     return {'version': 1, 'proposals': proposals, 'unresolved': [p['id'] for p in proposals]}
 
 

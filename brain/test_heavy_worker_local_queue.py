@@ -3,6 +3,7 @@ import test_db_path  # noqa: F401
 
 from contextlib import closing
 import json
+import os
 from pathlib import Path
 import sys
 from types import SimpleNamespace
@@ -15,6 +16,7 @@ import db
 import heavy_worker as worker
 from repositories import artist_credits, schema
 from services.embedding_queue_service import EmbeddingQueueError
+from services.loudness_sync_service import sync_loudness_from_qdrant
 
 
 @pytest.fixture
@@ -44,6 +46,66 @@ def existing(client, key, path):
     client.upsert(worker.COLLECTION_NAME, [
         models.PointStruct(id=key, payload={"file_path": path}, vector=[0.75] * 400),
     ])
+
+
+def test_bad_loudness_stamp_cannot_block_a_legacy_job(queue, monkeypatch, tmp_path):
+    queue.upsert(worker.COLLECTION_NAME, [
+        models.PointStruct(id=key, vector=[0.0] * 400, payload={
+            "file_path": f"{key}.mp3", "loudness_status": "pending", **fields,
+        }) for key, fields in [(1, {"file_mtime_ns": 1.7e18}), (2, {})]
+    ])
+    bad, = queue.retrieve(worker.COLLECTION_NAME, [1])
+    source = Mock()
+    source.stat.return_value = SimpleNamespace(st_size=123, st_mtime=1_700_000_000)
+    monkeypatch.setattr(worker, "TEMP_DIR", tmp_path)
+    monkeypatch.setattr(worker, "measure_file_loudness",
+                        Mock(return_value=worker.LoudnessMeasurement(-17, -2, 1, "r128-v1")))
+    job, = worker.get_loudness_tracks(queue, limit=1)
+    assert job.id == 2
+    assert not worker.process_loudness_for_track(queue, bad, source)
+    assert db.get_track("1") is None
+    source.stat.assert_not_called()
+    assert worker.process_loudness_for_track(queue, job, source)
+    assert queue.retrieve(worker.COLLECTION_NAME, [2])[0].payload["loudness_status"] == "analyzed"
+    assert not worker.get_loudness_tracks(queue)
+
+
+def test_sftp_recovery_preserves_queue_stamp_and_whole_second_measurement(queue, monkeypatch, tmp_path):
+    second = 1_700_000_000_000_000_000
+    stamp = second + 210_000_000
+    path = tmp_path / "3.mp3"
+    path.write_bytes(b"audio")
+    os.utime(path, ns=(stamp, stamp))
+    fields = dict(file_size=path.stat().st_size, file_mtime_ns=stamp)
+    queue.upsert(worker.COLLECTION_NAME, [models.PointStruct(
+        id=3, vector=[0.0] * 400, payload=dict(file_path=path.name, loudness_status="pending", **fields),
+    )])
+    source = Mock()
+    source.stat.return_value = SimpleNamespace(st_size=fields["file_size"], st_mtime=second // 1_000_000_000)
+    monkeypatch.setattr(worker, "TEMP_DIR", tmp_path)
+    monkeypatch.setattr(worker, "measure_file_loudness",
+                        Mock(return_value=worker.LoudnessMeasurement(-17, -2, 1, "r128-v1")))
+    job, = worker.get_loudness_tracks(queue)
+    assert worker.process_loudness_for_track(queue, job, source)
+    for attempt in range(2):
+        queue.delete(worker.COLLECTION_NAME, [3])
+        assert worker.sync_sqlite_tracks_to_qdrant(queue, source=source) == 1
+        point, = queue.retrieve(worker.COLLECTION_NAME, [3])
+        assert point.payload["file_mtime_ns"] == stamp
+        assert point.payload["loudness_file_mtime_ns"] == second
+        assert not worker.get_loudness_tracks(queue)
+        with patch.dict(os.environ, PUUK_DB_PATH=str(tmp_path / "server.db")):
+            if attempt == 0:
+                schema.init_db()
+                db.add_or_update_track("3", path.name, "Song", None, "Artist", **fields)
+            result = sync_loudness_from_qdrant(queue, create_missing=False)
+            assert result["synced" if attempt == 0 else "skipped_unchanged"] == 1
+            assert db.get_track("3")["loudness_file_mtime_ns"] == stamp
+
+    # Precision alone must not bypass the cooldown after a later failure.
+    db.set_track_loudness_status("3", "failed")
+    queue.set_payload(worker.COLLECTION_NAME, {"loudness_status": "failed"}, [3])
+    assert not worker.get_loudness_tracks(queue)
 
 
 def test_sync_hydrates_only_surviving_candidates_and_preserves_complete_payload(queue):

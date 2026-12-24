@@ -352,7 +352,9 @@ class TestReconcileEmbeddingQueue(EmbeddingQueueTestCase):
         self.assertEqual(counters, dict(examined=7, invalid_id=1, existing=2, missing_file=0,
                                         would_enqueue=2, enqueued=2, failed=0, dry_run=False))
         self.assertEqual(client.retrieve_calls, [
-            ([12, raw_uuid.lower()], False, False), ([7, 2], False, False), ([1], False, False),
+            ([12, raw_uuid.lower()], ["needs_embedding", "embedding_status"], False),
+            ([7, 2], ["needs_embedding", "embedding_status"], False),
+            ([1], ["needs_embedding", "embedding_status"], False),
             ([raw_uuid.lower(), 7], False, False),
         ])
         self.assertEqual([p.payload["file_path"] for p in client.upsert_calls[0]], ["1.mp3", "2.mp3"])

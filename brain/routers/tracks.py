@@ -200,47 +200,50 @@ async def replace_track(track_id: str, request: Request, current_user: dict = De
     url = None
     metadata_mode = "keep"
 
-    if content_type.startswith("multipart/form-data") or content_type.startswith("application/x-www-form-urlencoded"):
-        form = await request.form()
-        raw_file = form.get("file")
-        if raw_file is not None and hasattr(raw_file, "read") and (getattr(raw_file, "filename", None) or getattr(raw_file, "size", 0)):
-            upload_file = raw_file
-        raw_url = form.get("url")
-        if isinstance(raw_url, str) and raw_url.strip():
-            url = raw_url.strip()
-        raw_mode = form.get("metadata_mode")
-        if isinstance(raw_mode, str) and raw_mode.strip():
-            metadata_mode = raw_mode.strip()
-    else:
-        try:
-            body = await request.json()
-        except Exception:
-            raise HTTPException(
-                status_code=400,
-                detail={"code": "invalid_payload", "message": "Передайте файл или JSON со ссылкой."},
-            )
-        if not isinstance(body, dict):
-            raise HTTPException(
-                status_code=400,
-                detail={"code": "invalid_payload", "message": "Ожидался JSON-объект."},
-            )
-        raw_url = body.get("url")
-        if isinstance(raw_url, str) and raw_url.strip():
-            url = raw_url.strip()
-        raw_mode = body.get("metadata_mode")
-        if isinstance(raw_mode, str) and raw_mode.strip():
-            metadata_mode = raw_mode.strip()
+    try:
+        if content_type.startswith("multipart/form-data") or content_type.startswith("application/x-www-form-urlencoded"):
+            form = await request.form()
+            raw_file = form.get("file")
+            if raw_file is not None and hasattr(raw_file, "read") and (getattr(raw_file, "filename", None) or getattr(raw_file, "size", 0)):
+                upload_file = raw_file
+            raw_url = form.get("url")
+            if isinstance(raw_url, str) and raw_url.strip():
+                url = raw_url.strip()
+            raw_mode = form.get("metadata_mode")
+            if isinstance(raw_mode, str) and raw_mode.strip():
+                metadata_mode = raw_mode.strip()
+        else:
+            try:
+                body = await request.json()
+            except Exception:
+                raise HTTPException(
+                    status_code=400,
+                    detail={"code": "invalid_payload", "message": "Передайте файл или JSON со ссылкой."},
+                )
+            if not isinstance(body, dict):
+                raise HTTPException(
+                    status_code=400,
+                    detail={"code": "invalid_payload", "message": "Ожидался JSON-объект."},
+                )
+            raw_url = body.get("url")
+            if isinstance(raw_url, str) and raw_url.strip():
+                url = raw_url.strip()
+            raw_mode = body.get("metadata_mode")
+            if isinstance(raw_mode, str) and raw_mode.strip():
+                metadata_mode = raw_mode.strip()
 
-    base_url = get_base_url(request)
-    updated_track = await replace_track_audio(
-        track_id,
-        current_user,
-        base_url,
-        upload_file=upload_file,
-        url=url,
-        metadata_mode=metadata_mode,
-    )
-    return {"status": "success", "message": "Track audio replaced successfully", "track": updated_track}
+        base_url = get_base_url(request)
+        updated_track = await replace_track_audio(
+            track_id,
+            current_user,
+            base_url,
+            upload_file=upload_file,
+            url=url,
+            metadata_mode=metadata_mode,
+        )
+        return {"status": "success", "message": "Track audio replaced successfully", "track": updated_track}
+    finally:
+        await request.close()
 
 
 @router.delete("/tracks/{track_id}")

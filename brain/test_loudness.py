@@ -1,3 +1,4 @@
+import test_db_path  # noqa: F401
 import os
 import sys
 import unittest
@@ -18,7 +19,6 @@ from services.loudness import (
     LoudnessInvalidDataError,
     TARGET_LUFS,
     MAX_BOOST_DB,
-    MAX_ATTENUATION_DB,
     TRUE_PEAK_CEILING_DB,
     ANALYSIS_VERSION,
 )
@@ -36,7 +36,6 @@ class TestLoudnessCalculation(unittest.TestCase):
         self.assertEqual(gain, 6.0)
 
     def test_loud_track_attenuation(self):
-        # -8 LUFS, true peak 0 dBTP -> raw gain -6 dB, peak safe = -1 - 0 = -1 dB -> min(-6, -1) = -6 dB
         gain = calculate_normalization_gain(-8.0, 0.0)
         self.assertEqual(gain, -6.0)
 
@@ -46,9 +45,13 @@ class TestLoudnessCalculation(unittest.TestCase):
         self.assertEqual(gain, MAX_BOOST_DB)
 
     def test_max_attenuation_cap(self):
-        # +2 LUFS (extremely loud), true peak +5 dBTP -> raw gain -16 dB -> capped at -12 dB
-        gain = calculate_normalization_gain(2.0, 5.0)
-        self.assertEqual(gain, MAX_ATTENUATION_DB)
+        self.assertEqual(calculate_normalization_gain(5.0, 5.0), -18.0)
+
+    def test_extended_attenuation(self):
+        self.assertEqual(calculate_normalization_gain(2.0, 5.0), -16.0)
+
+    def test_high_peak_does_not_increase_attenuation(self):
+        self.assertEqual(calculate_normalization_gain(-8.06, 14.38), -5.94)
 
     def test_true_peak_limits_boost(self):
         # -20 LUFS (wants +6 dB), but true peak is -2.5 dBTP.
@@ -57,12 +60,11 @@ class TestLoudnessCalculation(unittest.TestCase):
         gain = calculate_normalization_gain(-20.0, -2.5)
         self.assertEqual(gain, 1.5)
 
-    def test_already_clipping_true_peak_attenuates_further(self):
-        # -14 LUFS (wants 0 dB), but true peak is +0.5 dBTP (clipping).
-        # Safe gain by peak = -1.0 - 0.5 = -1.5 dB.
-        # min(0.0, -1.5) = -1.5 dB.
-        gain = calculate_normalization_gain(-14.0, 0.5)
-        self.assertEqual(gain, -1.5)
+    def test_high_peak_at_target(self):
+        self.assertEqual(calculate_normalization_gain(-14.0, 0.5), 0.0)
+
+    def test_high_peak_never_attenuates_quiet_track(self):
+        self.assertEqual(calculate_normalization_gain(-21.73, 0.06), 0.0)
 
     def test_invalid_nan_inf_values(self):
         with self.assertRaises(LoudnessInvalidDataError):

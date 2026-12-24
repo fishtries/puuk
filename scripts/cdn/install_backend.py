@@ -128,11 +128,11 @@ def apply(artifact, entries):
         run('systemctl', 'stop', 'puuk-brain')
         stopped = True
         # Online SQLite backup remains consistent if the bot writes concurrently.
-        backup_code = '''import sqlite3,sys
-source=sqlite3.connect('file:'+sys.argv[1]+'?mode=ro',uri=True,timeout=5)
-target=sqlite3.connect(sys.argv[2],timeout=5)
-try: source.backup(target,pages=128,sleep=.05)
-finally: target.close(); source.close()
+        backup_code = '''import sqlite3, sys
+from contextlib import closing
+with closing(sqlite3.connect('file:'+sys.argv[1]+'?mode=ro', uri=True, timeout=5)) as source:
+    with closing(sqlite3.connect(sys.argv[2], timeout=5)) as target:
+        source.backup(target, pages=128, sleep=.05)
 '''
         run(str(ROOT / 'venv/bin/python'), '-c', backup_code, str(database), str(backup / 'database.sqlite'))
         (backup / 'database.sqlite').chmod(0o600)

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Bounded production JSON/preview verification; credentials stay in memory."""
+from contextlib import closing
 import gzip
 import http.client
 import io
@@ -17,7 +18,7 @@ def main():
     pid = subprocess.check_output(['systemctl', 'show', 'puuk-brain', '--property=MainPID', '--value'], text=True, timeout=5).strip()
     env = dict(os.fsdecode(s).split('=', 1) for s in Path('/proc/' + pid + '/environ').read_bytes().split(b'\0') if b'=' in s)
     token = jwt.encode({'sub': '1', 'iat': int(time.time()), 'exp': int(time.time()) + 60}, env['JWT_SECRET'], algorithm='HS256')
-    with sqlite3.connect('file:/home/fish/apps/puuk/puuk/brain/puuk.db?mode=ro', uri=True, timeout=1) as db:
+    with closing(sqlite3.connect('file:/home/fish/apps/puuk/puuk/brain/puuk.db?mode=ro', uri=True, timeout=1)) as db:
         tid = db.execute("SELECT t.id FROM tracks t JOIN delivery_versions v ON t.id=v.track_id WHERE v.state='ready' ORDER BY v.content_length LIMIT 1").fetchone()[0]
     c = http.client.HTTPSConnection('web.puuk.fun', timeout=8)
     def request(path, extra=None, authenticated=True):

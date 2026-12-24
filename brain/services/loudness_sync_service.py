@@ -39,6 +39,7 @@ from qdrant_client.models import FieldCondition, Filter, MatchValue
 import db
 from repositories.base import get_connection
 from repositories.delivery import fingerprint, transaction
+from repositories.share_entities import recovery_allowed
 from repositories.tracks import get_loudness_tracks
 from config import (
     COLLECTION_NAME,
@@ -53,7 +54,8 @@ SCROLL_PAGE_SIZE = 250
 MAX_SCROLL_PAGES = 10_000
 _NS_PER_SECOND = 1_000_000_000
 _RESULT_FIELDS = [
-    "file_path", "loudness_status", "loudness_lufs", "true_peak_db", "normalization_gain_db",
+    "file_path", "file_size", "file_mtime_ns",
+    "loudness_status", "loudness_lufs", "true_peak_db", "normalization_gain_db",
     "loudness_analysis_version", "loudness_file_size", "loudness_file_mtime_ns",
 ]
 
@@ -199,6 +201,18 @@ def _server_result_is_current(
     return stored_size == disk_size and stored_mtime == disk_mtime_ns
 
 
+def _measurement_matches(payload, size, mtime, stat):
+    if not _identity_matches(size, mtime, stat.st_size, stat.st_mtime_ns):
+        return False
+    # Older workers sometimes copied nanoseconds from their own SQLite row.
+    # Even an exact match can then belong to the file that replaced this one.
+    previous_size = _as_int(payload.get("file_size"))
+    previous_mtime = _as_int(payload.get("file_mtime_ns"))
+    return not (previous_size == stat.st_size and previous_mtime is not None
+                and previous_mtime != stat.st_mtime_ns
+                and previous_mtime // _NS_PER_SECOND == stat.st_mtime_ns // _NS_PER_SECOND)
+
+
 def has_current_analysis(payload, stat):
     """A worker may have finished before the scanner refreshed the file stamps."""
     if (payload.get("loudness_status") != "analyzed" or not payload.get("loudness_analysis_version")
@@ -206,15 +220,11 @@ def has_current_analysis(payload, stat):
         return False
     size = _as_int(payload.get("loudness_file_size"))
     mtime = _as_int(payload.get("loudness_file_mtime_ns"))
-    if size is None or mtime is None or not _identity_matches(size, mtime, stat.st_size, stat.st_mtime_ns):
+    if size is None or mtime is None or not _measurement_matches(payload, size, mtime, stat):
         return False
-    # If both recordings have the same coarse SFTP stamp, keep the normal reset.
-    if mtime == stat.st_mtime_ns:
-        return True
-    previous_size = _as_int(payload.get("file_size"))
-    previous_mtime = _as_int(payload.get("file_mtime_ns"))
-    return (previous_size is not None and previous_mtime is not None
-            and not _identity_matches(size, mtime, previous_size, previous_mtime))
+    # A coarse stamp alone cannot disambiguate a change without the old identity.
+    return (mtime == stat.st_mtime_ns or (_as_int(payload.get("file_size")) is not None
+                                        and _as_int(payload.get("file_mtime_ns")) is not None))
 
 
 def _create_track_from_payload(
@@ -316,7 +326,9 @@ def _sync_result(conn, track_id, track, payload, metrics, root, create_missing, 
     if payload_size is None or payload_mtime is None:
         counters["skipped_unverifiable"] += 1
         return
-    if not _identity_matches(payload_size, payload_mtime, stat.st_size, stat.st_mtime_ns):
+    if (not _measurement_matches(payload, payload_size, payload_mtime, stat)
+            or (payload.get("file_path") and payload["file_path"] != file_path
+                and _resolve_audio_file(payload["file_path"], root) != resolved)):
         counters["skipped_stale"] += 1
         return
 
@@ -333,6 +345,7 @@ def _sync_result(conn, track_id, track, payload, metrics, root, create_missing, 
             # Only writes need to recheck the row under the writer lock.
             with transaction(conn=conn):
                 if (get_loudness_tracks([track_id], conn=conn).get(track_id) != track
+                        or (track is None and not recovery_allowed(track_id, conn=conn))
                         or not _same_file(file_path, root, resolved, stat)):
                     counters["skipped_stale"] += 1
                     return

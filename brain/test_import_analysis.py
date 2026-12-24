@@ -13,6 +13,7 @@ from qdrant_client import QdrantClient, models
 
 import db
 from services import embedding_queue_service as queue
+from services.loudness_sync_service import sync_loudness_from_qdrant
 
 
 def pending():
@@ -79,11 +80,44 @@ def test_existing_imports_need_one_bounded_read_without_hydration(imports):
     assert not pending() and client.retrieve.call_count == 2
 
 
+def test_unresolved_delete_cannot_attach_another_files_analysis_to_the_old_track(imports):
+    root, add, client, local = imports
+    tid = add(refresh=True)
+    original = db.get_track(tid)
+    path = root / original["file_path"]
+    st = path.stat()
+    with closing(db.get_connection()) as conn, conn:
+        conn.execute("INSERT INTO track_deletion_files VALUES (?,?,?,?,?)",
+                     (tid, str(path), uuid.uuid4().hex, str(st.st_dev), str(st.st_ino)))
+    path.rename(root / "backup")
+    path.write_bytes(b"different recording")
+    queue.publish_import_analysis(root)
+    assert set(pending()) == {tid}
+    assert queue.reconcile_embedding_queue(client)["examined"] == 0
+    assert not db.get_tracks_for_embedding_reconcile([tid]) and not db.get_worker_track_files()
+    client.retrieve.assert_not_called()
+
+    # Even a result already in Qdrant must not reach SQLite via CLI recovery.
+    st = path.stat()
+    payload = dict(file_path=path.name, file_size=st.st_size, file_mtime_ns=st.st_mtime_ns,
+                   loudness_file_size=st.st_size, loudness_file_mtime_ns=st.st_mtime_ns,
+                   loudness_status="analyzed", loudness_lufs=-4, true_peak_db=-1,
+                   normalization_gain_db=-10, loudness_analysis_version="r128-v1")
+    local.upsert(queue.COLLECTION_NAME, [models.PointStruct(
+        id=tid, vector=[0.25] * queue.VECTOR_SIZE, payload=payload,
+    )])
+    for create_missing in (False, True):
+        result = sync_loudness_from_qdrant(local, create_missing=create_missing)
+        assert result["synced"] == result["created"] == result["failed"] == 0
+        assert db.get_track(tid) == original
+
+
 def test_mixed_imports_preserve_ready_vectors_user_data_and_current_loudness(imports):
     root, add, client, local = imports
     plain = add(existing={"file_path": "legacy.mp3"})
     current = add(True, existing={})
-    old = add(True, existing={"file_size": 1, "auto_genres": ["Old"], "auto_genre_status": "classified"})
+    old = add(True, existing={"file_size": 1, "auto_genres": ["Old"], "auto_genre_status": "classified",
+                              "embedding_status": "missing_file", "needs_embedding": True})
     new = add(key=str(uuid.uuid4()).upper())
     with closing(db.get_connection()) as conn, conn:
         conn.execute("""UPDATE tracks SET loudness_status='analyzed', loudness_file_size=file_size,
@@ -105,6 +139,7 @@ def test_mixed_imports_preserve_ready_vectors_user_data_and_current_loudness(imp
     assert records[plain].payload["file_path"] == "legacy.mp3"
     assert records[current].payload["needs_embedding"] is False
     assert records[old].payload["needs_embedding"] is True
+    assert records[old].payload.get("embedding_status") is None
     assert records[old].payload["auto_genres"] is None
     assert records[old].payload["auto_genre_status"] is None
     assert records[old].payload["genre"] == "Manual"
@@ -113,6 +148,61 @@ def test_mixed_imports_preserve_ready_vectors_user_data_and_current_loudness(imp
     assert created.payload["loudness_lufs"] == -12
     assert created.payload["loudness_status"] == "analyzed"
     assert created.payload["artists"][0]["name"] == "Artist"
+
+
+@pytest.mark.parametrize("old_path", [False, True])
+def test_reconcile_unblocks_a_returned_file_without_replacing_the_vector(imports, old_path):
+    root, add, _, local = imports
+    fields = dict(embedding_status="missing_file", needs_embedding=True, loudness_status="analyzed")
+    if old_path:
+        fields["file_path"] = "gone.mp3"
+    tid = add(existing=fields)
+    path = root / f"{tid}.mp3"
+    path.rename(root / "away")
+    assert queue.reconcile_embedding_queue(local)["missing_file"] == 1
+    (root / "away").rename(path)
+    assert queue.reconcile_embedding_queue(local, dry_run=True)["would_enqueue"] == 1
+    assert queue.reconcile_embedding_queue(local, limit=0)["enqueued"] == 0
+    assert queue.reconcile_embedding_queue(local)["enqueued"] == 1
+    point, = local.retrieve(queue.COLLECTION_NAME, [tid], with_vectors=True)
+    assert point.vector == [0.25] * queue.VECTOR_SIZE
+    assert point.payload["file_path"] == path.name
+    assert point.payload["marker"] == "keep"
+    assert point.payload["loudness_status"] == ("pending" if old_path else "analyzed")
+    assert point.payload["needs_embedding"] and not point.payload.get("embedding_status")
+    assert queue.reconcile_embedding_queue(local)["would_enqueue"] == 0
+
+
+def test_reconcile_isolates_an_invalid_stamp_and_retries_a_legacy_point(imports):
+    _, add, _, local = imports
+    job = dict(embedding_status="missing_file", needs_embedding=True)
+    bad = add(existing=dict(job, file_mtime_ns=1.7e18))
+    legacy = add(existing=job)
+    local.delete_payload(queue.COLLECTION_NAME, ["file_size", "file_mtime_ns"], [legacy])
+    counters = queue.reconcile_embedding_queue(local)
+    assert counters["failed"] == counters["enqueued"] == 1
+    assert local.retrieve(queue.COLLECTION_NAME, [bad])[0].payload["embedding_status"] == "missing_file"
+    recovered, = local.retrieve(queue.COLLECTION_NAME, [legacy])
+    assert recovered.payload["embedding_status"] is None
+    assert recovered.payload["file_mtime_ns"] == db.get_track(legacy)["file_mtime_ns"]
+
+
+@pytest.mark.parametrize("race", ["ready", "replaced"])
+def test_reconcile_does_not_unblock_a_different_job_at_write_time(imports, race):
+    _, add, client, local = imports
+    tid = add(existing=dict(embedding_status="missing_file", needs_embedding=True))
+    change = {"needs_embedding": False} if race == "ready" else {"file_mtime_ns": 123}
+
+    def write(**kwargs):
+        local.set_payload(queue.COLLECTION_NAME, change, [tid])
+        return local.batch_update_points(**kwargs)
+
+    client.batch_update_points.side_effect = write
+    queue.reconcile_embedding_queue(client)
+    client.batch_update_points.assert_called_once()
+    point, = local.retrieve(queue.COLLECTION_NAME, [tid])
+    assert point.payload["embedding_status"] == "missing_file"
+    assert change.items() <= point.payload.items()
 
 
 def test_partial_analysis_still_enters_worker_queue(imports):

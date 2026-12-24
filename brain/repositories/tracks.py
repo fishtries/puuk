@@ -1,5 +1,5 @@
 """Track records: CRUD, search, lyrics columns, audio-derived metadata, mutation journal."""
-from contextlib import closing
+from contextlib import closing, contextmanager
 import os
 import json
 from typing import Optional, List, Dict, Any
@@ -37,17 +37,16 @@ def get_all_tracks():
 
 def get_tracks_page(limit: int = 50, offset: int = 0) -> List[Dict[str, Any]]:
     """Страница каталога для списковых эндпоинтов: без lyrics, LIMIT в SQL."""
-    conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute(f"""
-        SELECT {TRACK_SUMMARY_COLUMNS}, a.title AS album
-        FROM tracks t
-        LEFT JOIN albums a ON a.id = t.album_id
-        ORDER BY t.title
-        LIMIT ? OFFSET ?
-    """, (limit, offset))
-    tracks = hydrate_track_credits(cursor.fetchall(), conn=conn, read_only=True)
-    conn.close()
+    with closing(get_connection()) as conn:
+        cursor = conn.cursor()
+        cursor.execute(f"""
+            SELECT {TRACK_SUMMARY_COLUMNS}, a.title AS album
+            FROM tracks t
+            LEFT JOIN albums a ON a.id = t.album_id
+            ORDER BY t.title
+            LIMIT ? OFFSET ?
+        """, (limit, offset))
+        tracks = hydrate_track_credits(cursor.fetchall(), conn=conn, read_only=True)
     return tracks
 
 def get_tracks_by_ids(track_ids, *, conn=None) -> Dict[str, Dict[str, Any]]:
@@ -72,16 +71,15 @@ def get_tracks_by_ids(track_ids, *, conn=None) -> Dict[str, Dict[str, Any]]:
 
 def get_catalog_tracks() -> List[Dict[str, Any]]:
     """Весь каталог без lyrics: для жанровых подборок (одна выгрузка на запрос)."""
-    conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute(f"""
-        SELECT {TRACK_SUMMARY_COLUMNS}, a.title AS album
-        FROM tracks t
-        LEFT JOIN albums a ON a.id = t.album_id
-        ORDER BY t.title
-    """)
-    tracks = hydrate_track_credits(cursor.fetchall(), conn=conn, read_only=True)
-    conn.close()
+    with closing(get_connection()) as conn:
+        cursor = conn.cursor()
+        cursor.execute(f"""
+            SELECT {TRACK_SUMMARY_COLUMNS}, a.title AS album
+            FROM tracks t
+            LEFT JOIN albums a ON a.id = t.album_id
+            ORDER BY t.title
+        """)
+        tracks = hydrate_track_credits(cursor.fetchall(), conn=conn, read_only=True)
     return tracks
 
 
@@ -125,12 +123,15 @@ def get_genre_mix_candidates(track_ids):
 
 
 def _embedding_rows(conn, query, track_ids):
+    # Until DELETE recovery verifies the original inode, another recording
+    # may occupy the path that is still attached to this ID.
+    query += " WHERE NOT EXISTS (SELECT 1 FROM track_deletion_files WHERE track_id=tracks.id)"
     if track_ids is None:
         return conn.execute(f"{query} ORDER BY rowid").fetchall()
     rows = []
     for batch in sqlite_batches(track_ids):
         binds = ",".join("?" for _ in batch)
-        rows.extend(conn.execute(f"{query} WHERE id IN ({binds})", batch))
+        rows.extend(conn.execute(f"{query} AND id IN ({binds})", batch))
     return rows
 
 
@@ -144,7 +145,8 @@ def get_worker_track_files():
     with closing(get_connection()) as conn:
         return conn.execute("""
             SELECT id, file_path, file_size, file_mtime_ns
-            FROM tracks ORDER BY title, rowid
+            FROM tracks WHERE NOT EXISTS (SELECT 1 FROM track_deletion_files WHERE track_id=tracks.id)
+            ORDER BY title, rowid
         """).fetchall()
 
 
@@ -172,11 +174,10 @@ def get_tracks_for_embedding_reconcile(
 
 def get_track_artist_map() -> Dict[str, Optional[str]]:
     """Маппинг id -> artist для резолвера артистов (вместо полной выгрузки каталога)."""
-    conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute("SELECT id, artist FROM tracks")
-    mapping = {row["id"]: row["artist"] for row in cursor.fetchall()}
-    conn.close()
+    with closing(get_connection()) as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT id, artist FROM tracks")
+        mapping = {row["id"]: row["artist"] for row in cursor.fetchall()}
     return mapping
 
 def get_track(track_id, *, conn=None):
@@ -477,26 +478,24 @@ def add_or_update_track(
             conn.close()
 
 def update_track_cover_color(track_id, cover_color):
-    conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute("UPDATE tracks SET cover_color = ? WHERE id = ?", (cover_color, track_id))
-    bump_catalog_version(conn)
-    conn.commit()
-    conn.close()
+    with closing(get_connection()) as conn:
+        cursor = conn.cursor()
+        cursor.execute("UPDATE tracks SET cover_color = ? WHERE id = ?", (cover_color, track_id))
+        bump_catalog_version(conn)
+        conn.commit()
 
 def update_track_lyrics(track_id, lyrics, lyrics_source=None, lyrics_status=None):
     """Обновляет текст трека. Не входит в TRACK_SUMMARY_COLUMNS — версию каталога не двигает."""
-    conn = get_connection()
-    cursor = conn.cursor()
-    if lyrics_source or lyrics_status:
-        cursor.execute(
-            "UPDATE tracks SET lyrics = ?, lyrics_source = COALESCE(?, lyrics_source), lyrics_status = COALESCE(?, lyrics_status) WHERE id = ?",
-            (lyrics, lyrics_source, lyrics_status, track_id)
-        )
-    else:
-        cursor.execute("UPDATE tracks SET lyrics = ? WHERE id = ?", (lyrics, track_id))
-    conn.commit()
-    conn.close()
+    with closing(get_connection()) as conn:
+        cursor = conn.cursor()
+        if lyrics_source or lyrics_status:
+            cursor.execute(
+                "UPDATE tracks SET lyrics = ?, lyrics_source = COALESCE(?, lyrics_source), lyrics_status = COALESCE(?, lyrics_status) WHERE id = ?",
+                (lyrics, lyrics_source, lyrics_status, track_id)
+            )
+        else:
+            cursor.execute("UPDATE tracks SET lyrics = ? WHERE id = ?", (lyrics, track_id))
+        conn.commit()
 
 def get_lyrics_snapshot(track_id: str, *, conn=None):
     """Inputs to a lyrics lookup, including concurrent edits and word imports."""
@@ -570,25 +569,23 @@ def set_track_synced_reference(
     Atomically updates reference lyrics to synced LRC, sets source and status,
     and marks reference_search_status.
     """
-    conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute("""
-        UPDATE tracks
-        SET lyrics = ?,
-            lyrics_source = ?,
-            lyrics_status = ?,
-            reference_search_status = ?
-        WHERE id = ?
-    """, (synced_lrc, lyrics_source, lyrics_status, reference_search_status, track_id))
-    conn.commit()
-    conn.close()
+    with closing(get_connection()) as conn:
+        cursor = conn.cursor()
+        cursor.execute("""
+            UPDATE tracks
+            SET lyrics = ?,
+                lyrics_source = ?,
+                lyrics_status = ?,
+                reference_search_status = ?
+            WHERE id = ?
+        """, (synced_lrc, lyrics_source, lyrics_status, reference_search_status, track_id))
+        conn.commit()
 
 def set_track_reference_search_status(track_id: str, search_status: str):
-    conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute("UPDATE tracks SET reference_search_status = ? WHERE id = ?", (search_status, track_id))
-    conn.commit()
-    conn.close()
+    with closing(get_connection()) as conn:
+        cursor = conn.cursor()
+        cursor.execute("UPDATE tracks SET reference_search_status = ? WHERE id = ?", (search_status, track_id))
+        conn.commit()
 
 def update_track_metadata(track_id, title, artist, album_id, lyrics, *, artist_source: CreditSource | None = None):
     conn = get_connection()
@@ -719,34 +716,31 @@ def update_track_metadata_from_audio(track_id: str, meta, album_id: Optional[int
 # --- Журнал мутаций (Mutation Journal) ---
 
 def log_mutation_journal(track_id: str, status: str, old_size: Optional[int] = None, old_mtime_ns: Optional[int] = None) -> int:
-    conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute("""
-        INSERT INTO track_mutation_journal (track_id, status, old_size, old_mtime_ns)
-        VALUES (?, ?, ?, ?)
-    """, (track_id, status, old_size, old_mtime_ns))
-    journal_id = cursor.lastrowid
-    conn.commit()
-    conn.close()
+    with closing(get_connection()) as conn:
+        cursor = conn.cursor()
+        cursor.execute("""
+            INSERT INTO track_mutation_journal (track_id, status, old_size, old_mtime_ns)
+            VALUES (?, ?, ?, ?)
+        """, (track_id, status, old_size, old_mtime_ns))
+        journal_id = cursor.lastrowid
+        conn.commit()
     return journal_id
 
 def update_mutation_journal(journal_id: int, status: str):
-    conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute("UPDATE track_mutation_journal SET status = ? WHERE id = ?", (status, journal_id))
-    conn.commit()
-    conn.close()
+    with closing(get_connection()) as conn:
+        cursor = conn.cursor()
+        cursor.execute("UPDATE track_mutation_journal SET status = ? WHERE id = ?", (status, journal_id))
+        conn.commit()
 
 def get_uncommitted_mutations() -> List[Dict[str, Any]]:
-    conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute("""
-        SELECT * FROM track_mutation_journal
-        WHERE status IN ('prepared','replaced','failed')
-        ORDER BY created_at ASC
-    """)
-    rows = cursor.fetchall()
-    conn.close()
+    with closing(get_connection()) as conn:
+        cursor = conn.cursor()
+        cursor.execute("""
+            SELECT * FROM track_mutation_journal
+            WHERE status IN ('prepared','replaced','failed')
+            ORDER BY created_at ASC
+        """)
+        rows = cursor.fetchall()
     return [dict(r) for r in rows]
 
 
@@ -762,32 +756,31 @@ def update_track_auto_genres(
     Ручной genre не изменяется.
     """
     serialized = json.dumps(auto_genres, ensure_ascii=False) if auto_genres is not None else None
-    conn = get_connection()
-    cursor = conn.cursor()
-    status = "classified"
-    if updated_at:
-        cursor.execute("""
-            UPDATE tracks
-            SET auto_genres = ?,
-                auto_genre_model = ?,
-                auto_genre_updated_at = ?,
-                auto_genre_status = ?,
-                auto_genre_sync_pending = ?
-            WHERE id = ?
-        """, (serialized, model_name, updated_at, status, int(sync_pending), str(track_id)))
-    else:
-        cursor.execute("""
-            UPDATE tracks
-            SET auto_genres = ?,
-                auto_genre_model = ?,
-                auto_genre_updated_at = CURRENT_TIMESTAMP,
-                auto_genre_status = ?,
-                auto_genre_sync_pending = ?
-            WHERE id = ?
-        """, (serialized, model_name, status, int(sync_pending), str(track_id)))
-    bump_catalog_version(conn)
-    conn.commit()
-    conn.close()
+    with closing(get_connection()) as conn:
+        cursor = conn.cursor()
+        status = "classified"
+        if updated_at:
+            cursor.execute("""
+                UPDATE tracks
+                SET auto_genres = ?,
+                    auto_genre_model = ?,
+                    auto_genre_updated_at = ?,
+                    auto_genre_status = ?,
+                    auto_genre_sync_pending = ?
+                WHERE id = ?
+            """, (serialized, model_name, updated_at, status, int(sync_pending), str(track_id)))
+        else:
+            cursor.execute("""
+                UPDATE tracks
+                SET auto_genres = ?,
+                    auto_genre_model = ?,
+                    auto_genre_updated_at = CURRENT_TIMESTAMP,
+                    auto_genre_status = ?,
+                    auto_genre_sync_pending = ?
+                WHERE id = ?
+            """, (serialized, model_name, status, int(sync_pending), str(track_id)))
+        bump_catalog_version(conn)
+        conn.commit()
 
 
 def tracks_missing_auto_genres(after_id: str, limit: int, *, empty_model=None):
@@ -824,57 +817,53 @@ def fill_missing_auto_genres(results) -> int:
 
 def get_pending_auto_genre_syncs() -> List[Dict[str, Any]]:
     """Возвращает auto-жанры, которые не удалось доставить в Qdrant."""
-    conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute("""
-        SELECT id, auto_genres, auto_genre_model, auto_genre_updated_at
-        FROM tracks
-        WHERE auto_genre_sync_pending = 1
-          AND auto_genre_status = 'classified'
-    """)
-    rows = [dict(row) for row in cursor.fetchall()]
-    conn.close()
+    with closing(get_connection()) as conn:
+        cursor = conn.cursor()
+        cursor.execute("""
+            SELECT id, auto_genres, auto_genre_model, auto_genre_updated_at
+            FROM tracks
+            WHERE auto_genre_sync_pending = 1
+              AND auto_genre_status = 'classified'
+        """)
+        rows = [dict(row) for row in cursor.fetchall()]
     return rows
 
 
 def mark_auto_genre_sync_complete(track_id: str) -> None:
     """Помечает auto-жанры как доставленные в Qdrant."""
-    conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute(
-        "UPDATE tracks SET auto_genre_sync_pending = 0 WHERE id = ?",
-        (str(track_id),),
-    )
-    conn.commit()
-    conn.close()
+    with closing(get_connection()) as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            "UPDATE tracks SET auto_genre_sync_pending = 0 WHERE id = ?",
+            (str(track_id),),
+        )
+        conn.commit()
 
 
 def mark_auto_genre_failed(track_id: str) -> None:
     """Помечает классификацию неуспешной и удаляет устаревший результат."""
-    conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute("""
-        UPDATE tracks
-        SET auto_genres = NULL,
-            auto_genre_model = NULL,
-            auto_genre_status = 'failed',
-            auto_genre_sync_pending = 0,
-            auto_genre_updated_at = CURRENT_TIMESTAMP
-        WHERE id = ?
-    """, (str(track_id),))
-    bump_catalog_version(conn)
-    conn.commit()
-    conn.close()
+    with closing(get_connection()) as conn:
+        cursor = conn.cursor()
+        cursor.execute("""
+            UPDATE tracks
+            SET auto_genres = NULL,
+                auto_genre_model = NULL,
+                auto_genre_status = 'failed',
+                auto_genre_sync_pending = 0,
+                auto_genre_updated_at = CURRENT_TIMESTAMP
+            WHERE id = ?
+        """, (str(track_id),))
+        bump_catalog_version(conn)
+        conn.commit()
 
 
 def reset_failed_auto_genres() -> int:
     """Возвращает failed-классификации в очередь backfill."""
-    conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute("UPDATE tracks SET auto_genre_status = NULL WHERE auto_genre_status = 'failed'")
-    count = cursor.rowcount
-    conn.commit()
-    conn.close()
+    with closing(get_connection()) as conn:
+        cursor = conn.cursor()
+        cursor.execute("UPDATE tracks SET auto_genre_status = NULL WHERE auto_genre_status = 'failed'")
+        count = cursor.rowcount
+        conn.commit()
     return count
 
 
@@ -890,6 +879,7 @@ def get_loudness_tracks(track_ids, *, conn) -> dict[str, dict]:
                    loudness_lufs, true_peak_db, normalization_gain_db,
                    loudness_analysis_version, loudness_file_size, loudness_file_mtime_ns
             FROM tracks WHERE id IN ({binds})
+              AND NOT EXISTS (SELECT 1 FROM track_deletion_files WHERE track_id=tracks.id)
         """, batch)
         tracks.update((row["id"], dict(row)) for row in rows)
     return tracks
@@ -905,6 +895,7 @@ def update_track_loudness(
     file_size: Optional[int] = None,
     file_mtime_ns: Optional[int] = None,
     *,
+    catalog_mtime_ns: Optional[int] = None,
     conn=None,
 ) -> None:
     """Сохраняет результаты анализа громкости трека в SQLite."""
@@ -912,7 +903,7 @@ def update_track_loudness(
         with closing(get_connection()) as owned, owned:
             return update_track_loudness(
                 track_id, loudness_lufs, true_peak_db, normalization_gain_db,
-                status, analysis_version, file_size, file_mtime_ns, conn=owned,
+                status, analysis_version, file_size, file_mtime_ns, catalog_mtime_ns=catalog_mtime_ns, conn=owned,
             )
     conn.execute("""
         UPDATE tracks
@@ -938,7 +929,7 @@ def update_track_loudness(
         file_size,
         file_mtime_ns,
         file_size,
-        file_mtime_ns,
+        file_mtime_ns if catalog_mtime_ns is None else catalog_mtime_ns,
         str(track_id),
     ))
     bump_catalog_version(conn)
@@ -946,28 +937,27 @@ def update_track_loudness(
 
 def set_track_loudness_status(track_id: str, status: str, error: Optional[str] = None) -> None:
     """Обновляет статус обработки громкости (например: 'processing', 'failed')."""
-    conn = get_connection()
-    cursor = conn.cursor()
-    if status == "failed":
-        cursor.execute("""
-            UPDATE tracks
-            SET loudness_status = ?,
-                normalization_gain_db = NULL,
-                loudness_analyzed_at = CURRENT_TIMESTAMP,
-                loudness_error = ?,
-                loudness_retry_count = COALESCE(loudness_retry_count, 0) + 1
-            WHERE id = ?
-        """, (status, error, str(track_id)))
-    else:
-        cursor.execute("""
-            UPDATE tracks
-            SET loudness_status = ?,
-                loudness_error = NULL
-            WHERE id = ?
-        """, (status, str(track_id)))
-    bump_catalog_version(conn)
-    conn.commit()
-    conn.close()
+    with closing(get_connection()) as conn:
+        cursor = conn.cursor()
+        if status == "failed":
+            cursor.execute("""
+                UPDATE tracks
+                SET loudness_status = ?,
+                    normalization_gain_db = NULL,
+                    loudness_analyzed_at = CURRENT_TIMESTAMP,
+                    loudness_error = ?,
+                    loudness_retry_count = COALESCE(loudness_retry_count, 0) + 1
+                WHERE id = ?
+            """, (status, error, str(track_id)))
+        else:
+            cursor.execute("""
+                UPDATE tracks
+                SET loudness_status = ?,
+                    loudness_error = NULL
+                WHERE id = ?
+            """, (status, str(track_id)))
+        bump_catalog_version(conn)
+        conn.commit()
 
 
 def reset_track_loudness_pending(
@@ -987,6 +977,9 @@ def reset_track_loudness_pending(
         conn.execute("""
             UPDATE tracks
             SET loudness_status = 'pending',
+                loudness_lufs = NULL,
+                true_peak_db = NULL,
+                loudness_analyzed_at = NULL,
                 normalization_gain_db = NULL,
                 loudness_file_size = COALESCE(?, loudness_file_size),
                 loudness_file_mtime_ns = COALESCE(?, loudness_file_mtime_ns),
@@ -1001,20 +994,19 @@ def reset_track_loudness_pending(
 
 def reset_failed_loudness() -> int:
     """Возвращает failed-треки в статус pending для повторного анализа."""
-    conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute("""
-        UPDATE tracks
-        SET loudness_status = 'pending',
-            loudness_error = NULL,
-            loudness_retry_count = 0
-        WHERE loudness_status = 'failed'
-    """)
-    count = cursor.rowcount
-    if count:
-        bump_catalog_version(conn)
-    conn.commit()
-    conn.close()
+    with closing(get_connection()) as conn:
+        cursor = conn.cursor()
+        cursor.execute("""
+            UPDATE tracks
+            SET loudness_status = 'pending',
+                loudness_error = NULL,
+                loudness_retry_count = 0
+            WHERE loudness_status = 'failed'
+        """)
+        count = cursor.rowcount
+        if count:
+            bump_catalog_version(conn)
+        conn.commit()
     return count
 
 
@@ -1030,15 +1022,14 @@ def get_track_word_lyrics(track_id: str, verify_file_stat: bool = True) -> Optio
     If audio file was altered or missing, returns None to avoid showing misaligned timings.
     """
     import json
-    conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute("""
-        SELECT payload_json, audio_sha256, file_path, file_size, file_mtime_ns, is_active
-        FROM track_word_lyrics
-        WHERE track_id = ?
-    """, (str(track_id),))
-    row = cursor.fetchone()
-    conn.close()
+    with closing(get_connection()) as conn:
+        cursor = conn.cursor()
+        cursor.execute("""
+            SELECT payload_json, audio_sha256, file_path, file_size, file_mtime_ns, is_active
+            FROM track_word_lyrics
+            WHERE track_id = ?
+        """, (str(track_id),))
+        row = cursor.fetchone()
 
     if not row or not row["is_active"]:
         return None
@@ -1088,10 +1079,8 @@ def get_track_word_lyrics(track_id: str, verify_file_stat: bool = True) -> Optio
 
 def get_track_word_lyrics_record(track_id: str, conn=None) -> Optional[Dict[str, Any]]:
     """Retrieves full database row for track_word_lyrics including provenance."""
-    close_conn = False
-    if conn is None:
-        conn = get_connection()
-        close_conn = True
+    own = conn is None
+    conn = get_connection() if own else conn
     try:
         cursor = conn.cursor()
         cursor.execute("""
@@ -1103,8 +1092,19 @@ def get_track_word_lyrics_record(track_id: str, conn=None) -> Optional[Dict[str,
         row = cursor.fetchone()
         return dict(row) if row else None
     finally:
-        if close_conn:
+        if own:
             conn.close()
+
+
+@contextmanager
+def _word_lyrics_transaction(conn):
+    """Only commit and close connections opened by the lyrics repository."""
+    if conn is not None:
+        yield conn
+        return
+    with closing(get_connection()) as owned:
+        yield owned
+        owned.commit()
 
 
 def upsert_track_word_lyrics(
@@ -1121,13 +1121,8 @@ def upsert_track_word_lyrics(
     conn=None,
 ) -> None:
     """Inserts or atomically replaces word lyrics snapshot for track_id."""
-    close_conn = False
-    if conn is None:
-        conn = get_connection()
-        close_conn = True
-    try:
-        cursor = conn.cursor()
-        cursor.execute("""
+    with _word_lyrics_transaction(conn) as conn:
+        conn.execute("""
             INSERT INTO track_word_lyrics (
                 track_id, schema_version, revision, payload_json, provenance_json,
                 audio_sha256, file_path, file_size, file_mtime_ns, imported_at, is_active
@@ -1156,45 +1151,21 @@ def upsert_track_word_lyrics(
             file_mtime_ns,
             is_active,
         ))
-        conn.commit()
-    finally:
-        if close_conn:
-            conn.close()
 
 
 def delete_track_word_lyrics(track_id: str, conn=None) -> bool:
     """Deletes word lyrics snapshot for track_id."""
-    close_conn = False
-    if conn is None:
-        conn = get_connection()
-        close_conn = True
-    try:
-        cursor = conn.cursor()
-        cursor.execute("DELETE FROM track_word_lyrics WHERE track_id = ?", (str(track_id),))
-        deleted = cursor.rowcount > 0
-        conn.commit()
-        return deleted
-    finally:
-        if close_conn:
-            conn.close()
+    with _word_lyrics_transaction(conn) as conn:
+        cursor = conn.execute("DELETE FROM track_word_lyrics WHERE track_id = ?", (str(track_id),))
+        return cursor.rowcount > 0
 
 
 def set_track_word_lyrics_active(track_id: str, is_active: bool, conn=None) -> bool:
     """Enables or disables word lyrics snapshot for track_id."""
-    close_conn = False
-    if conn is None:
-        conn = get_connection()
-        close_conn = True
-    try:
-        cursor = conn.cursor()
-        cursor.execute("""
+    with _word_lyrics_transaction(conn) as conn:
+        cursor = conn.execute("""
             UPDATE track_word_lyrics
             SET is_active = ?
             WHERE track_id = ?
         """, (1 if is_active else 0, str(track_id)))
-        updated = cursor.rowcount > 0
-        conn.commit()
-        return updated
-    finally:
-        if close_conn:
-            conn.close()
+        return cursor.rowcount > 0

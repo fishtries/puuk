@@ -1,4 +1,5 @@
 """Server delivery of completed genre predictions from the separate ML worker."""
+from contextlib import closing
 import asyncio
 import json
 from types import SimpleNamespace
@@ -108,7 +109,7 @@ def test_symlink_outside_music_root_is_never_used(catalog, tmp_path):
 def test_pending_blocked_or_completed_rows_are_not_requested(catalog):
     add, _, client = catalog
     pending, blocked, completed = add(), add(), add()
-    with db.get_connection() as conn:
+    with closing(db.get_connection()) as conn, conn:
         conn.execute("UPDATE tracks SET auto_genre_sync_pending=1 WHERE id=?", (pending,))
         conn.execute("UPDATE tracks SET audio_review_blocked=1 WHERE id=?", (blocked,))
     db.update_track_auto_genres(completed, [], "new")
@@ -124,7 +125,7 @@ def test_catalog_wins_if_track_changes_in_flight(catalog):
     def race(**kwargs):
         records = retrieve(**kwargs)
         db.update_track_auto_genres(updated, [], "new")
-        with db.get_connection() as conn:
+        with closing(db.get_connection()) as conn, conn:
             conn.execute("UPDATE tracks SET file_size=file_size+1 WHERE id=?", (replaced,))
             conn.execute("UPDATE tracks SET auto_genre_sync_pending=1 WHERE id=?", (pending,))
             conn.execute("UPDATE tracks SET audio_review_blocked=1 WHERE id=?", (blocked,))

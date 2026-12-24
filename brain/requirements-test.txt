@@ -1,0 +1,5 @@
+# Install alongside the API dependencies. The optional Essentia worker is not needed.
+pytest>=9.1,<10
+# TestClient with httpx2 and the supported AnyIO BlockingPortal import.
+starlette>=1.11.2,<2
+httpx2>=2.18.1,<3

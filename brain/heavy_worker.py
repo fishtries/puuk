@@ -29,7 +29,7 @@ if str(BASE_DIR) not in sys.path:
 import db
 from config import QDRANT_CONNECTION, QDRANT_URL
 from repositories.tracks import get_existing_track_ids
-from services.embedding_queue_service import coerce_point_id, retrieve_existing_keys
+from services.embedding_queue_service import coerce_point_id, recording_filter, retrieve_existing_keys
 from services.audio_genre_classifier import (
     AudioGenreClassifier,
     AUTO_GENRE_MIN_CONFIDENCE,
@@ -248,6 +248,7 @@ def init_models():
 
 _QUEUE_PAGE_SIZE = 100
 _CONDITIONAL_UPSERT = "update_filter" in signature(QdrantClient.upsert).parameters
+_UPDATE_ONLY = "update_mode" in signature(QdrantClient.upsert).parameters
 
 
 class _QueuedTrack(NamedTuple):
@@ -275,7 +276,7 @@ def get_unprocessed_tracks(client: QdrantClient, limit: Optional[int] = None) ->
             page_size = min(page_size, limit - len(unprocessed))
         # Короткая очередь обходится одним запросом. Для остальных страниц
         # отложим загрузку полей (включая тексты песен) до обработки.
-        first_page = offset is None
+        first_page = not unprocessed
         try:
             records, next_page = client.scroll(
                 collection_name=COLLECTION_NAME,
@@ -290,6 +291,7 @@ def get_unprocessed_tracks(client: QdrantClient, limit: Optional[int] = None) ->
             raise
         unprocessed.extend(
             _QueuedTrack(r.id, (r.payload or {}) if first_page else None) for r in records
+            if not first_page or _embedding_filter(r.id, r.payload or {}) is not None
         )
         if next_page is None or (limit and limit > 0 and len(unprocessed) >= limit):
             break
@@ -640,6 +642,9 @@ def get_loudness_tracks(
             if not payload.get("file_path"):
                 logger.warning(f"[Loudness] У записи {r.id} нет file_path. Пропускаем.")
                 continue
+            # An unmatchable point must not consume the whole batch on every pass.
+            if recording_filter(r.id, payload, loudness_status=status) is None:
+                continue
 
             # Сверяемся со SQLite, если возможно (создаем запись при отсутствии)
             point_id = str(r.id)
@@ -686,7 +691,13 @@ def get_loudness_tracks(
                 if curr_size is not None and l_size is not None and curr_size != l_size:
                     needs_analysis = True
                 elif curr_mtime is not None and l_mtime is not None and curr_mtime != l_mtime:
-                    needs_analysis = True
+                    # A truncated SFTP result for the same catalog revision
+                    # does not override the retry limit or cooldown.
+                    needs_analysis = not (
+                        curr_size is not None and curr_size == l_size == payload.get("file_size")
+                        and type(curr_mtime) is int and curr_mtime == payload.get("file_mtime_ns")
+                        and curr_mtime // 1_000_000_000 * 1_000_000_000 == l_mtime
+                    )
 
             if needs_analysis:
                 loudness_tracks.append(r)
@@ -713,6 +724,9 @@ def process_loudness_for_track(
         logger.warning(f"[Loudness] У записи {point_id} нет file_path. Пропускаем.")
         return False
 
+    selector = recording_filter(record.id, payload, loudness_status=payload.get("loudness_status"))
+    if selector is None:
+        return False
     if not _sync_sqlite_track_safely(point_id, payload, qdrant_client, "Loudness", file_path):
         return False
     db.set_track_loudness_status(point_id, "processing")
@@ -721,50 +735,25 @@ def process_loudness_for_track(
     local_filename = f"loud_{Path(file_path).name}"
     local_path = TEMP_DIR / local_filename
 
-    # 1. Скачиваем файл через SFTP
     try:
         logger.info(f"[Loudness] Скачивание {remote_path} -> {local_path} ...")
         remote_stat = sftp.stat(remote_path)
         remote_size = remote_stat.st_size
-        remote_mtime_sec = int(remote_stat.st_mtime)
-
-        # Унификация mtime со SQLite, чтобы не было расхождений nanoseconds vs seconds
-        db_track = db.get_track(point_id)
-        if db_track and db_track.get("file_mtime_ns"):
-            db_mtime_sec = db_track["file_mtime_ns"] // 1_000_000_000
-            if db_mtime_sec == remote_mtime_sec:
-                remote_mtime_ns = db_track["file_mtime_ns"]
-            else:
-                remote_mtime_ns = remote_mtime_sec * 1_000_000_000
-        else:
-            remote_mtime_ns = remote_mtime_sec * 1_000_000_000
+        # Keep only the precision the source supplied. Local SQLite can refer
+        # to a different recording with the same whole-second SFTP timestamp.
+        remote_mtime_ns = getattr(remote_stat, "st_mtime_ns", None)
+        catalog_mtime_ns = None
+        if not isinstance(remote_mtime_ns, int):
+            remote_mtime_ns = int(remote_stat.st_mtime) * 1_000_000_000
+            # Preserve the queue revision for --embedding-backfill, separately
+            # from the precision of the measurement delivered to the server.
+            queued_mtime = payload.get("file_mtime_ns")
+            if (type(queued_mtime) is int and remote_size == payload.get("file_size")
+                    and queued_mtime // 1_000_000_000 == int(remote_stat.st_mtime)):
+                catalog_mtime_ns = queued_mtime
 
         sftp.get(remote_path, str(local_path))
-    except Exception as e:
-        logger.error(f"[Loudness] Не удалось скачать {remote_path}: {e}")
-        db.set_track_loudness_status(point_id, "failed", error=str(e))
-        updated_track = db.get_track(point_id) or {}
-        try:
-            qdrant_client.set_payload(
-                collection_name=COLLECTION_NAME,
-                points=[point_id],
-                payload={
-                    "loudness_status": "failed",
-                    "normalization_gain_db": None,
-                    "loudness_error": str(e),
-                    "loudness_retry_count": updated_track.get("loudness_retry_count", 1),
-                },
-            )
-        except Exception:
-            pass
-        if local_path.exists():
-            try:
-                os.remove(local_path)
-            except Exception:
-                pass
-        return False
 
-    try:
         # 2. Выполняем анализ loudnorm
         logger.info(f"[Loudness] Анализ громкости для {file_path} ...")
         measurement = measure_file_loudness(local_path)
@@ -783,12 +772,13 @@ def process_loudness_for_track(
             analysis_version=measurement.analysis_version,
             file_size=remote_size,
             file_mtime_ns=remote_mtime_ns,
+            catalog_mtime_ns=catalog_mtime_ns,
         )
 
         # 4. Обновляем Qdrant payload
         qdrant_client.set_payload(
             collection_name=COLLECTION_NAME,
-            points=[point_id],
+            points=selector,
             payload={
                 "loudness_status": "analyzed",
                 "loudness_lufs": measurement.loudness_lufs,
@@ -809,7 +799,7 @@ def process_loudness_for_track(
         try:
             qdrant_client.set_payload(
                 collection_name=COLLECTION_NAME,
-                points=[point_id],
+                points=selector,
                 payload={
                     "loudness_status": "failed",
                     "normalization_gain_db": None,
@@ -817,8 +807,8 @@ def process_loudness_for_track(
                     "loudness_retry_count": updated_track.get("loudness_retry_count", 1),
                 },
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("[Loudness] Не удалось записать ошибку анализа %s: %s", point_id, exc)
         return False
     finally:
         if local_path.exists():
@@ -895,6 +885,27 @@ def process_audio_file(
     return new_vector, auto_genres, auto_genre_model, auto_genre_updated_at
 
 
+def _embedding_filter(point_id, payload):
+    return recording_filter(point_id, payload, needs_embedding=True,
+                            embedding_status=payload.get("embedding_status"))
+
+
+def _current_embedding_payload(client, point_id, queued):
+    """Recheck after inference, before saving even a pending local classification."""
+    records = client.retrieve(collection_name=COLLECTION_NAME, ids=[point_id],
+                              with_payload=True, with_vectors=False)
+    if len(records) != 1 or records[0].id != point_id:
+        return None
+    current = records[0].payload or {}
+    if current.get("needs_embedding") is not True or current.get("embedding_status") == "missing_file":
+        return None
+    if any(current.get(key) != queued.get(key) for key in ("file_path", "file_size", "file_mtime_ns")):
+        return None
+    if not current.get("artist") and queued.get("artist"):
+        current["artist"] = queued["artist"]
+    return current
+
+
 def update_database_records(
     qdrant_client: QdrantClient,
     point_id: str,
@@ -912,6 +923,15 @@ def update_database_records(
     предотвращая рассинхронизацию баз данных.
     Для genre_only передаётся только запасной вектор, если у точки его не было.
     """
+    queued = not genre_only and payload.get("needs_embedding") is True
+    if queued:
+        payload = _current_embedding_payload(qdrant_client, point_id, payload)
+        if payload is None:
+            logger.info("Задание ML для %s устарело, пропускаю.", point_id)
+            return False
+        selector = _embedding_filter(point_id, payload)
+        if selector is None:
+            return False
     if not ensure_track_in_sqlite(str(point_id), payload, qdrant_client=qdrant_client):
         from repositories.share_entities import IdentityNotClaimed
         raise IdentityNotClaimed("identity_not_claimed")
@@ -956,6 +976,13 @@ def update_database_records(
             qdrant_client.delete_payload(collection_name=COLLECTION_NAME, points=[point_id], keys=stale)
         qdrant_client.set_payload(collection_name=COLLECTION_NAME, points=[point_id], payload=genre_fields)
     else:
+        # A replacement may also arrive after the final read. Older clients
+        # only support the pre-write check above.
+        options = {}
+        if queued and _CONDITIONAL_UPSERT:
+            options["update_filter"] = selector
+        if queued and _UPDATE_ONLY:
+            options["update_mode"] = qdrant_models.UpdateMode.UPDATE_ONLY
         payload["needs_embedding"] = False
         payload.update(genre_fields)
         for key in keys_to_remove:
@@ -969,6 +996,7 @@ def update_database_records(
                     payload=payload,
                 )
             ],
+            **options,
         )
     if auto_genres is not None:
         db.mark_auto_genre_sync_complete(str(point_id))
@@ -1527,6 +1555,9 @@ def main():
                     if not file_path:
                         logger.warning(f"У записи {point_id} нет file_path. Пропускаем.")
                         continue
+                    selector = _embedding_filter(point_id, payload)
+                    if selector is None:
+                        continue
 
                     if not payload.get("artist"):
                         parsed_artist = parse_artist_from_path(file_path)
@@ -1547,11 +1578,14 @@ def main():
                     except Exception as e:
                         logger.error(f"Не удалось скачать {remote_path}: {e}")
                         if isinstance(e, FileNotFoundError):
-                            qdrant_client.set_payload(
-                                collection_name=COLLECTION_NAME,
-                                points=[point_id],
-                                payload={"embedding_status": "missing_file"},
-                            )
+                            try:
+                                qdrant_client.set_payload(
+                                    collection_name=COLLECTION_NAME,
+                                    points=selector,
+                                    payload={"embedding_status": "missing_file"},
+                                )
+                            except Exception as error:
+                                logger.warning("Не удалось отметить отсутствие %s: %s", file_path, error)
                         if local_path.exists():
                             try:
                                 os.remove(local_path)
@@ -1567,9 +1601,10 @@ def main():
                         )
 
                         # Обновление Qdrant и SQLite
-                        update_database_records(
+                        if not update_database_records(
                             qdrant_client, point_id, new_vector, payload, auto_genres, auto_genre_model, auto_genre_updated_at
-                        )
+                        ):
+                            continue
                         logger.info(f"Вектор и метаданные для {file_path} успешно обновлены.")
                         processed_any = True
                     except Exception as e:

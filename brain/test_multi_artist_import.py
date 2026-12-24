@@ -1,5 +1,6 @@
 import test_db_path  # noqa: F401
 
+from contextlib import closing
 import hashlib
 import json
 import sys
@@ -89,7 +90,7 @@ def test_real_multiformat_readers_do_not_write(tagged_audio):
 
 
 def set_manual(kind, entity_id, names):
-    with get_connection() as conn:
+    with closing(get_connection()) as conn, conn:
         conn.execute('BEGIN IMMEDIATE')
         state = get_credit_states(kind, [entity_id], conn=conn)[str(entity_id)]
         return replace_artist_credits(conn, kind, entity_id, [{'name': name} for name in names], expected_revision=state['revision'])
@@ -119,7 +120,7 @@ def test_scan_and_recovery_keep_independent_manual_credits(tagged_audio, tmp_pat
     assert names('track', track_id) == track_manual
     assert names('album', album_id) == album_manual
     # Simulate accidental row loss, preserving durable state and album.
-    with get_connection() as conn:
+    with closing(get_connection()) as conn, conn:
         conn.execute('DELETE FROM tracks WHERE id=?', (track_id,))
     payload = {'file_path': path.name, 'title': 'stale', 'album': 'Release',
                'artist': 'stale', 'artists': [{'name': 'Stale', 'id': 'invalid'}],
@@ -158,7 +159,7 @@ def test_bot_provider_survives_scan_and_redownload(tagged_audio, tmp_path, monke
     state = get_credit_states('track', [track_id])[track_id]
     assert state['source_kind'] == 'provider'
     assert state['source_names'] == ['Provider A', 'Provider B']
-    with get_connection() as conn:
+    with closing(get_connection()) as conn, conn:
         observed = conn.execute("SELECT observed_kind, observed_names_json FROM artist_credit_state WHERE entity_type='track' AND entity_id=?", (track_id,)).fetchone()
         assert observed['observed_kind'] == 'tags'
         assert json.loads(observed['observed_names_json']) == raw.artists
@@ -220,7 +221,7 @@ def test_recovery_without_album_artist_reuses_legacy_identity(tmp_path, monkeypa
     db.add_or_update_track(track_id, path.name, 'Title', album_id, 'Track Artist')
     set_manual('track', track_id, [])
     set_manual('album', album_id, ['Manual Album'])
-    with get_connection() as conn:
+    with closing(get_connection()) as conn, conn:
         conn.execute('DELETE FROM tracks WHERE id=?', (track_id,))
     monkeypatch.setattr(media_locations, 'get_effective_music_dir', lambda: str(tmp_path))
     meta = metadata.AudioMetadata(title='Title', artist='Track Artist', album='Release')
@@ -229,7 +230,7 @@ def test_recovery_without_album_artist_reuses_legacy_identity(tmp_path, monkeypa
     assert row['album_id'] == album_id
     assert names('track', track_id) == []
     assert names('album', album_id) == ['Manual Album']
-    with get_connection() as conn:
+    with closing(get_connection()) as conn, conn:
         assert conn.execute('SELECT COUNT(*) FROM albums').fetchone()[0] == 1
     assert fingerprint(path) == before
 

@@ -10,6 +10,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 
 import db
 from auth import get_current_user
+from routers.collection_response import collection_response
 from routers.playback_events import PlaybackContext
 from repositories.interactions import (
     get_history_plays,
@@ -55,7 +56,8 @@ def get_favorites(request: Request, current_user: dict = Depends(get_current_use
     base_url = get_base_url(request)
     raw_tracks = db.get_user_favorites(current_user["id"])
     fav_ids = {r["id"] for r in raw_tracks}
-    return serialize_tracks(raw_tracks, base_url, fav_ids=fav_ids)
+    tracks = serialize_tracks(raw_tracks, base_url, fav_ids=fav_ids)
+    return collection_response(request, current_user["id"], base_url, tracks)
 
 class TrackRatingRequest(BaseModel):
     rating: Literal["like", "dislike", "neutral"]

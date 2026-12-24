@@ -1,4 +1,5 @@
 """Tests for the album entity: identity, catalog DTO, detail, whole-release editing."""
+from contextlib import closing
 import os
 import shutil
 import sys
@@ -92,7 +93,8 @@ class AlbumRepositoryTest(unittest.TestCase):
         self.assertEqual(survivor["album_artist"], "Daft Punk")
         self.assertEqual(survivor["year"], "1997")
         self.assertEqual(db.get_track("lc2")["album_id"], first)
-        indexes = {r["name"]: r for r in db.get_connection().execute("PRAGMA index_list(albums)").fetchall()}
+        with closing(db.get_connection()) as conn:
+            indexes = {r["name"]: r for r in conn.execute("PRAGMA index_list(albums)").fetchall()}
         self.assertEqual(indexes["idx_albums_identity"]["unique"], 1)
 
     def test_track_order_prioritizes_track_number_over_title(self):
@@ -234,7 +236,7 @@ class AlbumRepositoryTest(unittest.TestCase):
         conn.close()
 
         # Execute migration 013 statement directly to verify its effect
-        with db.get_connection() as conn:
+        with closing(db.get_connection()) as conn, conn:
             conn.execute("UPDATE tracks SET album_track_position = NULL WHERE album_track_position IS NOT NULL")
             conn.commit()
 

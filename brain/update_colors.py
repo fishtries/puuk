@@ -13,7 +13,7 @@ try:
     from mutagen.id3 import ID3, APIC
     from mutagen.mp4 import MP4
     from mutagen.flac import FLAC
-    from colorthief import ColorThief
+    from services.cover_colors import ColorThief
 except ImportError:
     print("Missing packages")
     exit(1)
