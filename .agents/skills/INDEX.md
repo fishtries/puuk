@@ -1,18 +1,34 @@
 # Навыки для разработки Puuk
 
-Активных skills — 5, подобраны под профиль проекта: персональный музыкальный плеер (FastAPI + Qdrant / aiogram / React / React Native Expo).
+Активных локальных skills — **4**, подобраны под профиль проекта: персональный музыкальный плеер (FastAPI + Qdrant / aiogram / React / React Native Expo).
+
+## Быстрый выбор по задаче
+
+| Ситуация | Что загружать |
+|---|---|
+| Новый экран, правка стилей, жестов, плеера, доступности (web / iOS) | `puuk-design` + `docs/design/{DESIGN,ios,web}.md` |
+| Глубокий UI-аудит, полировка, типографика, скриншот веба (`shot`) | `impeccable` (глобальный) |
+| Стриминг, SFTP (`heavy_worker`), retry, таймауты, Qdrant, фоновые задачи | `release-it` |
+| Проектирование контракта API, разбиение крупного модуля на границы | `a-philosophy-of-software-design` |
+| Улучшение структуры существующего кода без смены поведения | `refactoring` |
+| Обычный CRUD, роут FastAPI, хэндлер aiogram, мелкий багфикс | Скилл не нужен — читать локальный `AGENTS.md` и следовать стилю кода |
 
 ---
 
 ## Проектные навыки
 
-### puuk-ui (веб и iOS)
-Короткий навигатор к [общему дизайн-документу](../../docs/design/DESIGN.md) и справочникам платформ. Использовать для оформления, компоновки плеера, жестов, анимаций и темы под обложку. Читать только разделы, относящиеся к задаче.
+### `puuk-design` (веб и iOS)
+Единый навык дизайна, UX, доступности и craft для Puuk. Объединяет лучшие части `puuk-ui`, `puux-ux`, `anti-slop-ui` и `impeccable`:
+- навигацию к [docs/design/DESIGN.md](../../docs/design/DESIGN.md), [ios.md](../../docs/design/ios.md) и [web.md](../../docs/design/web.md);
+- UX-принципы музыкального плеера;
+- политику visual-only и сценарии работы (новый экран, редизайн, полировка, аудит, фикс);
+- обязательные пороги доступности WCAG 2.2 AA и craft floor;
+- скрипты проверки контраста и diff в `.agents/skills/puuk-design/scripts/`.
 
-### puux-ux
-Общие принципы сценариев, обратной связи, состояний, доступности и непрерывности взаимодействия для веба и iOS. Использовать при проектировании или разборе поведения интерфейса; для обычной реализации принятого сценария не требуется.
+**Когда:** проектирование, изменение оформления, компоновка плеера, жесты, анимации, тема под обложку, пустые/ошибочные состояния, аудит UI/UX и доступности.
+**Не для:** чистого бэкенда, API или аудио-логики без изменений интерфейса.
 
-Принятые решения — `docs/design/DESIGN.md`; способы реализации — справочник целевой платформы. Прежний BM25-справочник сохранён в `.agents/skills-archive/ux-source/puuk-ux-lite/`.
+Для глубоких плейбуков (`audit`, `critique`, `polish`, `harden`, `clarify`, `adapt`, `optimize`, `animate`, `typeset`, `layout`, `distill`, `shape`, `extract`) и скриншотов в браузере используется глобально установленный **`impeccable`** (`~/.gemini/config/skills/impeccable/SKILL.md`).
 
 ---
 
@@ -20,21 +36,17 @@
 
 Загружать явно при необходимости. Структура: `SKILL.md` → `{name}.mini.md` (рабочая версия) → `{name}.md` (полная) → `{name}.nano.md` (шпаргалка).
 
-### release-it
-**Когда:** SFTP-интеграция heavy_worker, стриминг, фоновые задачи, retry-логика, Qdrant-интеграция.
+### `release-it`
+**Когда:** SFTP-интеграция `heavy_worker`, стриминг, фоновые задачи, retry-логика, Qdrant-интеграция.
 **Не для:** обычных CRUD-операций и локальных изменений.
 
-### refactoring
+### `refactoring`
 **Когда:** изменение структуры кода с сохранением поведения, подготовка к новой функции через перестройку существующего кода.
 **Не для:** новых функций (это не рефакторинг) и косметических правок стиля.
 
-### a-philosophy-of-software-design
+### `a-philosophy-of-software-design`
 **Когда:** проектирование публичного API модуля, декомпозиция крупного компонента, выбор абстракции при росте сложности.
 **Не для:** локальных правок, переименований, обычной реализации функций.
-
-### claudemy
-**Когда:** генерация аудиокурсов, подкаст-диалогов, учебных карточек и плейбуков по кодовой базе и темам проекта.
-**Не для:** изменения продакшн-кода или рефакторинга.
 
 ---
 
@@ -54,32 +66,34 @@
 ### `app/ios/puuk-ios/` (Expo SDK 58)
 | Задача | Skill |
 |---|---|
-| Компоненты, стили, анимации | `puuk-ui` |
-| Сценарии, обратная связь, состояния и доступность | `puux-ux` |
+| Компоненты, стили, анимации, UX-сценарии, доступность | `puuk-design` |
+| Глубокий аудит, полировка, типографика, адаптация | `impeccable` (глобальный) |
+| Улучшение существующего компонента | `refactoring` |
+
+### `app/web/` (React + TypeScript)
+| Задача | Skill |
+|---|---|
+| Компоненты, стили, анимации, UX-сценарии, доступность | `puuk-design` |
+| Глубокий аудит, полировка, визуальная проверка (`shot`) | `impeccable` (глобальный) |
 | Улучшение существующего компонента | `refactoring` |
 
 ---
 
 ## Архив
 
-`.agents/skills-archive/` — 15 законсервированных навыков:
+`.agents/skills-archive/` — законсервированные и объединённые навыки (подробности в [README.md](../skills-archive/README.md)):
 
-**Книжные (общие):**
-- `clean-code`, `code-complete`, `clean-architecture`, `the-pragmatic-programmer`, `refactoring-guru`
+- **`design-merged/`** — `puuk-ui`, `puux-ux`, `anti-slop-ui` (объединены в `puuk-design`)
+- **Книжные:** `clean-code`, `code-complete`, `clean-architecture`, `the-pragmatic-programmer`, `refactoring-guru`
+- **`enterprise-patterns/`** — DDD (3 книги), PoEAA, DDIA
+- **`design-agency/`** — `design`, `banner-design`, `slides`, `brand`
+- **`audit-tools/`** — `better-interface`, `working-effectively-with-legacy-code`
+- **`ux-source/`** — `ui-ux-pro-max`, `puuk-ux-lite`
+- **`ui-source-material/`** — `ui-styling`, `design-system`, `anti-ui-slop`, `improve-animations`
 
-**Enterprise-паттерны:**
-- `domain-driven-design`, `implementing-domain-driven-design`, `domain-driven-design-distilled`, `patterns-of-enterprise-application-architecture`, `designing-data-intensive-applications`
+Навык `claudemy` удалён.
 
-**Дизайн-агентство:**
-- `design/`, `banner-design/`, `slides/`, `brand/`
-
-**UI-аудиты:**
-- `better-interface`, `working-effectively-with-legacy-code`
-
-**UI-исходники:**
-- `ui-ux-pro-max`, `ui-styling`, `design-system`, `anti-ui-slop`, `improve-animations`
-
-Вернуть skill — просто скопировать папку обратно в `.agents/skills/`. См. README в архиве.
+Вернуть архивный skill — скопировать его папку обратно в `.agents/skills/`.
 
 ---
 
