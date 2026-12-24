@@ -71,8 +71,8 @@ class ImportJobs(DownloadQueue):
             if 'alternative' not in position_columns:
                 conn.execute('ALTER TABLE import_positions ADD COLUMN alternative TEXT')
 
-    def start_worker(self):
-        super().start_worker()
+    def _recover_jobs(self):
+        super()._recover_jobs()
         with self.connect() as conn:
             conn.execute("UPDATE import_jobs SET state='new' WHERE state='resolving'")
             conn.execute("UPDATE import_positions SET state='pending' WHERE state='downloading'")

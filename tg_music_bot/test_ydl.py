@@ -20,5 +20,6 @@ ydl_opts = {
     ],
     'quiet': False,
 }
-with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-    ydl.extract_info("https://soundcloud.com/octobersveryown/drake-0-to-100", download=True)
+if __name__ == "__main__":
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        ydl.extract_info("https://soundcloud.com/octobersveryown/drake-0-to-100", download=True)

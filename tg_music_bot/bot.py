@@ -6,6 +6,7 @@ import asyncio
 import uuid
 import shutil
 import secrets
+from contextlib import closing
 from urllib.parse import urlsplit
 from datetime import datetime, timezone, timedelta
 from dotenv import load_dotenv
@@ -668,12 +669,34 @@ async def handle_message(message: Message):
         keyboard = InlineKeyboardMarkup(inline_keyboard=builder)
         await status_msg.edit_text("Выберите трек", reply_markup=keyboard)
 
+async def _poll_with_worker(run_worker):
+    async with asyncio.TaskGroup() as tasks:
+        worker = tasks.create_task(run_worker())
+        polling = asyncio.create_task(
+            dp.start_polling(bot, polling_timeout=POLLING_TIMEOUT, close_bot_session=False)
+        )
+        try:
+            # aiogram only drains its own polling tasks on a cooperative stop.
+            await asyncio.shield(polling)
+        finally:
+            worker.cancel()
+            if not polling.done():
+                await dp.stop_polling()
+                await polling
+
+
 async def main():
-    global download_jobs, imports
     if not BOT_TOKEN or BOT_TOKEN == 'your_bot_token_here':
         logging.error("BOT_TOKEN is not set correctly in .env file!")
         return
-        
+
+    # Command registration opens the session before either queue can start.
+    async with bot:
+        await _run_bot()
+
+
+async def _run_bot():
+    global download_jobs, imports
     logging.info("Starting bot...")
     try:
         commands = [
@@ -699,25 +722,11 @@ async def main():
         workers = max(1, min(8, int(os.getenv('PUUK_TELEGRAM_IMPORT_WORKERS', '3'))))
         imports = TelegramImports(bot, get_puuk_user, queue_path, MUSIC_DIR, workers=workers)
         dp.include_router(imports.router)
-        async with asyncio.TaskGroup() as tasks:
-            worker = tasks.create_task(imports.run())
-            try:
-                await dp.start_polling(bot, polling_timeout=POLLING_TIMEOUT)
-            finally:
-                worker.cancel()
+        await _poll_with_worker(imports.run)
         return
-    download_jobs = DownloadQueue(queue_path)
-    download_jobs.start_worker()
-    worker = asyncio.create_task(run_download_queue())
-    try:
-        await dp.start_polling(bot, polling_timeout=POLLING_TIMEOUT)
-    finally:
-        worker.cancel()
-        try:
-            await worker
-        except asyncio.CancelledError:
-            pass
-        download_jobs.close()
+    with closing(DownloadQueue(queue_path)) as download_jobs:
+        download_jobs.start_worker()
+        await _poll_with_worker(run_download_queue)
 
 if __name__ == "__main__":
     asyncio.run(main())

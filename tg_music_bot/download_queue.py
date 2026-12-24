@@ -23,8 +23,8 @@ class DownloadQueue:
     @contextmanager
     def connect(self):
         c = sqlite3.connect(self.path, timeout=5)
-        c.row_factory = sqlite3.Row
         try:
+            c.row_factory = sqlite3.Row
             with c:
                 yield c
         finally:
@@ -33,11 +33,17 @@ class DownloadQueue:
     def start_worker(self):
         lock = open(str(self.path) + '.lock', 'a')
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise RuntimeError('Очередь уже обрабатывается другим процессом')
+            self._recover_jobs()
+        except BaseException:
             lock.close()
-            raise RuntimeError('Очередь уже обрабатывается другим процессом')
+            raise
         self.lock = lock
+
+    def _recover_jobs(self):
         # Keep recent history and incomplete imports; completed snapshots need
         # not occupy disk indefinitely. The worker lock excludes other cleanup.
         with self.connect() as c:

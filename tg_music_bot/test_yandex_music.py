@@ -78,6 +78,12 @@ def local_media(tmp_path, monkeypatch):
         def __init__(self, options):
             super().__init__({**options, 'enable_file_urls': True})
 
+        def urlopen(self, req):
+            # Local file responses stay open at EOF, unlike HTTP responses.
+            response = super().urlopen(req)
+            self.add_close_hook(response.close)
+            return response
+
         def get_info_extractor(self, key):
             if key == 'YandexMusicTrack':
                 return type('FakeIE', (), {'__module__': 'yt_dlp_plugins.extractor.yandex_music_v2'})()

@@ -1,34 +1,39 @@
 # Telegram Bot — Agent Instructions
 
-aiogram-бот для загрузки треков и генерации кодов авторизации. Работает на **192.168.1.117:59348**.
+aiogram-бот для загрузки треков, импорта плейлистов/альбомов, повторной проверки версий и генерации кодов авторизации. Работает как системная служба `puuk-telegram-bot` на **192.168.1.117:59348**.
 
-## Деплой
+## Деплой и проверки
 
 Из корня проекта:
 
 ```bash
-./deploy.sh  # синхронизация brain + tg_music_bot, перезапуск обоих
+./deploy.sh  # синхронизация brain + tg_music_bot и перезапуск обеих служб
 ```
 
-## Проверки
+Локальные тесты и read-only проверки на сервере:
 
 ```bash
-# Статус процесса
-ssh -p 59348 192.168.1.117 'ps aux | grep "bot.py" | grep -v grep'
-
-# Тесты (если есть)
+# Тесты локально
 cd tg_music_bot/
 pytest -xvs
+
+# Статус службы и логи на сервере
+ssh -p 59348 fish@192.168.1.117 'systemctl show puuk-telegram-bot -p MainPID -p ActiveState -p ExecMainStartTimestamp'
+ssh -p 59348 fish@192.168.1.117 'journalctl -u puuk-telegram-bot -n 50 --no-pager'
 ```
+
+Настройка Яндекс Музыки (yt-dlp плагин) — [docs/DEPLOYMENT.md](../docs/DEPLOYMENT.md). Продуктовые сценарии импорта и повторной проверки — [docs/plans/telegram-bot.md](../docs/plans/telegram-bot.md).
 
 ## Структура
 
-- **`bot.py`** — основной файл, handlers, aiogram dispatcher
-- **`downloader.py`** — загрузка треков из Spotify/YouTube
-- **`requirements.txt`** — зависимости бота
+- **`bot.py`** — entrypoint, aiogram dispatcher и handlers.
+- **`downloader.py`**, **`download_queue.py`**, **`import_jobs.py`**, **`import_progress.py`**, **`import_sources.py`** — очередь загрузок, импорты и прогресс.
+- **Источники и метаданные:** `spotify_metadata.py`, `spotify_playlist.py`, `yandex_music.py`, `vk_music.py`, `soundcloud_source.py`, `release_metadata.py`.
+- **Сопоставление и восстановление:** `audio_match.py`, `audio_tags.py`, `source_selection.py`, `recovery_review.py`, `recovery_candidates.py`.
+- **`test_*.py`** — изолированные pytest-тесты.
 
 ## Ключевые правила
 
-- Специфика aiogram (filters, handlers, FSM) важнее универсальных паттернов — следуй официальной документации aiogram.
-- Генерация одноразовых кодов авторизации для клиентов (iOS/web).
-- Загруженные треки сохраняются в `/mnt/data/projects/puuk/music/` на сервере.
+- **Не запускать второй экземпляр `bot.py` вручную** на сервере — он будет конкурировать за блокировку очереди.
+- **Специфика aiogram** (filters, handlers, FSM) важнее абстрактных паттернов — сверяться с официальной документацией aiogram.
+- Загруженные треки сохраняются в `/mnt/data/projects/puuk/music/` на сервере; коды авторизации генерируются для iOS и web клиентов.
