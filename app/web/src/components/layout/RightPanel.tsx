@@ -1,77 +1,94 @@
-import React from 'react';
-import { motion, AnimatePresence } from 'framer-motion';
-import { X, AlignLeft, ListMusic } from 'lucide-react';
+import { useLayoutEffect, useRef } from 'react';
+import { motion } from 'framer-motion';
+import { X, Music2 } from 'lucide-react';
+import { getCoverUrl } from '../../api/tracks';
 import { usePlayerStore } from '../../store/usePlayerStore';
 import { hasLyricsContent } from '../../store/playerStoreHelpers';
-import { KaraokeLyrics } from '../lyrics/KaraokeLyrics';
-import { ClearQueueButton, QueueList } from '../queue/QueueList';
+import { AppleLyricsStream } from '../lyrics/AppleLyricsStream';
+import { QueueList } from '../queue/QueueList';
+import { AuthorizedImage } from '../common/AuthorizedImage';
 import styles from './RightPanel.module.css';
 
-export const RightPanel: React.FC = () => {
-  const isRightPanelOpen = usePlayerStore((state) => state.isRightPanelOpen);
-  const setIsRightPanelOpen = usePlayerStore((state) => state.setIsRightPanelOpen);
-  const rightPanelTab = usePlayerStore((state) => state.rightPanelTab);
-  const setRightPanelTab = usePlayerStore((state) => state.setRightPanelTab);
-  const currentTrack = usePlayerStore((state) => state.currentTrack);
-  const lyrics = usePlayerStore((state) => state.lyrics);
-  const rawLyricsText = usePlayerStore((state) => state.rawLyricsText);
+export function RightPanel() {
+  const full = usePlayerStore((s) => s.isFullscreen);
+  const tab = usePlayerStore((s) => s.rightPanelTab);
+  const select = usePlayerStore((s) => s.setRightPanelTab);
+  const current = usePlayerStore((s) => s.currentTrack);
+  const lyrics = usePlayerStore((s) => s.lyrics);
+  const text = usePlayerStore((s) => s.rawLyricsText);
+  const hasLyrics = hasLyricsContent(current, lyrics, text);
+  const close = useRef<HTMLButtonElement>(null);
 
-  const hasLyrics = hasLyricsContent(currentTrack, lyrics, rawLyricsText);
+  useLayoutEffect(() => {
+    const prior = document.activeElement;
+    const panel = close.current?.closest('aside');
+    close.current?.focus({ preventScroll: true });
+    return () => {
+      if (panel?.contains(document.activeElement) && prior instanceof HTMLElement && prior.isConnected)
+        prior.focus({ preventScroll: true });
+    };
+  }, []);
 
   return (
-    <AnimatePresence>
-      {isRightPanelOpen && (
-        <motion.aside
-          className={styles.panel}
-          initial={{ x: 340, opacity: 0 }}
-          animate={{ x: 0, opacity: 1 }}
-          exit={{ x: 340, opacity: 0 }}
-          transition={{ duration: 0.28, ease: [0.32, 0.72, 0, 1] }}
-          aria-label="Боковая панель текстов и очереди"
+    <motion.aside
+      className={styles.panel}
+      aria-label="Очередь и текст"
+      initial={{ x: 32, opacity: 0 }}
+      animate={{ x: 0, opacity: 1 }}
+      transition={{ duration: 0.22, ease: [0.32, 0.72, 0, 1] }}
+    >
+      <div className={styles.heading}>
+        <div className={styles.tabs} role="group" aria-label="Содержимое панели">
+          <button type="button" aria-pressed={tab === 'queue'} onClick={() => select('queue')}>
+            Очередь
+          </button>
+          <button
+            type="button"
+            aria-pressed={tab === 'lyrics'}
+            disabled={!hasLyrics}
+            title={hasLyrics ? 'Текст песни' : 'Нет текста для этого трека'}
+            onClick={() => select('lyrics')}
+          >
+            Текст
+          </button>
+        </div>
+        <button
+          type="button"
+          ref={close}
+          className={styles.close}
+          aria-label="Закрыть панель"
+          title="Закрыть (Esc)"
+          onClick={() => usePlayerStore.getState().setIsRightPanelOpen(false)}
         >
-          {/* Tabs & Close Header */}
-          <header className={styles.header}>
-            <div className={styles.tabsRow}>
-              <button
-                type="button"
-                className={`${styles.tabBtn} ${rightPanelTab === 'lyrics' ? styles.activeTab : ''}`}
-                onClick={() => setRightPanelTab('lyrics')}
-                disabled={!hasLyrics}
-                title={hasLyrics ? 'Текст песни' : 'Текст песни отсутствует'}
-              >
-                <AlignLeft size={14} />
-                <span>Текст песни</span>
-              </button>
-              <button
-                type="button"
-                className={`${styles.tabBtn} ${rightPanelTab === 'queue' ? styles.activeTab : ''}`}
-                onClick={() => setRightPanelTab('queue')}
-              >
-                <ListMusic size={14} />
-                <span>Очередь</span>
-              </button>
-            </div>
-
-            <div className={styles.headerActions}>
-              {rightPanelTab === 'queue' && <ClearQueueButton />}
-              <button
-                type="button"
-                className={styles.closeBtn}
-                onClick={() => setIsRightPanelOpen(false)}
-                aria-label="Закрыть панель"
-                title="Закрыть (L)"
-              >
-                <X size={16} />
-              </button>
-            </div>
-          </header>
-
-          {/* Panel Content */}
-          <div className={styles.content}>
-            {rightPanelTab === 'lyrics' ? <KaraokeLyrics /> : <QueueList />}
-          </div>
-        </motion.aside>
+          <X size={18} />
+        </button>
+      </div>
+      {current && !full && (
+        <button
+          type="button"
+          title="Развернуть плеер"
+          className={styles.song}
+          onClick={() => usePlayerStore.getState().setIsFullscreen(true)}
+        >
+          <span className={styles.cover}>
+            <Music2 size={20} />
+            <AuthorizedImage src={getCoverUrl(current)} alt="" />
+          </span>
+          <span className={styles.copy}>
+            <b>{current.title}</b>
+            <small>{current.artist}</small>
+          </span>
+        </button>
       )}
-    </AnimatePresence>
+      {tab === 'queue' ? (
+        <QueueList />
+      ) : !lyrics.length && text ? (
+        <p className={styles.plain} tabIndex={0}>
+          {text}
+        </p>
+      ) : (
+        <AppleLyricsStream key={current?.id} variant={full ? 'fullscreen' : 'peek'} />
+      )}
+    </motion.aside>
   );
-};
+}

@@ -2,7 +2,7 @@
 import { build } from 'vite';
 import { fileURLToPath } from 'node:url';
 import { mkdir, writeFile, readFile } from 'node:fs/promises';
-const root = fileURLToPath(new URL('.', import.meta.url));
+const root = fileURLToPath(new URL(process.argv.includes('--desktop') ? '../desktop/' : '.', import.meta.url));
 const result = await build({
   root,
   configFile: false,

@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "desktop": "node preview/build.mjs --desktop",
     "build": "tsc -b && vite build",
     "test": "node --test --experimental-strip-types 'src/**/__tests__/*.test.ts'",
     "lint": "oxlint",

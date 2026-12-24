@@ -1,11 +1,9 @@
 import React from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import {
-  fetchFavorites,
-  fetchPlaylistTracks,
-  removeTrackFromPlaylist,
-} from '../api/tracks';
+import { fetchFavorites, getCoverUrl, fetchPlaylistTracks, removeTrackFromPlaylist } from '../api/tracks';
+import { QueryNotice } from '../components/catalog/Browse';
 import { CollectionDetail } from '../components/collection/CollectionDetail';
+import { canEditPlaylist } from '../components/playlists/canEditPlaylist';
 import { PlaylistActionsMenu } from '../components/playlists/PlaylistActionsMenu';
 import type { Playlist, Track } from '../types/track';
 import { trackRowKey } from '../utils/trackRowKey';
@@ -22,14 +20,10 @@ export interface PlaylistDetailProps {
   name?: string;
   subtitle?: string;
   coverUrl?: string;
+  image?: string;
   tracks?: Track[];
   /** Called after the playlist was deleted via the detail actions menu */
   onDeletedDetail?: (playlistId: string) => void;
-}
-
-function isSameUserId(a: number | string | undefined, b: string | undefined): boolean {
-  if (a === undefined || a === null || b === undefined || b === null) return false;
-  return String(a) === String(b);
 }
 
 export const PlaylistDetail: React.FC<PlaylistDetailProps> = ({
@@ -39,6 +33,7 @@ export const PlaylistDetail: React.FC<PlaylistDetailProps> = ({
   name,
   subtitle,
   coverUrl,
+  image,
   tracks: propTracks,
   onDeletedDetail,
 }) => {
@@ -47,24 +42,25 @@ export const PlaylistDetail: React.FC<PlaylistDetailProps> = ({
   const token = useAuthStore((state) => state.token);
   const queryClient = useQueryClient();
   const isFav = isFavorites || playlistId === FAVORITES_ID;
-  const hasPropTracks = Boolean(propTracks && propTracks.length > 0);
+  const hasPropTracks = propTracks !== undefined;
   const isPersonalized = hasPropTracks;
 
-  const { data: favData = [], isFetching: isFavLoading } = useQuery({
+  const favorites = useQuery({
     queryKey: ['favorites', userId],
     queryFn: () => fetchFavorites(),
     enabled: isFav && Boolean(token && user),
     staleTime: 15000,
   });
 
-  const { data: detail, isFetching: isDetailLoading } = useQuery({
+  const list = useQuery({
     queryKey: ['playlist', playlistId, userId],
     queryFn: () => fetchPlaylistTracks(playlistId),
     enabled: !isFav && !hasPropTracks && Boolean(token && user),
     staleTime: 60000,
-    refetchInterval: (query) => query.state.data?.playlist.is_imported ? 5000 : false,
+    refetchInterval: (query) => (query.state.data?.playlist.is_imported ? 5000 : false),
   });
 
+  const detail = list.data;
   const previousImport = React.useRef<{ id: string; tracks: Track[] } | null>(null);
   React.useEffect(() => {
     if (!detail?.playlist.is_imported) return;
@@ -83,8 +79,10 @@ export const PlaylistDetail: React.FC<PlaylistDetailProps> = ({
       if (known.has(trackRowKey(item))) continue;
       const next = detail.tracks[index + 1];
       const place = next
-        ? queue.findIndex((entry, position) => position > state.currentTrackIndex &&
-            trackRowKey(entry) === trackRowKey(next))
+        ? queue.findIndex(
+            (entry, position) =>
+              position > state.currentTrackIndex && trackRowKey(entry) === trackRowKey(next),
+          )
         : -1;
       if (place >= 0) queue.splice(place, 0, item);
       else if (!next) queue.push(item);
@@ -92,43 +90,25 @@ export const PlaylistDetail: React.FC<PlaylistDetailProps> = ({
     if (queue.length !== state.queue.length) usePlayerStore.setState({ queue });
   }, [detail, playlistId]);
 
-  const tracks = isFav
-    ? favData
-    : hasPropTracks
-    ? propTracks!
-    : detail?.tracks ?? [];
-
-  const isLoading = hasPropTracks
-    ? false
-    : isFav
-    ? isFavLoading
-    : isDetailLoading;
-
+  const request = isFav ? favorites : list;
+  if (!hasPropTracks && !request.data)
+    return (
+      <QueryNotice
+        query={request}
+        error={isFav ? 'Не удалось загрузить избранное.' : 'Не удалось загрузить плейлист.'}
+      />
+    );
+  const tracks = isFav ? (favorites.data ?? []) : (propTracks ?? detail?.tracks ?? []);
+  const metaPlaylist = detail?.playlist ? { ...playlist, ...detail.playlist } : playlist;
   const resolvedName =
-    name ||
-    (isFav
-      ? 'Избранное'
-      : playlist?.name || playlist?.title || detail?.playlist?.name || detail?.playlist?.title || 'Плейлист');
-
+    name || (isFav ? 'Избранное' : metaPlaylist?.name || metaPlaylist?.title || 'Плейлист');
   const resolvedSubtitle =
-    subtitle ||
-    (isFav
-      ? 'Личная коллекция'
-      : playlist?.is_public || detail?.playlist?.is_public
-      ? 'Публичный'
-      : 'Личный');
-
-  // Regular playlists use the Music2 fallback cover, not the first track's art
-  const resolvedCover = isFav || isPersonalized ? coverUrl : undefined;
-
-  // Mutation affordances only for real saved playlists owned by the current user
-  const metaPlaylist = detail?.playlist ?? playlist;
-  const isOwner =
-    !isFav &&
-    !isPersonalized &&
-    Boolean(token && user) &&
-    Boolean(metaPlaylist) &&
-    (isSameUserId(metaPlaylist!.user_id, user?.id) || user?.role === 'admin');
+    subtitle || (isFav ? 'Личная коллекция' : metaPlaylist?.is_public ? 'Публичный' : 'Личный');
+  const resolvedCover =
+    coverUrl ||
+    (metaPlaylist?.coverArt || metaPlaylist?.cover_id ? getCoverUrl(metaPlaylist) : getCoverUrl(tracks[0]));
+  const editable =
+    !isFav && !isPersonalized && !!token && !!metaPlaylist && canEditPlaylist(metaPlaylist, user);
 
   const handleRemoveTrack = async (track: Track) => {
     const detailKey = ['playlist', playlistId, userId];
@@ -159,16 +139,13 @@ export const PlaylistDetail: React.FC<PlaylistDetailProps> = ({
       subtitle={resolvedSubtitle}
       coverUrl={resolvedCover}
       tracks={tracks}
-      isLoading={isLoading}
-      emptyLabel={
-        isFav
-          ? 'Вы ещё ничего не добавили в избранное'
-          : 'В этом плейлисте пока нет треков'
-      }
+      image={image}
+      sourceKey={isFav ? 'favorites' : 'playlist-' + playlistId}
+      emptyLabel={isFav ? 'Вы ещё ничего не добавили в избранное' : 'В этом плейлисте пока нет треков'}
       headerActions={
-        isOwner ? (
+        editable ? (
           <PlaylistActionsMenu
-            playlist={metaPlaylist as Playlist}
+            playlist={metaPlaylist}
             onChanged={(updated) => {
               void queryClient.invalidateQueries({ queryKey: ['playlists', userId ?? null] });
               void queryClient.invalidateQueries({ queryKey: ['playlist', String(updated.id)] });
@@ -181,9 +158,9 @@ export const PlaylistDetail: React.FC<PlaylistDetailProps> = ({
           />
         ) : undefined
       }
-      canRemoveTracks={isOwner}
-      onRemoveTrack={isOwner ? handleRemoveTrack : undefined}
-      canReorder={isOwner}
+      canRemoveTracks={editable}
+      onRemoveTrack={editable ? handleRemoveTrack : undefined}
+      canReorder={editable}
       playlistId={playlistId}
     />
   );

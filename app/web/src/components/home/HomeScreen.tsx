@@ -1,654 +1,373 @@
-import { TrackCard } from '../common/TrackCard';
-import React, { useState, useMemo, useEffect, useRef } from 'react';
-import { motion, AnimatePresence } from 'framer-motion';
 import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type CSSProperties,
+  type ReactNode,
+} from 'react';
+import { MotionConfig, motion } from 'framer-motion';
+import {
+  ChevronLeft,
+  ChevronRight,
+  House,
+  Keyboard,
+  Layers2,
   Search,
-  ArrowLeft,
-  Music2,
-  Disc3,
-  X,
-  Loader2,
-  User,
+  SlidersHorizontal,
+  UserRound,
 } from 'lucide-react';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useQueryClient } from '@tanstack/react-query';
+import type { ActiveView } from '../../types/player';
+import type { Artist, Track } from '../../types/track';
+import type { User } from '../../types/user';
+import { useHotkeys } from '../../hooks/useHotkeys';
 import { usePlayerStore } from '../../store/usePlayerStore';
-import { useAuthStore } from '../../store/useAuthStore';
 import { useAlbumNavigationStore } from '../../store/useAlbumNavigationStore';
-import { fetchTracks, fetchFavorites, getCoverUrl, searchTracks } from '../../api/tracks';
-import { AuthorizedImage } from '../common/AuthorizedImage';
-import { useDebounce } from '../../hooks/useDebounce';
-import { Album, Artist, Track } from '../../types/track';
-import { PlaylistsView, PlaylistGridItem } from '../../views/PlaylistsView';
-import { PlaylistDetail } from '../../views/PlaylistDetail';
-import { AlbumDetail } from '../../views/AlbumDetail';
-import { formatGenreMixTitle } from './islands/genrePlaylistUtils';
-import type { PersonalizedPlaylistSection } from '../../types/recommendations';
+import { useShareNavigationStore } from '../../store/useShareNavigationStore';
+import { SHARE_LINKS_ENABLED, entityShareId } from '../../utils/shareLinks';
+import { TrackCardProvider } from '../common/TrackCard';
+import { albumItem, artistItem, playlistItem, type CatalogItem } from '../catalog/catalogItems';
+import { CatalogDetail } from '../catalog/CatalogDetail';
+import { SearchPage } from '../catalog/SearchPage';
+import { Library } from '../catalog/Library';
+import { FloatingPlayerDock } from '../player/FloatingPlayerDock';
+import { ApplePlayerDeck } from '../player/ApplePlayerDeck';
+import { AmbientBackground } from '../player/AmbientBackground';
+import { RightPanel } from '../layout/RightPanel';
 import { PlaylistFormModal } from '../playlists/PlaylistFormModal';
 import { UploadMusicModal } from '../playlists/UploadMusicModal';
 import { ProfileCapsuleMenu } from '../profile/ProfileCapsuleMenu';
+import { Appearance, Dialog, Shortcuts, SpeedDialog } from './DesktopSettings';
+import { useDesktopSettings } from './useDesktopSettings';
+import { Discover } from './Discover';
 import styles from './HomeScreen.module.css';
 
-import { SHARE_LINKS_ENABLED, entityShareId } from '../../utils/shareLinks';
-import { useShareNavigationStore } from '../../store/useShareNavigationStore';
-import { DEMO_MIX } from './demoMix';
-import {
-  FreshMixCard,
-  YoullLikeThisCard,
-  FavoritesCard,
-  FreshTracksCard,
-} from './islands/HomeIslands';
-import { RecommendationShelf } from './islands/RecommendationShelf';
-import { WideTrackInfoIsland } from '../player/TrackInfoIslands';
+const tabs = [
+  ['home', 'Главная', House],
+  ['search', 'Поиск', Search],
+  ['library', 'Медиатека', Layers2],
+] as const;
 
-interface HomeScreenProps {
-  onOpenAuth: () => void;
+type Overlay = 'keys' | 'appearance' | 'speed' | 'create' | 'upload' | 'profile' | null;
+type Page = { item: CatalogItem; trigger: HTMLElement | null };
+
+function Header({
+  user,
+  tab,
+  navigate,
+  back,
+  overlay,
+  show,
+}: {
+  user: User;
+  tab: ActiveView;
+  navigate: (tab: ActiveView) => void;
+  back?: () => void;
+  overlay: Overlay;
+  show: (value: Overlay) => void;
+}) {
+  const profile = useRef<HTMLButtonElement>(null);
+  return (
+    <header className={styles.header}>
+      <div className={styles.brandGroup}>
+        <button
+          type="button"
+          className={styles.brand}
+          onClick={() => navigate('home')}
+          aria-label="puuk · на главную"
+        >
+          puuk
+        </button>
+        {back && (
+          <button type="button" className={styles.icon} aria-label="Назад" title="Назад" onClick={back}>
+            <ChevronLeft size={20} />
+          </button>
+        )}
+      </div>
+      <nav className={styles.tabs} aria-label="Музыка">
+        {tabs.map(([key, title, Icon]) => (
+          <button
+            type="button"
+            key={key}
+            aria-label={title}
+            aria-current={key === tab ? 'page' : undefined}
+            onClick={() => navigate(key)}
+          >
+            {tab === key && (
+              <motion.span
+                className={styles.activeTab}
+                layoutId="desktop-tab"
+                transition={{ type: 'spring', stiffness: 480, damping: 40 }}
+              />
+            )}
+            <Icon size={19} fill={key === 'home' && key === tab ? 'currentColor' : 'none'} />
+            {title}
+          </button>
+        ))}
+      </nav>
+      <div className={styles.tools}>
+        <button
+          type="button"
+          className={styles.keys}
+          aria-label="Горячие клавиши"
+          title="Горячие клавиши"
+          onClick={() => show('keys')}
+        >
+          <Keyboard size={22} />
+        </button>
+        <button
+          type="button"
+          className={styles.icon}
+          aria-label="Оформление"
+          title="Оформление"
+          onClick={() => show('appearance')}
+        >
+          <SlidersHorizontal size={19} />
+        </button>
+        <button
+          type="button"
+          ref={profile}
+          className={styles.icon}
+          aria-label="Профиль"
+          title={user?.username}
+          aria-expanded={overlay === 'profile'}
+          onClick={() => show(overlay === 'profile' ? null : 'profile')}
+        >
+          <UserRound size={19} />
+        </button>
+        <ProfileCapsuleMenu
+          isOpen={overlay === 'profile'}
+          user={user}
+          anchorRef={profile}
+          onClose={() => show(null)}
+        />
+      </div>
+    </header>
+  );
 }
 
-export const HomeScreen: React.FC<HomeScreenProps> = ({ onOpenAuth }) => {
-  const currentTrack = usePlayerStore((state) => state.currentTrack);
-  const playTrack = usePlayerStore((state) => state.playTrack);
-  const togglePlay = usePlayerStore((state) => state.togglePlay);
-  const startWave = usePlayerStore((state) => state.startWave);
-  const isWaveActive = usePlayerStore((state) => state.isWaveActive);
-  const [waveLaunch, setWaveLaunch] = useState<Promise<boolean> | null>(null);
-  const loadHistory = usePlayerStore((state) => state.loadHistory);
-  const user = useAuthStore((state) => state.user);
-  const token = useAuthStore((state) => state.token);
-  const isAuthLoading = useAuthStore((state) => state.isLoading);
+interface HomeScreenProps {
+  user: User;
+  onAddToPlaylist: (track: Track) => void;
+  children?: ReactNode;
+}
 
-  // Load listening history from backend on mount / when user changes
+export function HomeScreen({ user, onAddToPlaylist, children: sharedPage }: HomeScreenProps) {
+  const settings = useDesktopSettings();
+  const full = usePlayerStore((s) => s.isFullscreen);
+  const panel = usePlayerStore((s) => s.isRightPanelOpen);
+  const tab = usePlayerStore((s) => s.activeView);
+  const [pages, setPages] = useState<Page[]>([]);
+  const [overlay, show] = useState<Overlay>(null);
+  const [artists, chooseArtist] = useState<Artist[]>([]);
+  const screen = useRef<HTMLElement>(null);
+  const input = useRef<HTMLInputElement>(null);
+  const client = useQueryClient();
+  const previousFull = useRef(full);
+  const page = pages.at(-1);
+  const inCatalog = !page && !sharedPage;
+  const close = () => show(null);
+
   useEffect(() => {
-    if (token && user) loadHistory();
-    else usePlayerStore.getState().resetUserData();
-  }, [loadHistory, token, user]);
+    void usePlayerStore.getState().loadHistory();
+  }, [user.id]);
+  useLayoutEffect(() => {
+    if (full === previousFull.current) return;
+    previousFull.current = full;
+    const focus = document.querySelector<HTMLElement>(full ? '[data-player-shrink]' : '[data-player-toggle]');
+    focus?.focus({ preventScroll: true });
+  }, [full]);
 
-  const [searchQuery, setSearchQuery] = useState('');
-  const [activeTab, setActiveTab] = useState<'home' | 'library' | 'search'>('home');
-  const [selectedAlbum, setSelectedAlbum] = useState<Album | null>(null);
-  const [selectedPlaylist, setSelectedPlaylist] = useState<PlaylistGridItem | null>(null);
-  const [isCreateMenuOpen, setIsCreateMenuOpen] = useState(false);
-  const [isProfileMenuOpen, setIsProfileMenuOpen] = useState(false);
-  const profilePillRef = useRef<HTMLButtonElement>(null);
-  const mainContentRef = useRef<HTMLElement | null>(null);
+  const revealCatalog = useCallback(() => {
+    const player = usePlayerStore.getState();
+    player.setIsFullscreen(false);
+    if (window.innerWidth <= 978) player.setIsRightPanelOpen(false);
+    if (sharedPage) useShareNavigationStore.getState().cancelNavigation();
+    show(null);
+  }, [sharedPage]);
 
-  const handleProfileClick = () => {
-    if (!user) {
-      onOpenAuth();
-    } else {
-      setIsProfileMenuOpen((prev) => !prev);
-    }
-  };
-  const [isPlaylistFormOpen, setIsPlaylistFormOpen] = useState(false);
-  const [isUploadOpen, setIsUploadOpen] = useState(false);
-  const createMenuRef = useRef<HTMLDivElement | null>(null);
-  const queryClient = useQueryClient();
-  const pendingAlbum = useAlbumNavigationStore((state) => state.pendingAlbum);
-  const consumePendingAlbum = useAlbumNavigationStore((state) => state.consumePendingAlbum);
+  function navigate(next: ActiveView, focusSearch = false) {
+    revealCatalog();
+    setPages([]);
+    usePlayerStore.getState().setActiveView(next);
+    if (next === tab && inCatalog)
+      screen.current
+        ?.querySelectorAll('.' + styles.page + ':not([hidden]),[data-feed]')
+        .forEach((el) => (el.scrollTop = 0));
+    requestAnimationFrame(() => {
+      if (next === 'search' && (focusSearch || next === tab)) input.current?.select();
+      else screen.current?.focus({ preventScroll: true });
+    });
+  }
 
-  // Album requested from another surface (e.g. the Library drawer): open its detail.
-  useEffect(() => {
-    if (!pendingAlbum) return;
-    const album = consumePendingAlbum();
-    if (!album) return;
-    setSelectedPlaylist(null);
-    setSelectedAlbum(album);
-    setActiveTab('home');
-  }, [pendingAlbum, consumePendingAlbum]);
-
-  const isAuthorized = Boolean(!isAuthLoading && token && user);
-
-  // Close the "+" create menu on outside click
-  useEffect(() => {
-    if (!isCreateMenuOpen) return;
-    const handlePointerDown = (e: MouseEvent) => {
-      if (createMenuRef.current && !createMenuRef.current.contains(e.target as Node)) {
-        setIsCreateMenuOpen(false);
+  const open = useCallback(
+    (item: CatalogItem) => {
+      const target = item.kind === 'album' ? item.album : item.kind === 'artist' ? item.artist : null;
+      if (SHARE_LINKS_ENABLED && target && (item.kind === 'album' || item.kind === 'artist')) {
+        const id = entityShareId(item.kind, target);
+        if (id) {
+          useShareNavigationStore.getState().navigateToTarget({ type: item.kind, id });
+          return;
+        }
       }
-    };
-    document.addEventListener('mousedown', handlePointerDown);
-    return () => document.removeEventListener('mousedown', handlePointerDown);
-  }, [isCreateMenuOpen]);
+      const trigger = document.activeElement as HTMLElement | null;
+      revealCatalog();
+      setPages((prev) => (prev.at(-1)?.item.key === item.key ? prev : [...prev, { item, trigger }]));
+      requestAnimationFrame(() => screen.current?.focus({ preventScroll: true }));
+    },
+    [revealCatalog],
+  );
 
-  // Username: "fish" as drawn in sketch, or auth user if logged in
-  const displayName = user?.username || 'fish';
+  useEffect(
+    () =>
+      useAlbumNavigationStore.subscribe((state) => {
+        const album = state.consumePendingAlbum();
+        if (album) open(albumItem(album));
+      }),
+    [open],
+  );
 
-  // Fetch real tracks from backend
-  const { data: serverTracks = [] } = useQuery({
-    queryKey: ['tracks'],
-    queryFn: () => fetchTracks({ limit: 40 }),
-  });
+  function back() {
+    if (sharedPage) useShareNavigationStore.getState().cancelNavigation();
+    else if (page) {
+      setPages((prev) => prev.slice(0, -1));
+      requestAnimationFrame(() => {
+        const target = page.trigger?.offsetWidth ? page.trigger : screen.current;
+        target?.focus({ preventScroll: true });
+      });
+    } else if (tab !== 'home') navigate('home');
+  }
+  useHotkeys(() => navigate('search', true), back);
 
-  const { data: serverFavorites = [] } = useQuery({
-    queryKey: ['favorites', user?.id ?? null],
-    queryFn: () => fetchFavorites(),
-    enabled: Boolean(!isAuthLoading && token && user),
-  });
-
-  // Effective track sources
-  const allTracks = useMemo(() => {
-    return serverTracks.length > 0 ? serverTracks : DEMO_MIX;
-  }, [serverTracks]);
-
-  const favorites = useMemo(() => {
-    return serverFavorites;
-  }, [serverFavorites]);
-
-  const freshTracks = useMemo(() => {
-    return allTracks.slice(2, 6);
-  }, [allTracks]);
-
-  const recommendedTracks = useMemo(() => {
-    return allTracks.slice(0, 8);
-  }, [allTracks]);
-
-  // Filtered search results if user types in top search pill
-  const debouncedQuery = useDebounce(searchQuery, 280);
-
-  const { data: searchData, isLoading: isSearchLoading } = useQuery({
-    queryKey: ['search', debouncedQuery],
-    queryFn: () => searchTracks(debouncedQuery, 20),
-    enabled: debouncedQuery.trim().length > 0,
-    staleTime: 15000,
-  });
-
-  const searchResults = useMemo(() => {
-    if (!searchData) return { tracks: [], albums: [], artists: [] as Artist[] };
-    return {
-      tracks: searchData.tracks || [],
-      albums: searchData.albums || [],
-      artists: searchData.artists || [],
-    };
-  }, [searchData]);
-
-  const hasSearchContent = searchResults.tracks.length > 0 ||
-    searchResults.albums.length > 0 ||
-    searchResults.artists.length > 0;
-
-
-  const handleTrackItemClick = (track: Track) => {
-    if (currentTrack?.id === track.id) {
-      togglePlay();
-    } else {
-      playTrack(track, allTracks);
-    }
-  };
-
-  const handleAlbumClick = (album: Album) => {
-    const id = entityShareId('album', album);
-    if (SHARE_LINKS_ENABLED && id) { useShareNavigationStore.getState().navigateToTarget({ type: 'album', id }); return; }
-    setSelectedAlbum(album);
-  };
-
-  const handleArtistClick = (artist: Artist) => {
-    const id = entityShareId('artist', artist);
-    if (SHARE_LINKS_ENABLED && id) { useShareNavigationStore.getState().navigateToTarget({ type: 'artist', id }); return; }
-    setSearchQuery(artist.name);
-  };
-
-  const handleGoHome = () => {
-    setActiveTab('home');
-    setSelectedAlbum(null);
-    setSelectedPlaylist(null);
-    setSearchQuery('');
-    setIsCreateMenuOpen(false);
-    setIsProfileMenuOpen(false);
-    if (mainContentRef.current) {
-      mainContentRef.current.scrollTo({ top: 0, behavior: 'smooth' });
-    }
-  };
-
-  const handleClearSearch = () => {
-    handleGoHome();
-  };
-
-  const handleNavChange = (tab: 'home' | 'library' | 'search') => {
-    if (tab === 'home') {
-      handleGoHome();
-      return;
-    }
-    setActiveTab(tab);
-    setSelectedAlbum(null);
-    setSelectedPlaylist(null);
-  };
-
-  const handleLaunchWave = async () => {
-    const launch = startWave();
-    setWaveLaunch(launch);
-    try {
-      await launch;
-    } finally {
-      setWaveLaunch(current => current === launch ? null : current);
-    }
-  };
-
-  const handleOpenPersonalizedPlaylist = (section: PersonalizedPlaylistSection) => {
-    setSelectedPlaylist({
-      id: `personalized-${section.id}`,
-      name: formatGenreMixTitle(section),
-      coverUrl: getCoverUrl(section.tracks[0]),
-      trackCount: section.tracks.length,
-      subtitle: section.description,
-      tracks: section.tracks,
-    });
-  };
-
-  const handlePlaylistCreated = (playlist: { id: string | number; name: string; is_public?: boolean }) => {
-    void queryClient.invalidateQueries({ queryKey: ['playlists', user?.id ?? null] });
-    setIsPlaylistFormOpen(false);
-    setSelectedPlaylist({
-      id: String(playlist.id),
-      name: playlist.name,
-      trackCount: 0,
-      subtitle: playlist.is_public ? 'Публичный' : 'Личный',
-    });
-  };
-
-  const handlePlaylistDeleted = (playlistId: string) => {
-    setSelectedPlaylist((current) => (current && current.id === playlistId ? null : current));
-  };
+  const onArtist = useCallback(
+    (track: Pick<Track, 'artist' | 'artists'>) => {
+      const credits = track.artists?.length ? track.artists : [{ name: track.artist }];
+      const people = credits.map((person) => ({ ...person, track_count: 0, album_count: 0 }));
+      if (people.length > 1) chooseArtist(people);
+      else open(artistItem(people[0]));
+    },
+    [open],
+  );
+  const onAlbum = useCallback(
+    (track: Track) => {
+      const id = track.album_share_id || track.album_id;
+      if (id)
+        open(
+          albumItem({
+            id: String(id),
+            share_id: track.album_share_id ?? undefined,
+            title: track.album || 'Альбом',
+            artist: track.album_artist || track.artist,
+          }),
+        );
+    },
+    [open],
+  );
 
   return (
-    <div className={styles.screenWrapper}>
-      {/* 1. Left Capsule (Sidebar Island) */}
-      <aside className={styles.sidebarIsland} aria-label="Навигация">
-        <div className={styles.brandGroup}>
-          <h1
-            className={styles.brandTitle}
-            onClick={handleGoHome}
-            role="button"
-            tabIndex={0}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' || e.key === ' ') {
-                e.preventDefault();
-                handleGoHome();
-              }
-            }}
-            title="Перейти на главную"
-            aria-label="puuk — перейти на главную"
-          >
-            puuk
-          </h1>
-        </div>
-
-        <nav className={styles.navGroup}>
-          <button
-            type="button"
-            className={`${styles.navItem} ${activeTab === 'home' ? styles.activeNavItem : ''}`}
-            onClick={() => handleNavChange('home')}
-          >
-            Главная
-          </button>
-
-          <button
-            type="button"
-            className={`${styles.navItem} ${activeTab === 'library' ? styles.activeNavItem : ''}`}
-            onClick={() => {
-              handleNavChange('library');
-              setSearchQuery('');
-            }}
-          >
-            Медиатека
-          </button>
-
-          <button
-            type="button"
-            className={`${styles.navItem} ${activeTab === 'search' ? styles.activeNavItem : ''}`}
-            onClick={() => {
-              handleNavChange('search');
-              const input = document.getElementById('sketch-search-input');
-              input?.focus();
-            }}
-          >
-            Поиск
-          </button>
-        </nav>
-
-        {/* Create section: playlists / uploads (authorized only) */}
-        {isAuthorized && (
-          <div className={styles.createGroup} ref={createMenuRef}>
-            <button
-              type="button"
-              className={`${styles.createBtn} ${isCreateMenuOpen ? styles.createBtnActive : ''}`}
-              onClick={() => setIsCreateMenuOpen((v) => !v)}
-              aria-expanded={isCreateMenuOpen}
-              title="Создать плейлист или загрузить музыку"
-            >
-              Создать
-            </button>
-
-            <AnimatePresence initial={false}>
-              {isCreateMenuOpen && (
-                <motion.div
-                  className={styles.createMenu}
-                  initial={{ opacity: 0, height: 0 }}
-                  animate={{ opacity: 1, height: 'auto' }}
-                  exit={{ opacity: 0, height: 0 }}
-                  transition={{ duration: 0.18, ease: [0.23, 1, 0.32, 1] }}
-                  role="menu"
-                  aria-label="Создать"
-                >
-                  <button
-                    type="button"
-                    className={styles.createMenuItem}
-                    role="menuitem"
-                    onClick={() => {
-                      setIsCreateMenuOpen(false);
-                      setIsPlaylistFormOpen(true);
-                    }}
-                  >
-                    <span>Плейлист</span>
-                  </button>
-                  <button
-                    type="button"
-                    className={styles.createMenuItem}
-                    role="menuitem"
-                    onClick={() => {
-                      setIsCreateMenuOpen(false);
-                      setIsUploadOpen(true);
-                    }}
-                  >
-                    <span>Загрузить музыку</span>
-                  </button>
-                </motion.div>
-              )}
-            </AnimatePresence>
-          </div>
-        )}
-
-        {/* Subtle decorative bottom space inside pill */}
-        <div className={styles.sidebarFooter}>
-          <div className={styles.capsuleGlowDot} />
-        </div>
-      </aside>
-
-      {/* 2. Main Content Stage */}
-      <main ref={mainContentRef} className={styles.mainContent}>
-        {/* Top Header Bar: Search Capsule & fish User Pill */}
-        <header className={styles.topHeaderBar}>
-          <div className={styles.searchCapsule}>
-            <input
-              id="sketch-search-input"
-              type="text"
-              placeholder="Поиск"
-              value={searchQuery}
-              onChange={(e) => {
-                setSearchQuery(e.target.value);
-                setActiveTab('search');
-              }}
-              className={styles.searchInput}
-            />
-            {searchQuery.length > 0 && (
-              <button
-                type="button"
-                className={styles.searchClearBtn}
-                onClick={handleClearSearch}
-                aria-label="Очистить поиск"
-              >
-                <X size={15} />
-              </button>
-            )}
-            <Search size={17} className={styles.searchIcon} />
-          </div>
-
-          <div className={styles.userProfileAnchor}>
-            <button
-              ref={profilePillRef}
-              type="button"
-              className={styles.userProfilePill}
-              onClick={handleProfileClick}
-              title={user ? `Пользователь: ${displayName}` : 'Войти в аккаунт'}
-              aria-expanded={isProfileMenuOpen}
-              aria-haspopup="dialog"
-            >
-              <span className={styles.userName}>{displayName}</span>
-              <div className={styles.userAvatar}>
-                <User size={15} />
-              </div>
-            </button>
-            <ProfileCapsuleMenu
-              isOpen={isProfileMenuOpen}
-              onClose={() => setIsProfileMenuOpen(false)}
-              user={user}
-              anchorRef={profilePillRef}
-            />
-          </div>
-        </header>
-
-        {/* Collection detail view — opened when an album or playlist is clicked */}
-        {(selectedAlbum || selectedPlaylist) && (
-          <motion.section
-            className={styles.albumDetailStage}
-            initial={{ opacity: 0, y: 8 }}
-            animate={{ opacity: 1, y: 0 }}
-            transition={{ duration: 0.22, ease: [0.23, 1, 0.32, 1] }}
-          >
-            <button
-              type="button"
-              className={styles.albumBackBtn}
-              onClick={() => {
-                setSelectedAlbum(null);
-                setSelectedPlaylist(null);
-              }}
-              title="Назад"
-            >
-              <ArrowLeft size={16} />
-              <span>Назад</span>
-            </button>
-
-            {selectedAlbum && <AlbumDetail album={selectedAlbum} />}
-
-            {selectedPlaylist && (
-              <PlaylistDetail
-                playlistId={selectedPlaylist.id}
-                isFavorites={selectedPlaylist.isFavorites}
-                name={selectedPlaylist.name}
-                subtitle={selectedPlaylist.subtitle}
-                coverUrl={selectedPlaylist.coverUrl}
-                tracks={selectedPlaylist.tracks}
-                onDeletedDetail={handlePlaylistDeleted}
-              />
-            )}
-          </motion.section>
-        )}
-
-        {/* Inline Search Results Overlay if search query is active */}
-        {!selectedAlbum && !selectedPlaylist && (searchQuery.trim().length > 0 ? (<motion.section
-          className={styles.searchResultsIsland}
-          initial={{ opacity: 0, y: 8 }}
-          animate={{ opacity: 1, y: 0 }}
-          transition={{ duration: 0.22, ease: [0.23, 1, 0.32, 1] }}
+    <TrackCardProvider userId={user.id} addToPlaylist={onAddToPlaylist} onAlbum={onAlbum} onArtist={onArtist}>
+      <MotionConfig reducedMotion="user">
+        <div
+          className={styles.desktop}
+          data-controls={settings.style}
+          data-full={full}
+          data-panel={panel}
+          style={{ '--accent': settings.accent } as CSSProperties}
         >
-          <div className={styles.searchHeaderRow}>
-            <div className={styles.searchTitleGroup}>
-              <span className={styles.searchEyebrow}>Поиск</span>
-              <span className={styles.handwrittenTitle}>
-                {searchQuery.trim().length === 1 ? 'ещё пара букв…' : 'результаты'}
-              </span>
-            </div>
-
-            {searchQuery.trim().length > 1 && !isSearchLoading && hasSearchContent && (
-              <span className={styles.searchCountBadge}>
-                {searchResults.tracks.length + searchResults.albums.length + searchResults.artists.length}
-              </span>
+          {full && <AmbientBackground />}
+          <div className={styles.workspace}>
+            <main className={styles.screen} ref={screen} tabIndex={-1} hidden={full}>
+              <Header
+                user={user}
+                tab={tab}
+                navigate={navigate}
+                back={inCatalog ? undefined : back}
+                overlay={overlay}
+                show={show}
+              />
+              <div className={styles.page} hidden={!inCatalog || tab !== 'home'}>
+                <Discover split={settings.layout} open={open} />
+              </div>
+              <div className={styles.page} hidden={!inCatalog || tab !== 'search'}>
+                <SearchPage input={input} active={inCatalog && tab === 'search'} open={open} />
+              </div>
+              <div className={styles.page} hidden={!inCatalog || tab !== 'library'}>
+                <Library
+                  active={inCatalog && tab === 'library'}
+                  open={open}
+                  onCreate={() => show('create')}
+                  onUpload={() => show('upload')}
+                />
+              </div>
+              {pages.map(({ item }, index) => (
+                <div
+                  key={item.key + '-' + index}
+                  className={styles.page}
+                  hidden={!!sharedPage || index !== pages.length - 1}
+                >
+                  <CatalogDetail item={item} open={open} back={back} />
+                </div>
+              ))}
+              {sharedPage && <div className={styles.page}>{sharedPage}</div>}
+            </main>
+            {full && (
+              <main className={styles.stage} aria-label="Музыкальный плеер">
+                <button
+                  type="button"
+                  className={styles.stageBrand}
+                  aria-label="Вернуться в каталог"
+                  onClick={() => usePlayerStore.getState().setIsFullscreen(false)}
+                >
+                  puuk
+                </button>
+                <ApplePlayerDeck onAddToPlaylist={onAddToPlaylist} />
+              </main>
             )}
+            {panel && !full && (
+              <div
+                className={styles.shade}
+                aria-hidden
+                onClick={() => usePlayerStore.getState().setIsRightPanelOpen(false)}
+              />
+            )}
+            {panel && <RightPanel />}
           </div>
-
-          {searchQuery.trim().length === 1 ? (
-            <p className={styles.searchHint}>Введите минимум 2 символа, чтобы начать поиск.</p>
-          ) : isSearchLoading ? (
-            <div className={styles.searchState}>
-              <Loader2 size={18} className={styles.searchSpinner} />
-              <span>Ищем «{searchQuery.trim()}» в каталоге…</span>
-            </div>
-          ) : !hasSearchContent ? (
-            <div className={styles.searchState}>
-              <Music2 size={20} className={styles.searchStateIcon} />
-              <span>По запросу «{searchQuery.trim()}» ничего не найдено.</span>
-            </div>
-          ) : (
-            <AnimatePresence mode="wait">
-              <motion.div
-                key={debouncedQuery}
-                className={styles.searchGroups}
-                initial={{ opacity: 0 }}
-                animate={{ opacity: 1 }}
-                exit={{ opacity: 0 }}
-                transition={{ duration: 0.16 }}
-              >
-                {searchResults.tracks.length > 0 && (
-                  <div className={styles.searchGroup}>
-                    <div className={styles.groupLabelRow}>
-                      <span className={styles.groupLabel}>Треки</span>
-                      <span className={styles.groupHairline} />
-                      <span className={styles.groupCount}>{searchResults.tracks.length}</span>
-                    </div>
-
-                    <div className={styles.resultTracksList}>
-                      {searchResults.tracks.map((track) => (
-                        <TrackCard key={track.id} track={track} onPlay={handleTrackItemClick}
-                          subtitle={[track.artist, track.album].filter(Boolean).join(' · ')} />
-                      ))}
-                    </div>
-                  </div>
-                )}
-
-                {searchResults.albums.length > 0 && (
-                  <div className={styles.searchGroup}>
-                    <div className={styles.groupLabelRow}>
-                      <span className={styles.groupLabel}>Альбомы</span>
-                      <span className={styles.groupHairline} />
-                      <span className={styles.groupCount}>{searchResults.albums.length}</span>
-                    </div>
-
-                    <div className={styles.resultShelf}>
-                      {searchResults.albums.map((album) => (
-                        <button
-                          key={album.id}
-                          type="button"
-                          className={styles.resultShelfCard}
-                          onClick={() => handleAlbumClick(album)}
-                          title={`Показать треки альбома «${album.title}»`}
-                        >
-                          <div className={styles.resultShelfCover}>
-                            {getCoverUrl(album) ? (
-                              <AuthorizedImage src={getCoverUrl(album)} alt="" className={styles.resultShelfImg} loading="lazy" />
-                            ) : (
-                              <div className={styles.resultShelfFallback}>
-                                <Disc3 size={22} />
-                              </div>
-                            )}
-                          </div>
-                          <span className={styles.resultShelfTitle}>{album.title}</span>
-                          <span className={styles.resultShelfMeta}>
-                            {album.artist}
-                            {album.track_count ? ` • ${album.track_count} трек.` : ''}
-                          </span>
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                )}
-
-                {searchResults.artists.length > 0 && (
-                  <div className={styles.searchGroup}>
-                    <div className={styles.groupLabelRow}>
-                      <span className={styles.groupLabel}>Артисты</span>
-                      <span className={styles.groupHairline} />
-                      <span className={styles.groupCount}>{searchResults.artists.length}</span>
-                    </div>
-
-                    <div className={styles.resultShelf}>
-                      {searchResults.artists.map((artist) => (
-                        <button
-                          key={artist.name}
-                          type="button"
-                          className={styles.resultShelfCard}
-                          onClick={() => handleArtistClick(artist)}
-                          title={`Показать треки ${artist.name}`}
-                        >
-                          <div className={`${styles.resultShelfCover} ${styles.resultArtistCover}`}>
-                            {getCoverUrl(artist.coverArt || '') ? (
-                              <AuthorizedImage
-                                src={getCoverUrl(artist.coverArt || '')}
-                                alt=""
-                                className={styles.resultShelfImg}
-                                loading="lazy"
-                              />
-                            ) : (
-                              <div className={styles.resultShelfFallback}>
-                                <Music2 size={22} />
-                              </div>
-                            )}
-                          </div>
-                          <span className={styles.resultShelfTitle}>{artist.name}</span>
-                          <span className={styles.resultShelfMeta}>
-                            {artist.track_count} трек. • {artist.album_count} альб.
-                          </span>
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                )}
-              </motion.div>
-            </AnimatePresence>
+          <FloatingPlayerDock onSpeed={() => show('speed')} onAddToPlaylist={onAddToPlaylist} />
+          {overlay === 'keys' && <Shortcuts close={close} />}
+          {overlay === 'appearance' && <Appearance settings={settings} close={close} />}
+          {overlay === 'speed' && <SpeedDialog close={close} />}
+          {artists.length > 0 && (
+            <Dialog title="Выберите исполнителя" close={() => chooseArtist([])}>
+              {artists.map((person) => (
+                <button
+                  type="button"
+                  key={person.id || person.name}
+                  className={styles.person}
+                  onClick={() => {
+                    chooseArtist([]);
+                    open(artistItem(person));
+                  }}
+                >
+                  {person.name}
+                  <ChevronRight size={18} />
+                </button>
+              ))}
+            </Dialog>
           )}
-        </motion.section>
-        ) : activeTab === 'library' ? (
-          /* Playlists grid — library page inside the main stage */
-          <PlaylistsView
-            onOpen={setSelectedPlaylist}
-            onDeleted={handlePlaylistDeleted}
-            onCreated={handlePlaylistCreated}
+          <PlaylistFormModal
+            isOpen={overlay === 'create'}
+            mode="create"
+            onClose={close}
+            onSuccess={(list) => {
+              void client.invalidateQueries({ queryKey: ['playlists', user.id] });
+              open(playlistItem(list));
+            }}
           />
-        ) : (
-          <>
-            {/* Greeting */}
-            <div className={styles.greetingSection}>
-              <h2 className={styles.greetingTitle}>Привет, {displayName}</h2>
-            </div>
-
-            {/* 3. Hero Islands 2x2 Layout from Sketch */}
-            <div className={styles.islandsGrid}>
-              <FreshMixCard
-                isWaveActive={isWaveActive}
-                isStarting={isWaveActive && waveLaunch !== null}
-                onLaunchWave={handleLaunchWave}
-              />
-
-              <YoullLikeThisCard
-                onOpenPlaylist={handleOpenPersonalizedPlaylist}
-              />
-
-              <FavoritesCard
-                favorites={favorites}
-                onPlayFirst={() => favorites[0] && handleTrackItemClick(favorites[0])}
-              />
-
-              <FreshTracksCard
-                tracks={freshTracks}
-                onTrackClick={handleTrackItemClick}
-              />
-            </div>
-
-            {/* 4. Recommendation Shelf */}
-            <RecommendationShelf
-              tracks={recommendedTracks}
-              onTrackClick={handleTrackItemClick}
-            />
-          </>
-        ))}
-        </main>
-
-        {/* Create playlist / upload music modals */}
-        <PlaylistFormModal
-          isOpen={isPlaylistFormOpen}
-          mode="create"
-          onClose={() => setIsPlaylistFormOpen(false)}
-          onSuccess={handlePlaylistCreated}
-        />
-        <UploadMusicModal isOpen={isUploadOpen} onClose={() => setIsUploadOpen(false)} />
-
-        <WideTrackInfoIsland />
-      </div>
+          <UploadMusicModal isOpen={overlay === 'upload'} onClose={close} />
+        </div>
+      </MotionConfig>
+    </TrackCardProvider>
   );
-};
+}

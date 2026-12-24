@@ -3,6 +3,10 @@
 export const duration = (id) => (64 * 60) / (88 + id * 4);
 
 export function sketch(id) {
+  return URL.createObjectURL(renderSketch(id));
+}
+
+export function renderSketch(id) {
   const rate = 22050;
   const beat = duration(id) / 64;
   const length = Math.round(duration(id) * rate);
@@ -24,18 +28,28 @@ export function sketch(id) {
   const mix = new Float32Array(length);
   const key = 48 + ((id * 5) % 12);
   const degrees = [0, 2, 3, 5, 7, 8, 10, 12, 14, 15, 17, 19, 20, 22];
+  // Repeated bars share exactly the same note envelopes.
+  const notes = new Map();
   function note(start, degree, octave, gain, decay) {
-    const freq = 440 * 2 ** ((key + degrees[degree] + octave * 12 - 69) / 12);
-    const offset = Math.round(start * beat * rate);
-    for (let i = 0; i < rate * decay * 5 && offset + i < length; i++) {
-      const t = i / rate;
-      const p = t * freq * 2 * Math.PI;
-      mix[offset + i] +=
-        gain *
-        Math.min(t * 70, 1) *
-        Math.exp(-t / decay) *
-        (Math.sin(p) + 0.24 * Math.sin(2.003 * p) + 0.13 * Math.sin(0.998 * p));
+    const voice = [degree, octave, gain, decay].join('/');
+    let samples = notes.get(voice);
+    if (!samples) {
+      const freq = 440 * 2 ** ((key + degrees[degree] + octave * 12 - 69) / 12);
+      samples = new Float64Array(Math.ceil(rate * decay * 5));
+      for (let i = 0; i < samples.length; i++) {
+        const t = i / rate;
+        const p = t * freq * 2 * Math.PI;
+        samples[i] =
+          gain *
+          Math.min(t * 70, 1) *
+          Math.exp(-t / decay) *
+          (Math.sin(p) + 0.24 * Math.sin(2.003 * p) + 0.13 * Math.sin(0.998 * p));
+      }
+      notes.set(voice, samples);
     }
+    const offset = Math.round(start * beat * rate);
+    const count = Math.min(samples.length, length - offset);
+    for (let i = 0; i < count; i++) mix[offset + i] += samples[i];
   }
   for (let bar = 0; bar < 16; bar++) {
     const root = [
@@ -66,5 +80,5 @@ export function sketch(id) {
   mix.forEach((v, i) =>
     view.setInt16(44 + 2 * i, Math.tanh(v) * Math.min(1, ((length - i) / rate) * 2) * 32767, true),
   );
-  return URL.createObjectURL(new Blob([bytes], { type: 'audio/wav' }));
+  return new Blob([bytes], { type: 'audio/wav' });
 }

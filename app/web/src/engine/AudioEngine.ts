@@ -209,6 +209,13 @@ export class AudioEngine {
     this.applyEffectiveGain();
   }
 
+  public setPlaybackRate(rate: number): void {
+    this.audio.preservesPitch = false;
+    // load() restores the default rate, including when a stream URL is refreshed mid-track.
+    this.audio.defaultPlaybackRate = rate;
+    this.audio.playbackRate = rate;
+  }
+
   public setNormalizationGainDb(gainDb: number, smooth = true): void {
     this.normalizationGainDb = AudioEngine.clampGainDb(gainDb);
     this.applyEffectiveGain(smooth);

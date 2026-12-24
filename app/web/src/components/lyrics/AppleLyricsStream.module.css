@@ -149,7 +149,9 @@
 }
 
 .lyricLine {
-  font-size: 28px;
+  text-align: left;
+  font-family: var(--display, inherit);
+  font-size: clamp(25px, 6.4cqw, 36px);
   font-weight: 600;
   line-height: 1.38;
   letter-spacing: -0.02em;
@@ -293,13 +295,13 @@
 }
 
 .peekStage .lyricLine {
-  font-size: 24px;
+  font-size: clamp(20px, 6.4cqw, 24px);
   line-height: 1.35;
   padding: 3px 6px;
 }
 
 .peekStage .activeLine {
-  font-size: 26px;
+  font-size: clamp(22px, 7cqw, 26px);
 }
 
 .peekStage .topProgressiveBlur {

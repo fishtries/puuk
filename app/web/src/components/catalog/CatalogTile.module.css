@@ -1,0 +1,105 @@
+.cover {
+  display: grid;
+  place-items: center;
+  position: relative;
+  flex: none;
+  width: 100%;
+  aspect-ratio: 1;
+  overflow: hidden;
+  background: var(--surface);
+  color: var(--muted);
+  border-radius: 9px;
+  outline: var(--image-outline);
+  outline-offset: var(--image-outline-offset);
+}
+.cover img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+.tile {
+  position: relative;
+  container-type: inline-size;
+  min-width: 0;
+}
+.main {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  text-align: left;
+  font: inherit;
+  border-radius: 18px 18px 8px 8px;
+}
+.main .cover {
+  margin-bottom: 11px;
+  border-radius: clamp(14px, 10cqw, 22px);
+  transition: filter 0.2s;
+}
+.main b,
+.main small {
+  width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.main b {
+  font-size: 16px;
+  font-weight: 600;
+}
+.main small {
+  font-size: 13px;
+  color: var(--muted);
+  margin-top: 2px;
+}
+.play {
+  position: absolute;
+  right: 6.5%;
+  top: 93.5cqw;
+  translate: 0 -100%;
+  width: clamp(32px, 20cqw, 42px);
+  aspect-ratio: 1;
+  border-radius: 50%;
+  border: 1px solid #ffffff36;
+  background: #0008;
+  backdrop-filter: blur(14px);
+  display: grid;
+  place-items: center;
+  transition:
+    background-color 0.16s,
+    transform 0.15s;
+}
+.play[aria-busy='true'] svg {
+  animation: spin 1s linear infinite;
+}
+@keyframes spin {
+  to {
+    transform: rotate(1turn);
+  }
+}
+.play:active {
+  transform: scale(0.94);
+}
+.actions {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+}
+.actions > div > button {
+  background: #0008;
+  color: #fff;
+  backdrop-filter: blur(14px);
+}
+.tile:has([role='menu']) {
+  z-index: 2;
+}
+@media (hover: hover) {
+  .main:hover .cover {
+    filter: brightness(1.12);
+  }
+  .play:hover {
+    background: #000a;
+    transform: scale(1.075);
+  }
+}

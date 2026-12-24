@@ -48,9 +48,7 @@ export const SortableTracklist: React.FC<SortableTracklistProps> = ({
   }, [tracks]);
 
   const play = (track: Track, index: number) => {
-    const state = usePlayerStore.getState();
-    if (state.isShuffled) state.toggleShuffle();
-    void playTrack(track, ordered, 'collection', index);
+    void playTrack(track, ordered, 'collection', index, 'playlist-' + playlistId);
   };
 
   const commitOrder = async (next: Track[]) => {

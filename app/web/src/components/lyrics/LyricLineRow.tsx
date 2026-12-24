@@ -49,7 +49,7 @@ export const LyricLineRow: React.FC<LyricLineRowProps> = React.memo(
         // the depth-of-field pull smoothly in both directions (`none` would snap).
         filter: `blur(${progressive.blur}px)`,
       }),
-      [targetY, progressive.scale, progressive.opacity, progressive.blur]
+      [targetY, progressive.scale, progressive.opacity, progressive.blur],
     );
 
     const springTransition = useMemo(
@@ -57,21 +57,21 @@ export const LyricLineRow: React.FC<LyricLineRowProps> = React.memo(
         isInitial
           ? { duration: 0 }
           : isManualScrolling
-          ? {
-              type: 'spring' as const,
-              stiffness: 260,
-              damping: 28,
-              mass: 0.55,
-              delay: 0,
-            }
-          : {
-              type: 'spring' as const,
-              stiffness: springStiffness,
-              damping: springDamping,
-              mass: springMass,
-              delay: waveDelay,
-            },
-      [isInitial, isManualScrolling, springStiffness, springDamping, springMass, waveDelay]
+            ? {
+                type: 'spring' as const,
+                stiffness: 260,
+                damping: 28,
+                mass: 0.55,
+                delay: 0,
+              }
+            : {
+                type: 'spring' as const,
+                stiffness: springStiffness,
+                damping: springDamping,
+                mass: springMass,
+                delay: waveDelay,
+              },
+      [isInitial, isManualScrolling, springStiffness, springDamping, springMass, waveDelay],
     );
 
     const transitionProps = useMemo(
@@ -81,7 +81,7 @@ export const LyricLineRow: React.FC<LyricLineRowProps> = React.memo(
         opacity: springTransition,
         filter: springTransition,
       }),
-      [springTransition]
+      [springTransition],
     );
 
     const handleClick = React.useCallback(() => {
@@ -89,7 +89,24 @@ export const LyricLineRow: React.FC<LyricLineRowProps> = React.memo(
     }, [onLineClick, line.time]);
 
     return (
-      <motion.p
+      <motion.button
+        type="button"
+        tabIndex={isActive || (activeIndex < 0 && !index) ? 0 : -1}
+        aria-current={isActive || undefined}
+        onKeyDown={(event) => {
+          const row = event.currentTarget;
+          const next =
+            event.key === 'ArrowUp'
+              ? row.previousElementSibling
+              : event.key === 'ArrowDown'
+                ? row.nextElementSibling
+                : null;
+          if (event.key === 'ArrowUp' || event.key === 'ArrowDown') event.preventDefault();
+          if (next instanceof HTMLButtonElement) {
+            next.focus({ preventScroll: true });
+            next.click();
+          }
+        }}
         className={`${styles.lyricLine} ${isActive ? styles.activeLine : styles.inactiveLine}`}
         onClick={handleClick}
         title={`Перейти на ${Math.floor(line.time)}с`}
@@ -107,7 +124,7 @@ export const LyricLineRow: React.FC<LyricLineRowProps> = React.memo(
         transition={transitionProps}
       >
         <span className={styles.lineLevelText}>{line.text}</span>
-      </motion.p>
+      </motion.button>
     );
-  }
+  },
 );

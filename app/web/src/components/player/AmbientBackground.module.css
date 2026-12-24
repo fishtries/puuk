@@ -1,34 +1,38 @@
-.ambientContainer {
+.ambient {
   position: fixed;
   inset: 0;
+  pointer-events: none;
   z-index: 0;
   overflow: hidden;
-  pointer-events: none;
-  background-color: #000000;
+  background: #100f14;
 }
-
-.fluidWaveCanvas {
-  position: absolute;
-  inset: -20%;
-  width: 140%;
-  height: 140%;
-  object-fit: cover;
-  filter: blur(68px) saturate(1.25) brightness(0.65);
-  transform: scale(1.05);
-  pointer-events: none;
-  will-change: transform;
-}
-
-.vignetteOverlay {
+.ambient::after {
+  content: '';
   position: absolute;
   inset: 0;
-  background: radial-gradient(
-    circle at 50% 50%,
-    transparent 10%,
-    rgba(0, 0, 0, 0.45) 55%,
-    rgba(0, 0, 0, 0.88) 100%
-  );
-  pointer-events: none;
+  background: linear-gradient(#0009, #0007 42%, #0009);
 }
-
-
+.ambient > div {
+  position: absolute;
+  inset: -12%;
+  filter: blur(80px) saturate(1.4);
+}
+.ambient img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  transform: rotate(12deg) scale(1.2);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .ambient img {
+    animation: drift 32s ease-in-out infinite alternate;
+  }
+  .ambient[data-playing='false'] img {
+    animation-play-state: paused;
+  }
+}
+@keyframes drift {
+  to {
+    transform: rotate(-22deg) scale(1.5) translateX(12%);
+  }
+}

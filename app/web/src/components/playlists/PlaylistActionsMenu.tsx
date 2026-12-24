@@ -1,3 +1,4 @@
+import { createPortal } from 'react-dom';
 import React, { useEffect, useRef, useState } from 'react';
 import { MoreHorizontal, Pencil, Trash2 } from 'lucide-react';
 import { deletePlaylist } from '../../api/tracks';
@@ -31,8 +32,21 @@ export const PlaylistActionsMenu: React.FC<PlaylistActionsMenuProps> = ({
         setIsMenuOpen(false);
       }
     };
+    const root = menuRef.current;
+    root?.querySelector<HTMLButtonElement>('[role=menuitem]')?.focus({ preventScroll: true });
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setIsMenuOpen(false);
+        root?.querySelector('button')?.focus({ preventScroll: true });
+      }
+    };
+    document.addEventListener('keydown', handleKey);
     document.addEventListener('mousedown', handlePointerDown);
-    return () => document.removeEventListener('mousedown', handlePointerDown);
+    return () => {
+      document.removeEventListener('keydown', handleKey);
+      document.removeEventListener('mousedown', handlePointerDown);
+    };
   }, [isMenuOpen]);
 
   const handleDelete = async () => {
@@ -91,25 +105,30 @@ export const PlaylistActionsMenu: React.FC<PlaylistActionsMenuProps> = ({
         </div>
       )}
 
-      <PlaylistFormModal
-        isOpen={isEditOpen}
-        mode="edit"
-        playlist={playlist}
-        onClose={() => setIsEditOpen(false)}
-        onSuccess={(updated) => {
-          setIsEditOpen(false);
-          onChanged?.(updated);
-        }}
-      />
+      {createPortal(
+        <>
+          <PlaylistFormModal
+            isOpen={isEditOpen}
+            mode="edit"
+            playlist={playlist}
+            onClose={() => setIsEditOpen(false)}
+            onSuccess={(updated) => {
+              setIsEditOpen(false);
+              onChanged?.(updated);
+            }}
+          />
 
-      <ConfirmDeleteModal
-        isOpen={isConfirmOpen}
-        title="Удалить плейлист?"
-        message={`Плейлист «${playlist.name || playlist.title || ''}» будет удалён навсегда. Треки останутся в библиотеке.`}
-        isSubmitting={isDeleting}
-        onClose={() => setIsConfirmOpen(false)}
-        onConfirm={handleDelete}
-      />
+          <ConfirmDeleteModal
+            isOpen={isConfirmOpen}
+            title="Удалить плейлист?"
+            message={`Плейлист «${playlist.name || playlist.title || ''}» будет удалён навсегда. Треки останутся в библиотеке.`}
+            isSubmitting={isDeleting}
+            onClose={() => setIsConfirmOpen(false)}
+            onConfirm={handleDelete}
+          />
+        </>,
+        document.body,
+      )}
     </div>
   );
 };

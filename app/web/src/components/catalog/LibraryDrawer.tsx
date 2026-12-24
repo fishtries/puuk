@@ -1,4 +1,5 @@
-import { TrackCard, useTrackFavorites } from '../common/TrackCard';
+import { TrackCard } from '../common/TrackCard';
+import {useTrackFavorites} from '../common/trackContext';
 import React, { useState, useRef, useEffect } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import {

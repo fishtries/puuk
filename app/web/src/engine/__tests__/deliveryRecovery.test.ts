@@ -21,6 +21,9 @@ let token: string | null = 'synthetic-account-A';
 const values = new Map<string, string>();
 Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: { getItem: (key: string) => key === 'puuk_token' ? token : values.get(key) ?? null, setItem: (key: string, value: string) => { if (key === 'puuk_token') token = value; else values.set(key, value); }, removeItem: (key: string) => { if (key === 'puuk_token') token = null; else values.delete(key); } } });
 class FakeAudio extends EventTarget {
+  playbackRate = 1;
+  defaultPlaybackRate = 1;
+  preservesPitch = true;
   src = ''; currentTime = 0; duration = 1000; paused = true; volume = 1; crossOrigin = ''; preload = ''; error: { code: number; message: string } | null = null;
   loads: Array<{ url: string; cors: string }> = [];
   behaviors: string[] = [];
@@ -28,6 +31,7 @@ class FakeAudio extends EventTarget {
   get currentSrc() { return this.src; }
   removeAttribute() { this.src = ''; this.currentTime = 0; }
   load() {
+    this.playbackRate = this.defaultPlaybackRate;
     if (!this.src) return;
     this.loads.push({ url: this.src, cors: this.crossOrigin });
     const behavior = this.behaviors.shift() ?? 'ready';
@@ -87,6 +91,26 @@ beforeEach(() => {
 afterEach(() => { store.getState().resetUserData(); media.resetAudioTicketCache(); client.setUnauthorizedHandler(null); Object.defineProperty(performance, 'now', { configurable: true, value: realNow }); });
 
 describe('store owns one bounded delivery recovery episode', () => {
+  it('keeps the chosen speed during a stream refresh and resets it for the next track', async () => {
+    await store.getState().playTrack(track(), [track(), track(B)], 'collection');
+    store.getState().setPlaybackRate(1.25);
+    assert.equal(audio.playbackRate, 1.25);
+    assert.equal(audio.preservesPitch, false);
+    assert.equal(tickets.length, 1);
+
+    audio.error = { code: 2, message: 'synthetic' };
+    audio.fire('error');
+    await settle();
+    assert.equal(audio.loads.length, 2);
+    assert.equal(audio.playbackRate, 1.25);
+    assert.equal(store.getState().playbackRate, 1.25);
+    assert.equal(audioEngine.getNormalizationGainDb(), -4);
+
+    await store.getState().nextTrack();
+    assert.equal(store.getState().currentTrack?.id, B);
+    assert.equal(audio.playbackRate, 1);
+    assert.equal(store.getState().playbackRate, 1);
+  });
   it('plays, pauses, seeks, resumes, repeats and advances through the same resolver', async () => {
     await store.getState().playTrack(track(), [track(), track(B)], 'collection');
     assert.equal(store.getState().status, 'playing'); assert.equal(tickets.length, 1);

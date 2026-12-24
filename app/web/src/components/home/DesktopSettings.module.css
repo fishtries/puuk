@@ -1,0 +1,197 @@
+.segments {
+  display: flex;
+  background: #ffffff12;
+  gap: 3px;
+  border-radius: 11px;
+  padding: 3px;
+}
+.segments button {
+  flex: 1;
+  min-height: 32px;
+  padding: 0 12px;
+  border-radius: 9px;
+  font-size: 14px;
+  font-weight: 550;
+  white-space: nowrap;
+}
+.segments button[aria-pressed='true'] {
+  background: #ffffff24;
+}
+.dialog {
+  border-radius: 24px;
+  border: 1px solid #ffffff1a;
+  background: #1c1c1ef5;
+  color: white;
+  max-width: min(92vw, 440px);
+  width: 100%;
+  padding: 0;
+  box-shadow: 0 24px 100px #0009;
+  backdrop-filter: blur(28px);
+}
+.dialog::backdrop {
+  background: #0006;
+}
+.dialog section {
+  padding: 24px;
+}
+.dialog .title {
+  margin-bottom: 22px;
+}
+.dialog h2 {
+  font-size: 25px;
+}
+.dialog .title button {
+  background: #ffffff10;
+}
+.done {
+  width: 100%;
+  margin-top: 26px;
+}
+.keyRow {
+  justify-content: space-between;
+  font-size: 15px;
+  gap: 14px;
+  padding: 5px 0;
+}
+.dialog kbd {
+  padding: 4px 8px;
+  min-width: 28px;
+  white-space: nowrap;
+  font: 500 14px var(--display);
+  text-align: center;
+  border-radius: 7px;
+  background: #ffffff10;
+  box-shadow: 0 2px 0 #ffffff28;
+}
+.swatches {
+  justify-content: space-between;
+}
+.swatches button {
+  border-radius: 50%;
+  width: 36px;
+  height: 36px;
+  color: black;
+  display: grid;
+  place-items: center;
+}
+.swatches button:focus-visible {
+  outline-offset: 2px;
+}
+.dialog h3 {
+  font-size: 16px;
+  font-weight: 550;
+  margin: 22px 0 14px;
+}
+.limit {
+  display: none;
+  margin-top: 12px;
+  font-size: 14px;
+}
+@media (max-width: 939px) {
+  .limit {
+    display: block;
+  }
+}
+.layouts {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+}
+.layouts button {
+  font-size: 14px;
+  color: var(--muted);
+  border-radius: 14px;
+}
+.layouts button[aria-pressed='true'] {
+  color: var(--accent);
+}
+.layouts button > span {
+  display: grid;
+  border-radius: 13px;
+  border: 2px solid transparent;
+  gap: 6px;
+  padding: 10px;
+  height: 90px;
+  margin-bottom: 8px;
+  background: #0b0b0c;
+}
+.layouts button[aria-pressed='true'] > span {
+  border-color: var(--accent);
+}
+.wide {
+  grid-template-columns: repeat(3, 1fr);
+}
+.wide span {
+  grid-column: span 3;
+}
+.split {
+  grid-template: repeat(3, 1fr) / 1fr 1fr;
+}
+.split span {
+  grid-row: span 3;
+}
+.layouts i {
+  background: #363637;
+  border-radius: 4px;
+}
+.layouts span span {
+  background: url('../../../../ios/puuk-ios/assets/your-mix/your-still.jpg') center/100% 100%;
+  border-radius: 5px;
+}
+.dialog {
+  margin: auto;
+  overscroll-behavior: contain;
+}
+.dialog p {
+  font-size: 14px;
+  color: var(--muted);
+  line-height: 1.45;
+}
+.title,
+.keyRow,
+.swatches {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.title button {
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  background: #ffffff10;
+}
+.done {
+  font-weight: 600;
+  font-size: 15px;
+  border-radius: var(--radius-pill);
+  padding: 12px;
+  background: var(--accent);
+  color: #111;
+}
+.speed {
+  display: grid;
+  text-align: center;
+  gap: 18px;
+}
+.speed output {
+  font-size: 36px;
+  font-variant-numeric: tabular-nums;
+}
+.speed input {
+  width: 100%;
+  height: 28px;
+  accent-color: var(--accent);
+}
+.segments button {
+  padding-inline: 6px;
+}
+@media (hover: hover) {
+  .dialog button:hover {
+    filter: brightness(1.08);
+  }
+  .segments button[aria-pressed='false']:hover {
+    background: #ffffff12;
+  }
+}

@@ -1,102 +1,94 @@
-import { useEffect } from 'react';
+import { useEffect, useEffectEvent, useRef } from 'react';
 import { usePlayerStore } from '../store/usePlayerStore';
 
-export function useHotkeys(
-  searchInputRef?: React.RefObject<HTMLInputElement | null>,
-  onOpenSearch?: () => void,
-) {
-  useEffect(() => {
-    const handleKeyDown = (e: KeyboardEvent) => {
-      const {
-        togglePlay, currentTime, duration, seek, nextTrack, previousTrack,
-        volume, setVolume, toggleMute, toggleRightPanel, isFullscreen,
-        setIsFullscreen, isDebugOpen, setIsDebugOpen, isLoginOpen, setIsLoginOpen,
-      } = usePlayerStore.getState();
-      const target = e.target as HTMLElement;
-      const isInput = target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable;
+export function useHotkeys(onOpenSearch: () => void, back: () => void) {
+  const keyboardFocus = useRef(false);
+  const handleKeyDown = useEffectEvent((e: KeyboardEvent) => {
+    if (e.defaultPrevented || e.altKey || e.isComposing) return;
+    const state = usePlayerStore.getState();
+    if (e.key === 'Tab') keyboardFocus.current = true;
+    const target = e.target instanceof HTMLElement ? e.target : document.body;
+    const field = target.closest('input,textarea,select,[contenteditable=true]');
+    // Dialogs, popovers and menus have their own navigation and Escape handlers.
+    if (
+      document.querySelector(
+        'dialog[open], [role="dialog"], [role="alertdialog"], [role="menu"], :popover-open',
+      )
+    )
+      return;
+    if (e.ctrlKey || e.metaKey) {
+      if (e.code === 'KeyK') {
+        e.preventDefault();
+        onOpenSearch();
+      }
+      return;
+    }
+    if (e.key === 'Escape') {
+      if (state.isDebugOpen) state.setIsDebugOpen(false);
+      else if (state.isLoginOpen) state.setIsLoginOpen(false);
+      else if (field && !(field instanceof HTMLInputElement && field.type === 'range')) target.blur();
+      else if (state.isRightPanelOpen) state.setIsRightPanelOpen(false);
+      else if (state.isFullscreen) state.setIsFullscreen(false);
+      else back();
+      return;
+    }
+    if (
+      field &&
+      (!(field instanceof HTMLInputElement) || field.type !== 'range' || e.key.startsWith('Arrow'))
+    )
+      return;
 
-      if (e.key === 'Escape') {
-        if (isDebugOpen) setIsDebugOpen(false);
-        if (isLoginOpen) setIsLoginOpen(false);
-        if (isFullscreen) setIsFullscreen(false);
-        if (isInput) target.blur();
+    switch (e.code) {
+      case 'Space':
+        if (target.closest('button, [role="button"]') && keyboardFocus.current) return;
+        if (!e.repeat) state.togglePlay();
+        break;
+      case 'ArrowLeft':
+        if (e.shiftKey) state.previousTrack();
+        else state.seek(Math.max(0, state.currentTime - 5));
+        break;
+      case 'ArrowRight':
+        if (e.shiftKey) state.nextTrack();
+        else state.seek(Math.min(state.duration, state.currentTime + 5));
+        break;
+      case 'ArrowUp':
+        state.setVolume(state.volume + 0.05);
+        break;
+      case 'ArrowDown':
+        state.setVolume(state.volume - 0.05);
+        break;
+      case 'KeyM':
+        state.toggleMute();
+        break;
+      case 'KeyQ':
+        state.toggleRightPanel('queue');
+        break;
+      case 'KeyL':
+        state.toggleRightPanel('lyrics');
+        break;
+      case 'KeyF':
+        if (state.currentTrack) state.setIsFullscreen(!state.isFullscreen);
+        break;
+      case 'Slash':
+        onOpenSearch();
+        break;
+      case 'Backquote':
+        state.setIsDebugOpen(!state.isDebugOpen);
+        break;
+      default:
         return;
-      }
-
-      if (isInput) return;
-
-      switch (e.key) {
-        case ' ':
-          if (target.closest?.('button, [role="button"]')) return;
-          e.preventDefault();
-          togglePlay();
-          break;
-
-        case 'ArrowLeft':
-          e.preventDefault();
-          if (e.shiftKey) {
-            previousTrack();
-          } else {
-            seek(Math.max(0, currentTime - 5));
-          }
-          break;
-
-        case 'ArrowRight':
-          e.preventDefault();
-          if (e.shiftKey) {
-            nextTrack();
-          } else {
-            seek(Math.min(duration, currentTime + 5));
-          }
-          break;
-
-        case 'ArrowUp':
-          e.preventDefault();
-          setVolume(Math.min(1, volume + 0.05));
-          break;
-
-        case 'ArrowDown':
-          e.preventDefault();
-          setVolume(Math.max(0, volume - 0.05));
-          break;
-
-        case 'm':
-        case 'M':
-          e.preventDefault();
-          toggleMute();
-          break;
-
-        case 'l':
-        case 'L':
-          e.preventDefault();
-          toggleRightPanel('lyrics');
-          break;
-
-        case 'f':
-        case 'F':
-          e.preventDefault();
-          setIsFullscreen(!isFullscreen);
-          break;
-
-        case '/':
-          e.preventDefault();
-          if (onOpenSearch) {
-            onOpenSearch();
-          } else if (searchInputRef?.current) {
-            searchInputRef.current.focus();
-            searchInputRef.current.select();
-          }
-          break;
-
-        case '`':
-        case '~':
-          e.preventDefault();
-          setIsDebugOpen(!isDebugOpen);
-          break;
-      }
+    }
+    e.preventDefault();
+  });
+  useEffect(() => {
+    const pointer = () => {
+      keyboardFocus.current = false;
     };
-
+    window.addEventListener('pointerdown', pointer, true);
     window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [onOpenSearch, searchInputRef]);
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown);
+      window.removeEventListener('pointerdown', pointer, true);
+    };
+  }, []);
 }

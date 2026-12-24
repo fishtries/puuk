@@ -1,4 +1,5 @@
 import { queryClient } from '../api/queryClient';
+import { restoreOrder, shuffledTracks } from './queueOrder';
 import { trackRowKey } from '../utils/trackRowKey';
 import { create } from 'zustand';
 import type { PlayerStoreState, RepeatMode, ActiveView, RightPanelTab, PlaybackStatus } from '../types/player';
@@ -77,6 +78,15 @@ let waveAdvanceInFlight: Promise<void> | null = null;
  */
 let audioLoadGeneration = 0;
 let queueGeneration = 0;
+let collectionRequest = 0;
+
+/** A slow catalog response must never replace a newer playback request. */
+export function reserveCollectionPlayback() {
+  const id = ++collectionRequest;
+  const audio = audioLoadGeneration;
+  const queue = queueGeneration;
+  return () => id === collectionRequest && audio === audioLoadGeneration && queue === queueGeneration;
+}
 
 function currentQueueIndex(queue: Track[], index: number, current: Track | null) {
   if (!current || queue[index]?.id === current.id) return index;
@@ -127,6 +137,7 @@ export const usePlayerStore = create<PlayerStoreState>((set, get) => {
   let source: AudioDelivery | null = null;
   let personalWave = false;
   const waveSearch = new WaveSearch();
+  let originalOrder: string[] = [];
   let openingTrack: Track | undefined;
   let desiredPlaying = false;
   let exhausted = false;
@@ -418,7 +429,7 @@ export const usePlayerStore = create<PlayerStoreState>((set, get) => {
    * same track, and a duplicate skip would double-count it.
    */
   async function goToNextTrack(reportSkip: boolean) {
-    const { queue, currentTrackIndex, isShuffled, isWaveActive, currentTrack, currentTime, duration, playTrack } = get();
+    const { queue, currentTrackIndex, isWaveActive, currentTrack, currentTime, duration, playTrack } = get();
 
     if (reportSkip && currentTrack) {
       const listenMs = Math.round(currentTime * 1000);
@@ -442,21 +453,17 @@ export const usePlayerStore = create<PlayerStoreState>((set, get) => {
 
     if (queue.length === 0) return;
 
-    let nextIndex: number;
-    if (isShuffled) {
-      nextIndex = Math.floor(Math.random() * queue.length);
-    } else {
-      nextIndex = currentTrackIndex + 1;
-      if (nextIndex >= queue.length) {
-        if (get().repeatMode === 'all') {
-          nextIndex = 0;
-        } else {
-          if (get().autoplayAfterQueue && currentTrack && localStorage.getItem('puuk_token')) {
-            set({ isWaveActive: true, wavePlayedIds: queue.map((track) => track.id) });
-            await advanceWaveOnce(currentTrack);
-          }
-          return;
+    // Follow the exact order shown in the queue, including edits made after shuffle.
+    let nextIndex = currentTrackIndex + 1;
+    if (nextIndex >= queue.length) {
+      if (get().repeatMode === 'all') {
+        nextIndex = 0;
+      } else {
+        if (get().autoplayAfterQueue && currentTrack && localStorage.getItem('puuk_token')) {
+          set({ isWaveActive: true, wavePlayedIds: queue.map((track) => track.id) });
+          await advanceWaveOnce(currentTrack);
         }
+        return;
       }
     }
 
@@ -513,6 +520,8 @@ export const usePlayerStore = create<PlayerStoreState>((set, get) => {
     currentTime: 0,
     duration: 0,
     volume: INITIAL_VOLUME,
+    playbackRate: 1,
+    sourceKey: null,
     isMuted: false,
     repeatMode: 'off',
     isShuffled: false,
@@ -542,14 +551,16 @@ export const usePlayerStore = create<PlayerStoreState>((set, get) => {
     isLyricsLoading: false,
     rawLyricsText: '',
 
-    playTrack: async (track: Track, newQueue?: Track[], source?: 'collection' | 'search' | 'wave', atIndex?: number) => {
+    playTrack: async (track, newQueue, source, atIndex, sourceKey) => {
       if (!captureApiSession().token) { set({ isLoginOpen: true }); return; }
       if (source !== 'wave' && (newQueue || source)) {
+        originalOrder = [];
         personalWave = false;
         waveSearch.reset();
         invalidateWaveRequests();
         set({
           isWaveActive: source === 'search',
+          isShuffled: false,
           isWaveLoading: false,
           autoplayAfterQueue: source === 'collection' || source === 'search',
           wavePlayedIds: source === 'search' ? [track.id] : [],
@@ -569,6 +580,7 @@ export const usePlayerStore = create<PlayerStoreState>((set, get) => {
       desiredPlaying = true;
       exhausted = false;
 
+      if (state.playbackRate !== 1) audioEngine.setPlaybackRate(1);
       // A manual jump inside an active wave counts as "already heard".
       const nextPlayedIds = state.isWaveActive
         ? trimPlayedIds([...state.wavePlayedIds, track.id])
@@ -576,6 +588,9 @@ export const usePlayerStore = create<PlayerStoreState>((set, get) => {
 
       set({
         currentTrack: track,
+        playbackRate: 1,
+        sourceKey: source === 'wave' ? (personalWave ? 'wave' : null)
+          : newQueue || source ? sourceKey ?? null : state.sourceKey,
         currentTrackIndex: index >= 0 ? index : 0,
         queue: updatedQueue,
         wavePlayedIds: nextPlayedIds,
@@ -628,6 +643,13 @@ export const usePlayerStore = create<PlayerStoreState>((set, get) => {
       if (episode || !source || !isAudioDeliveryUsable(source)) {
         void runAudio(get().currentTrack!, position, Boolean(source));
       } else audioEngine.seek(position);
+    },
+
+    setPlaybackRate: (rate) => {
+      if (!get().currentTrack || !Number.isFinite(rate)) return;
+      const playbackRate = Math.min(1.5, Math.max(0.75, rate));
+      audioEngine.setPlaybackRate(playbackRate);
+      set({ playbackRate });
     },
 
     setVolume: (volume: number) => {
@@ -713,7 +735,15 @@ export const usePlayerStore = create<PlayerStoreState>((set, get) => {
     },
 
     toggleShuffle: () => {
-      set((state) => ({ isShuffled: !state.isShuffled }));
+      const { queue, currentTrackIndex, isShuffled } = get();
+      const start = currentTrackIndex + 1;
+      const remaining = queue.slice(start);
+      if (!isShuffled && remaining.length < 2) return;
+      const order = isShuffled
+        ? restoreOrder(remaining, originalOrder)
+        : [...remaining.filter(t => t.queuedNext), ...shuffledTracks(remaining.filter(t => !t.queuedNext))];
+      originalOrder = isShuffled ? [] : remaining.map(trackRowKey);
+      set({ queue: [...queue.slice(0, start), ...order], isShuffled: !isShuffled });
     },
 
     toggleWave: async (): Promise<boolean> => {
@@ -721,7 +751,7 @@ export const usePlayerStore = create<PlayerStoreState>((set, get) => {
       invalidateWaveRequests();
       personalWave = false;
       waveSearch.reset();
-      set({ isWaveActive: false, isWaveLoading: false, autoplayAfterQueue: false });
+      set({ isWaveActive: false, isWaveLoading: false, autoplayAfterQueue: false, sourceKey: null });
       return false;
     },
 
@@ -750,7 +780,11 @@ export const usePlayerStore = create<PlayerStoreState>((set, get) => {
       }
       personalWave = true;
       openingTrack = fresh[0];
-      set({ wavePlayedIds: trimPlayedIds([...wavePlayedIds, ...(currentTrack ? [currentTrack.id] : [])]) });
+      originalOrder = [];
+      set({
+        isShuffled: false,
+        wavePlayedIds: trimPlayedIds([...wavePlayedIds, ...(currentTrack ? [currentTrack.id] : [])]),
+      });
       await get().playTrack(fresh[0], fresh, 'wave');
       return true;
     },
@@ -768,6 +802,14 @@ export const usePlayerStore = create<PlayerStoreState>((set, get) => {
       set((state) => ({
         queue: [...state.queue, track],
       }));
+    },
+
+    moveQueueTrack: (from, to) => {
+      const { queue, currentTrackIndex } = get();
+      if (![from, to].every(i => Number.isInteger(i) && i > currentTrackIndex && i < queue.length) || from === to) return;
+      const next = [...queue];
+      next.splice(to, 0, ...next.splice(from, 1));
+      set({ queue: next });
     },
 
     removeFromQueue: (index: number) => {
@@ -817,7 +859,11 @@ export const usePlayerStore = create<PlayerStoreState>((set, get) => {
       waveSearch.reset();
       personalWave = false;
       invalidateWaveRequests();
-      set({ queue: [], currentTrackIndex: -1, isWaveActive: false, isWaveLoading: false, autoplayAfterQueue: false });
+      originalOrder = [];
+      set({
+        queue: [], currentTrackIndex: -1, sourceKey: null, isShuffled: false,
+        isWaveActive: false, isWaveLoading: false, autoplayAfterQueue: false,
+      });
     },
 
     setActiveView: (activeView: ActiveView) => {
@@ -996,6 +1042,7 @@ export const usePlayerStore = create<PlayerStoreState>((set, get) => {
       waveSearch.reset();
       personalWave = false;
       pendingLikes.clear();
+      originalOrder = [];
       ++audioLoadGeneration;
       invalidateWaveRequests();
       desiredPlaying = false;
@@ -1006,7 +1053,9 @@ export const usePlayerStore = create<PlayerStoreState>((set, get) => {
         navigator.mediaSession.playbackState = 'none';
         for (const action of ['play', 'pause', 'nexttrack', 'previoustrack', 'seekto'] as const) navigator.mediaSession.setActionHandler(action, null);
       }
-      set({ currentTrack: null, currentTrackIndex: -1, likesById: {}, queue: [], history: [], recentlyPlayed: [], isHistoryLoading: false, isLyricsLoading: false, lyrics: [], rawLyricsText: '', currentTime: 0, duration: 0, status: 'idle', isWaveActive: false, isWaveLoading: false, wavePlayedIds: [], autoplayAfterQueue: false, isTrackInfoOpen: false });
+      if (get().playbackRate !== 1) audioEngine.setPlaybackRate(1);
+      set({ currentTrack: null, currentTrackIndex: -1, likesById: {}, queue: [], history: [], recentlyPlayed: [], isHistoryLoading: false, isLyricsLoading: false, lyrics: [], rawLyricsText: '', currentTime: 0, duration: 0, status: 'idle', isWaveActive: false, isWaveLoading: false, wavePlayedIds: [], autoplayAfterQueue: false, isTrackInfoOpen: false,
+        sourceKey: null, playbackRate: 1, isShuffled: false, isFullscreen: false, isRightPanelOpen: false, activeView: 'home' });
     },
 
     updateTrackInStore: (trackId: string, updatedTrack: Partial<Track>) => {

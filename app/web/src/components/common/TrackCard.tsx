@@ -1,40 +1,54 @@
-import React, { createContext, useContext, useMemo, useRef, useState } from 'react';
-import { Heart, ListMusic, ListStart, MoreHorizontal, Music2 } from 'lucide-react';
+import React, { useContext, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import {
+  Disc3,
+  Heart,
+  ListMusic,
+  ListStart,
+  MoreHorizontal,
+  Music,
+  Music2,
+  Pause,
+  Play,
+  Replace,
+  Tag,
+  User,
+} from 'lucide-react';
 import { useQuery } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import { fetchFavorites, getCoverUrl } from '../../api/tracks';
 import type { Track } from '../../types/track';
+import { SHARE_LINKS_ENABLED, entityShareId } from '../../utils/shareLinks';
+import { useShareNavigationStore } from '../../store/useShareNavigationStore';
 import { usePlayerStore } from '../../store/usePlayerStore';
 import { useTagEditorStore } from '../../store/useTagEditorStore';
 import { AuthorizedImage } from './AuthorizedImage';
 import styles from './TrackCard.module.css';
 
-const CardContext = createContext<{ favorites?: Set<string>; addToPlaylist?: (track: Track) => void }>({});
+import { CardContext, type TrackNavigation } from './trackContext';
 export function TrackCardProvider({
   userId,
   addToPlaylist,
+  onArtist,
+  onAlbum,
   children,
-}: {
+}: TrackNavigation & {
   userId: number | string;
   addToPlaylist: (track: Track) => void;
   children: React.ReactNode;
 }) {
   const { data } = useQuery({ queryKey: ['favorites', userId], queryFn: fetchFavorites, staleTime: 30000 });
   const value = useMemo(
-    () => ({ favorites: data && new Set(data.map((track) => track.id)), addToPlaylist }),
-    [data, addToPlaylist],
+    () => ({ favorites: data && new Set(data.map((track) => track.id)), addToPlaylist, onArtist, onAlbum }),
+    [data, addToPlaylist, onArtist, onAlbum],
   );
   return <CardContext.Provider value={value}>{children}</CardContext.Provider>;
-}
-
-export function useTrackFavorites() {
-  return useContext(CardContext).favorites;
 }
 
 export interface TrackAction {
   label: string;
   run: () => void;
   disabled?: boolean;
+  icon?: React.ReactNode;
 }
 interface Props {
   track: Track;
@@ -56,7 +70,7 @@ export function TrackCard({
   showDuration,
   swipe = true,
 }: Props) {
-  const { favorites, addToPlaylist } = useContext(CardContext);
+  const { favorites, addToPlaylist, onArtist, onAlbum } = useContext(CardContext);
   const current = usePlayerStore(
     (s) =>
       selected ??
@@ -74,6 +88,7 @@ export function TrackCard({
       false,
   );
   const menu = useRef<HTMLDivElement>(null);
+  const [anchor, setAnchor] = useState<{ x?: number; y?: number } | null>(null);
   const more = useRef<HTMLButtonElement>(null);
   const pointer = useRef<{ id: number; x: number; y: number; dragged: boolean } | null>(null);
   const suppressClick = useRef(false);
@@ -107,31 +122,67 @@ export function TrackCard({
       : []),
     { label: 'Играть следующим', caption: 'Далее', run: next, icon: <ListStart size={19} /> },
   ];
+  const shareId = anchor && SHARE_LINKS_ENABLED ? entityShareId('track', track) : null;
   const menuActions: TrackAction[] = [
-    ...quick.slice(1).reverse(),
-    { label: 'Редактировать теги ID3', run: () => useTagEditorStore.getState().openTagEditor(track) },
-    { label: 'Заменить трек', run: () => useTagEditorStore.getState().openTagEditor(track, 'replace') },
+    ...quick.slice().reverse(),
+    ...(shareId
+      ? [
+          {
+            label: 'Открыть трек',
+            icon: <Music size={18} />,
+            run: () => useShareNavigationStore.getState().navigateToTarget({ type: 'track', id: shareId }),
+          },
+        ]
+      : []),
+    ...(onArtist && track.artist
+      ? [{ label: 'Перейти к исполнителю', icon: <User size={18} />, run: () => onArtist(track) }]
+      : []),
+    ...(onAlbum && (track.album_id || track.album_share_id)
+      ? [{ label: 'Перейти к альбому', icon: <Disc3 size={18} />, run: () => onAlbum(track) }]
+      : []),
+    {
+      label: 'Редактировать теги ID3',
+      icon: <Tag size={18} />,
+      run: () => useTagEditorStore.getState().openTagEditor(track),
+    },
+    {
+      label: 'Заменить трек',
+      icon: <Replace size={18} />,
+      run: () => useTagEditorStore.getState().openTagEditor(track, 'replace'),
+    },
     ...extraActions,
   ];
   const full = quick.length * actionWidth;
   const cover = number == null ? getCoverUrl(track) : '';
-  const positionMenu = () => {
+  useLayoutEffect(() => {
+    if (!anchor) return;
     const el = menu.current;
     const rect = more.current?.getBoundingClientRect();
     if (!el || !rect) return;
-    if (el.matches(':popover-open')) {
-      el.hidePopover();
-      return;
-    }
     el.showPopover();
+    const below = anchor.y ?? rect.bottom + 4;
+    const above = (anchor.y ?? rect.top - 4) - el.offsetHeight;
     el.style.left =
-      Math.max(4, Math.min(innerWidth - el.offsetWidth - 4, rect.right - el.offsetWidth)) + 'px';
+      Math.max(8, Math.min(innerWidth - el.offsetWidth - 8, anchor.x ?? rect.right - el.offsetWidth)) + 'px';
     el.style.top =
-      (rect.bottom + el.offsetHeight + 4 < innerHeight
-        ? rect.bottom
-        : Math.max(4, rect.top - el.offsetHeight)) + 'px';
+      Math.max(
+        8,
+        Math.min(
+          innerHeight - el.offsetHeight - 8,
+          below + el.offsetHeight < innerHeight - 8 || above < 8 ? below : above,
+        ),
+      ) + 'px';
     el.querySelector('button')?.focus({ preventScroll: true });
-  };
+    const dismiss = (e: Event) => {
+      if (!el.contains(e.target as Node)) setAnchor(null);
+    };
+    document.addEventListener('scroll', dismiss, true);
+    window.addEventListener('resize', dismiss);
+    return () => {
+      document.removeEventListener('scroll', dismiss, true);
+      window.removeEventListener('resize', dismiss);
+    };
+  }, [anchor]);
   const play = () => {
     if (offset) setOffset(0);
     else if (current) usePlayerStore.getState().togglePlay();
@@ -161,9 +212,22 @@ export function TrackCard({
       )}
       <div
         className={styles.row}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          setAnchor({ x: e.clientX, y: e.clientY });
+        }}
+        onKeyDown={(e) => {
+          if (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) {
+            e.preventDefault();
+            setAnchor({});
+          }
+        }}
         data-current={current}
         data-playing={playing}
-        style={{ transform: offset || dragOffset ? `translateX(-${dragOffset ?? offset}px)` : undefined }}
+        style={{
+          touchAction: swipe ? 'pan-y' : 'auto',
+          transform: offset || dragOffset ? `translateX(-${dragOffset ?? offset}px)` : undefined,
+        }}
         onPointerDown={(e) => {
           suppressClick.current = false;
           if (!swipe || e.pointerType === 'mouse' || !e.isPrimary) return;
@@ -192,9 +256,7 @@ export function TrackCard({
           const g = pointer.current;
           if (g?.dragged && g.id === e.pointerId) {
             const distance = offset + g.x - e.clientX;
-            setOffset(
-              distance < actionWidth * 0.45 ? 0 : distance < actionWidth * 1.65 ? actionWidth : full,
-            );
+            setOffset(distance < actionWidth * 0.45 ? 0 : distance < actionWidth * 1.65 ? actionWidth : full);
             suppressClick.current = true;
           }
           pointer.current = null;
@@ -219,6 +281,9 @@ export function TrackCard({
                 {cover && <AuthorizedImage src={cover} alt="" draggable={false} loading="lazy" />}
               </>
             )}
+            <span className={styles.playOverlay} aria-hidden>
+              {playing ? <Pause size={19} fill="currentColor" /> : <Play size={19} fill="currentColor" />}
+            </span>
           </span>
           <span className={styles.copy}>
             <span className={styles.title} title={track.title}>
@@ -249,34 +314,68 @@ export function TrackCard({
           className={styles.icon}
           ref={more}
           aria-label={`Действия · ${track.title}`}
-          onClick={positionMenu}
+          aria-haspopup="menu"
+          aria-expanded={!!anchor}
+          onClick={() => setAnchor(anchor ? null : {})}
         >
           <MoreHorizontal size={20} />
         </button>
       </div>
-      <div
-        ref={menu}
-        popover="auto"
-        className={styles.menu}
-        onKeyDown={(e) => {
-          if (e.key === 'Escape') more.current?.focus();
-        }}
-      >
-        {menuActions.map((action) => (
-          <button
-            type="button"
-            key={action.label}
-            disabled={action.disabled}
-            onClick={() => {
-              menu.current?.hidePopover();
-              more.current?.focus();
-              action.run();
-            }}
-          >
-            {action.label}
-          </button>
-        ))}
-      </div>
+      {anchor && (
+        <div
+          ref={menu}
+          popover="auto"
+          role="menu"
+          aria-label={track.title}
+          onToggle={(e) => {
+            if (e.newState === 'closed') setAnchor(null);
+          }}
+          className={styles.menu}
+          onKeyDown={(e) => {
+            if (e.key === 'Escape' || e.key === 'Tab') {
+              e.preventDefault();
+              setAnchor(null);
+              more.current?.focus({ preventScroll: true });
+              return;
+            }
+            const buttons = Array.from(e.currentTarget.querySelectorAll<HTMLButtonElement>('button:enabled'));
+            const index = buttons.indexOf(document.activeElement as HTMLButtonElement);
+            const target = (
+              {
+                ArrowDown: (index + 1) % buttons.length,
+                ArrowUp: (index + buttons.length - 1) % buttons.length,
+                Home: 0,
+                End: buttons.length - 1,
+              } as Record<string, number>
+            )[e.key];
+            if (target != null) {
+              e.preventDefault();
+              buttons[target].focus();
+            }
+          }}
+        >
+          <div className={styles.summary}>
+            <b>{track.title}</b>
+            <span>{track.artist}</span>
+          </div>
+          {menuActions.map((action) => (
+            <button
+              type="button"
+              role="menuitem"
+              key={action.label}
+              disabled={action.disabled}
+              onClick={() => {
+                setAnchor(null);
+                more.current?.focus({ preventScroll: true });
+                action.run();
+              }}
+            >
+              {action.icon}
+              {action.label}
+            </button>
+          ))}
+        </div>
+      )}
     </div>
   );
 }

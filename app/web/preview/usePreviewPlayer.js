@@ -11,7 +11,7 @@ export function randomOrder(ids) {
   return result;
 }
 
-export function usePreviewPlayer() {
+export function usePreviewPlayer(sourceFor = sketch) {
   const player = useRef(null);
   const connect = useCallback((node) => {
     player.current = node;
@@ -61,7 +61,7 @@ export function usePreviewPlayer() {
     if (loaded.current === target) return;
     const initial = loaded.current === null;
     if (player.current.src) URL.revokeObjectURL(player.current.src);
-    player.current.src = sketch(target);
+    player.current.src = sourceFor(target);
     loaded.current = target;
     player.current.preservesPitch = false;
     player.current.playbackRate = initial ? speed : 1;
@@ -164,6 +164,7 @@ export function usePreviewPlayer() {
   }
   return {
     connect,
+    audioRef: player,
     source,
     queue,
     id,

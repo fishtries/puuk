@@ -1,39 +1,59 @@
-import { TrackCard } from '../components/common/TrackCard';
-import React, { useEffect, useRef } from 'react';
-import type { Album, Track } from '../types/track';
+import type { Album, Artist, Track } from '../types/track';
 import type { ArtistSummaryDTO } from '../api/share';
-import { AuthorizedImage } from '../components/common/AuthorizedImage';
+import { getCoverUrl } from '../api/tracks';
 import { useShareNavigationStore } from '../store/useShareNavigationStore';
-import { usePlayerStore } from '../store/usePlayerStore';
-import { entityShareId } from '../utils/shareLinks';
+import { SHARE_LINKS_ENABLED, entityShareId } from '../utils/shareLinks';
+import { CatalogGrid } from '../components/catalog/Browse';
+import { albumItem, type CatalogItem } from '../components/catalog/catalogItems';
+import { CollectionDetail } from '../components/collection/CollectionDetail';
+import styles from '../components/collection/CollectionDetail.module.css';
 import { ShareButton } from './TrackDetail';
-import styles from './ShareDetail.module.css';
 
-export function ArtistDetail({ artist, tracks, albums }: { artist: ArtistSummaryDTO; tracks: Track[]; albums: Album[] }) {
-  const heading = useRef<HTMLHeadingElement>(null);
-  const navigate = useShareNavigationStore(state => state.navigateToTarget);
-  useEffect(() => { heading.current?.focus(); }, [artist.id]);
-  const artwork = artist.artwork_url || artist.artwork || artist.coverArt;
-  return <article>
-    <div className={styles.card}>
-      {artwork && <AuthorizedImage src={artwork} alt="" className={styles.cover} />}
-      <div className={styles.meta}>
-        <h1 ref={heading} tabIndex={-1} className={styles.title}>{artist.name}</h1>
-        <div className={styles.actions}><ShareButton type="artist" entity={artist} />
-          {tracks.length > 0 && <button type="button" className={`${styles.button} ${styles.primary}`} onClick={() => void usePlayerStore.getState().playTrack(tracks[0], tracks, 'collection')}>Слушать</button>}
-        </div>
-      </div>
-    </div>
-    <h2>Популярные треки</h2>
-    {!tracks.length && <p className={styles.subtitle}>Пока нет треков</p>}
-    <ul className={`${styles.list} ${styles.tracks}`}>{tracks.map(track => <li key={track.id}>
-      <TrackCard track={track} onPlay={() => void usePlayerStore.getState().playTrack(track, tracks, 'collection')}
-        extraActions={[{ label: 'Открыть трек', run: () => navigate({ type: 'track', id: track.share_id ?? track.id }) }]} />
-    </li>)}</ul>
-    <h2>Альбомы</h2>
-    <ul className={styles.list}>{albums.map(album => {
-      const id = entityShareId('album', album);
-      return <li key={id ?? album.id}><button type="button" className={styles.link} disabled={!id} onClick={() => id && navigate({ type: 'album', id })}>{album.title}</button></li>;
-    })}</ul>
-  </article>;
+function openSharedAlbum(item: CatalogItem) {
+  if (item.kind !== 'album') return;
+  const id = entityShareId('album', item.album);
+  if (id) useShareNavigationStore.getState().navigateToTarget({ type: 'album', id });
+}
+
+interface ArtistDetailProps {
+  artist: ArtistSummaryDTO | Artist;
+  tracks: Track[];
+  albums: Album[];
+  open?: (item: CatalogItem) => void;
+  coverUrl?: string;
+}
+
+export function ArtistDetail({
+  artist,
+  tracks,
+  albums,
+  coverUrl,
+  open = openSharedAlbum,
+}: ArtistDetailProps) {
+  const artwork =
+    artist.artwork_url ||
+    ('artwork' in artist && artist.artwork) ||
+    coverUrl ||
+    getCoverUrl(artist.coverArt) ||
+    getCoverUrl(tracks[0]);
+  return (
+    <CollectionDetail
+      sourceKey={'artist-' + (artist.share_id || artist.id || artist.name)}
+      name={artist.name}
+      tracks={tracks}
+      subtitle="Популярные треки"
+      coverUrl={artwork}
+      emptyLabel="Пока нет треков"
+      headerActions={
+        SHARE_LINKS_ENABLED && <ShareButton type="artist" entity={artist} className={styles.aux} />
+      }
+    >
+      {albums.length > 0 && (
+        <section className={styles.albums}>
+          <h2>Альбомы</h2>
+          <CatalogGrid items={albums.map(albumItem)} open={open} />
+        </section>
+      )}
+    </CollectionDetail>
+  );
 }

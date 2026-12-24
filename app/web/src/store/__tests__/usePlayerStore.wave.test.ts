@@ -153,7 +153,7 @@ let blobCounter = 0;
 (globalThis.URL as unknown as { createObjectURL: () => string }).createObjectURL = () => `blob:mock-${++blobCounter}`;
 (globalThis.URL as unknown as { revokeObjectURL: () => void }).revokeObjectURL = () => {};
 
-const { usePlayerStore } = await import('../usePlayerStore.ts');
+const { usePlayerStore, reserveCollectionPlayback } = await import('../usePlayerStore.ts');
 const { resetAudioTicketCache } = await import('../../api/media.ts');
 
 async function settleAsyncChains(times = 6): Promise<void> {
@@ -528,5 +528,82 @@ describe('track card queue actions', () => {
     assert.ok(networkCalls.some(call => call.url.endsWith('/favorite/like') && call.method === 'DELETE'));
     assert.equal(usePlayerStore.getState().likesById[likedTrack.id], false);
     assert.equal(usePlayerStore.getState().currentTrack, null);
+  });
+});
+
+describe('Desktop playback controls', () => {
+  const a = track('00000000-0000-4000-a000-000000000101');
+  const b = track('00000000-0000-4000-a000-000000000102');
+  const c = track('00000000-0000-4000-a000-000000000103');
+  const player = usePlayerStore.getState;
+
+  it('keeps the active collection on next but resets speed for each track', async () => {
+    await player().playTrack(a, [a, b], 'collection', 0, 'album-4');
+    player().pause();
+    player().setPlaybackRate(2);
+    assert.equal(player().playbackRate, 1.5);
+    player().setPlaybackRate(0);
+    assert.equal(player().playbackRate, 0.75);
+    player().setPlaybackRate(Number.NaN);
+    assert.equal(player().playbackRate, 0.75);
+    player().resume();
+    assert.equal(player().playbackRate, 0.75);
+    await player().nextTrack();
+    assert.equal(player().currentTrack?.id, b.id);
+    assert.equal(player().playbackRate, 1);
+    assert.equal(player().sourceKey, 'album-4');
+    await player().playTrack(c, [c], 'collection');
+    assert.equal(player().sourceKey, null);
+  });
+
+  it('moves only upcoming occurrences, including multiple copies of a single song', () => {
+    const other = { ...a, playlist_entry_id: 52 };
+    const queue = [a, b, c, other];
+    usePlayerStore.setState({ queue, currentTrackIndex: 1, currentTrack: b });
+    player().moveQueueTrack(2, 0);
+    player().moveQueueTrack(1, 2);
+    player().moveQueueTrack(3, 4);
+    player().moveQueueTrack(-1, 3);
+    assert.equal(player().queue, queue);
+    player().moveQueueTrack(3, 2);
+    assert.deepEqual(player().queue, [a, b, other, c]);
+    assert.equal(player().currentTrackIndex, 1);
+    assert.equal(player().currentTrack, b);
+  });
+
+  it('plays the visible shuffled order without repetition and restores unplayed songs', async () => {
+    await player().playTrack(a, [a,b,c], 'collection', 0, 'album-7');
+    player().toggleShuffle();
+    assert.deepEqual(player().queue, [a,c,b]);
+    await player().nextTrack();
+    assert.equal(player().currentTrack?.id, c.id);
+    player().toggleShuffle();
+    assert.deepEqual(player().queue, [a,c,b]);
+    assert.equal(player().isShuffled, false);
+  });
+
+  it('restoring shuffle respects later removals and play-next requests', () => {
+    usePlayerStore.setState({ queue: [a,b,c], currentTrackIndex: 0, currentTrack: a });
+    player().toggleShuffle();
+    player().removeFromQueue(1);
+    player().enqueueNext(a);
+    player().toggleShuffle();
+    assert.deepEqual(player().queue, [a,{...a,queuedNext:true},b]);
+  });
+
+  it('ignores late responses after switching collections, clearing or signing out', async () => {
+    const first = reserveCollectionPlayback();
+    const second = reserveCollectionPlayback();
+    assert.equal(first(), false);
+    assert.equal(second(), true);
+    await player().playTrack(a, [a], 'collection', 0, 'favorites');
+    assert.equal(second(), false);
+    const beforeClear = reserveCollectionPlayback();
+    player().clearQueue();
+    assert.equal(beforeClear(), false);
+    assert.equal(player().sourceKey, null);
+    const beforeLogout = reserveCollectionPlayback();
+    player().resetUserData();
+    assert.equal(beforeLogout(), false);
   });
 });

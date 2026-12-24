@@ -1,88 +1,134 @@
 .panel {
-  width: var(--right-panel-width);
-  height: calc(100vh - var(--player-bar-height));
-  background-color: var(--bg-surface);
-  border-left: 1px solid var(--border-subtle);
   display: flex;
   flex-direction: column;
-  flex-shrink: 0;
-  z-index: 10;
-  overflow: hidden;
+  flex: none;
+  width: min(100%, clamp(370px, 28vw, 436px));
+  padding: 24px 20px 16px;
+  background: #141415;
+  border-left: 1px solid #ffffff0e;
+  z-index: 2;
+  container-type: inline-size;
 }
-
-.header {
-  height: var(--header-height);
+.heading,
+.tabs,
+.song {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  padding: 0 16px;
-  border-bottom: 1px solid var(--border-subtle);
-  flex-shrink: 0;
 }
-
-.tabsRow {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  background-color: var(--bg-surface-elevated);
-  padding: 3px;
-  border-radius: var(--radius-pill);
-  border: 1px solid var(--border-subtle);
+.heading {
+  gap: 16px;
 }
-
-.tabBtn {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 5px 12px;
-  border-radius: var(--radius-pill);
-  font-size: 12px;
-  font-weight: 500;
-  color: var(--text-muted);
-  transition: color var(--duration-quick) var(--ease-out),
-              background-color var(--duration-quick) var(--ease-out);
-}
-
-.tabBtn:hover:not(:disabled) {
-  color: var(--text-primary);
-}
-
-.tabBtn:disabled {
-  opacity: 0.35;
-  cursor: not-allowed;
-  pointer-events: none;
-}
-
-.activeTab {
-  background-color: var(--accent-color) !important;
-  color: #ffffff !important;
-  font-weight: 600;
-}
-
-.closeBtn {
-  width: 32px;
-  height: 32px;
-  border-radius: var(--radius-pill);
-  color: var(--text-muted);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  transition: color var(--duration-quick) var(--ease-out),
-              background-color var(--duration-quick) var(--ease-out);
-}
-
-.headerActions {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-}
-
-.closeBtn:hover {
-  color: var(--text-primary);
-  background-color: rgba(255, 255, 255, 0.08);
-}
-
-.content {
+.tabs {
   flex: 1;
+  border-radius: 12px;
+  background: #ffffff0f;
+  padding: 3px;
+}
+.tabs button {
+  flex: 1;
+  min-height: 32px;
+  padding: 0 12px;
+  border-radius: 9px;
+  font-size: 14px;
+  font-weight: 550;
+}
+.tabs button[aria-pressed='true'] {
+  background: #ffffff24;
+}
+.close {
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  background: #ffffff0d;
+}
+.close:hover,
+.tabs button[aria-pressed='false']:enabled:hover,
+.song:hover {
+  background-color: #ffffff15;
+}
+.song {
+  margin-top: 24px;
+  padding: 10px;
+  text-align: left;
+  border-radius: 14px;
+  background: #ffffff0a;
+  gap: 12px;
+}
+.cover {
+  display: grid;
+  place-items: center;
+  position: relative;
+  width: 50px;
+  aspect-ratio: 1;
+  border-radius: 9px;
+  background: var(--surface);
+  flex: none;
+  color: var(--muted);
+}
+.cover img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  border-radius: inherit;
+}
+.copy {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+}
+.copy small,
+.copy b {
+  white-space: nowrap;
+  text-overflow: ellipsis;
   overflow: hidden;
+}
+.copy small {
+  font-size: 14px;
+  color: var(--muted);
+}
+.copy b {
+  font-weight: 550;
+}
+.plain {
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+  margin-top: 18px;
+  padding-inline: 5px;
+  font: 700 clamp(21px, 6.6cqw, 34px)/1.5 var(--display);
+}
+[data-full='false'][data-controls='pills'] .panel {
+  margin-bottom: calc(-1 * var(--bar));
+  padding-bottom: calc(16px + var(--bar));
+}
+[data-full='true'] .panel {
+  background: none;
+  border: 0;
+  width: min(46vw, 740px);
+  padding: clamp(35px, 10dvh, 120px) clamp(30px, 6vw, 108px) 5dvh 12px;
+  --muted: #fffc;
+}
+[data-full='true'] :is(.tabs, .close) {
+  background: #ffffff17;
+}
+@media (max-width: 978px) {
+  [data-full='false'] .panel {
+    position: absolute;
+    inset: 0 0 0 auto;
+    box-shadow: -10px 0 75px #0007;
+  }
+}
+@media (max-width: 720px) {
+  [data-full='true'] .panel {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    padding: 20px;
+    background: #0006;
+  }
 }

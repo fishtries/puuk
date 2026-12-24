@@ -2,12 +2,12 @@ import React, { memo, useEffect, useRef } from 'react';
 import { createRenderer } from '../../ios/puuk-ios/features/catalog/aurora/renderer';
 
 // Same slots as the iOS catalog. The catalog itself depends on React Native.
-const slots = { Электроника: 1, 'Хип-хоп': 2, Поп: 3, Эмбиент: 5, Рок: 6 };
+const slots = { Электроника: 1, 'Хип-хоп': 2, Поп: 3, Латино: 4, Эмбиент: 5, Рок: 6 };
 
-export const Aurora = memo(function Aurora({ name, playing, loading }) {
+export const Aurora = memo(function Aurora({ name, slot, playing, loading, pattern }) {
   const canvas = useRef(null);
   const controls = useRef(null);
-  const index = slots[name] ?? 0;
+  const index = slot ?? slots[name] ?? 0;
   useEffect(() => {
     controls.current = { index, playing, loading: loading || controls.current?.loading };
   }, [index, playing, loading]);
@@ -54,7 +54,7 @@ export const Aurora = memo(function Aurora({ name, playing, loading }) {
       if (!visible || document.hidden || preference.matches) return;
       if (!draw) {
         try {
-          draw = createRenderer(gl, controls.current.index);
+          draw = createRenderer(gl, controls.current.index, pattern);
         } catch (error) {
           fail(error);
           return;
@@ -91,7 +91,7 @@ export const Aurora = memo(function Aurora({ name, playing, loading }) {
       if (!surface.isConnected) gl.getExtension('WEBGL_lose_context')?.loseContext();
       surface.removeAttribute('data-ready');
     };
-  }, []);
+  }, [pattern]);
   return (
     <canvas
       ref={canvas}

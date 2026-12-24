@@ -9,15 +9,13 @@ export interface AppleLyricsStreamProps {
   variant?: 'fullscreen' | 'peek';
 }
 
-export const AppleLyricsStream: React.FC<AppleLyricsStreamProps> = ({
-  variant = 'fullscreen',
-}) => {
+export const AppleLyricsStream: React.FC<AppleLyricsStreamProps> = ({ variant = 'fullscreen' }) => {
   const { lyrics, activeIndex, isLyricsLoading, seek } = useLyrics();
   const currentTrack = usePlayerStore((state) => state.currentTrack);
   const fetchLyrics = usePlayerStore((state) => state.fetchLyrics);
 
   const containerRef = useRef<HTMLDivElement | null>(null);
-  const isInitialMountRef = useRef(true);
+  const [isInitial, setInitial] = useState(true);
   const [isManualScrolling, setIsManualScrolling] = useState(false);
   const userInteractionTimeoutRef = useRef<number | null>(null);
   const touchStartYRef = useRef<number | null>(null);
@@ -25,16 +23,13 @@ export const AppleLyricsStream: React.FC<AppleLyricsStreamProps> = ({
   const [baseTargetY, setBaseTargetY] = useState(0);
   const [userScrollOffset, setUserScrollOffset] = useState(0);
 
-  // Reset initial flag on track switch so new lyrics snap cleanly to start
+  // A new stream is mounted per track. Allow the active line to settle
+  // before starting spring transitions, even on a delayed lyrics response.
   useEffect(() => {
-    if (userInteractionTimeoutRef.current) {
-      window.clearTimeout(userInteractionTimeoutRef.current);
-    }
-    setIsManualScrolling(false);
-    isInitialMountRef.current = true;
-    setUserScrollOffset(0);
-    setBaseTargetY(0);
-  }, [currentTrack?.id]);
+    if (!lyrics.length) return;
+    const timer = window.setTimeout(() => setInitial(false), 250);
+    return () => window.clearTimeout(timer);
+  }, [lyrics]);
 
   // Clean up timer on unmount
   useEffect(() => {
@@ -68,21 +63,12 @@ export const AppleLyricsStream: React.FC<AppleLyricsStreamProps> = ({
 
       const containerHeight = container.clientHeight || (variant === 'peek' ? 500 : 580);
       const focalY =
-        variant === 'peek'
-          ? Math.max(100, containerHeight * 0.36)
-          : Math.max(160, containerHeight * 0.40);
+        variant === 'peek' ? Math.max(100, containerHeight * 0.36) : Math.max(160, containerHeight * 0.4);
       const lineTop = activeEl.offsetTop;
       const lineHeight = activeEl.offsetHeight || 44;
 
       const newTarget = -(lineTop - focalY + lineHeight / 2);
       setBaseTargetY((prev) => (Math.abs(prev - newTarget) > 0.5 ? newTarget : prev));
-
-      if (isInitialMountRef.current) {
-        const t = window.setTimeout(() => {
-          isInitialMountRef.current = false;
-        }, 250);
-        return () => window.clearTimeout(t);
-      }
     };
 
     updateFocalPosition();
@@ -149,14 +135,17 @@ export const AppleLyricsStream: React.FC<AppleLyricsStreamProps> = ({
     touchStartYRef.current = null;
   };
 
-  const handleLineClick = useCallback((time: number) => {
-    if (userInteractionTimeoutRef.current) {
-      window.clearTimeout(userInteractionTimeoutRef.current);
-    }
-    setIsManualScrolling(false);
-    setUserScrollOffset(0);
-    seek(time);
-  }, [seek]);
+  const handleLineClick = useCallback(
+    (time: number) => {
+      if (userInteractionTimeoutRef.current) {
+        window.clearTimeout(userInteractionTimeoutRef.current);
+      }
+      setIsManualScrolling(false);
+      setUserScrollOffset(0);
+      seek(time);
+    },
+    [seek],
+  );
 
   const handleRefetchLyrics = useCallback(() => {
     if (!currentTrack) return;
@@ -197,7 +186,7 @@ export const AppleLyricsStream: React.FC<AppleLyricsStreamProps> = ({
                 activeIndex={activeIndex}
                 targetY={computedTargetY}
                 isActive={index === activeIndex}
-                isInitial={isInitialMountRef.current}
+                isInitial={isInitial}
                 isManualScrolling={isManualScrolling}
                 onLineClick={handleLineClick}
               />
@@ -212,9 +201,7 @@ export const AppleLyricsStream: React.FC<AppleLyricsStreamProps> = ({
           <div className={styles.stateContainer}>
             <Music size={36} className={styles.stateIcon} />
             <h2 className={styles.stateTitle}>Текст песни отсутствует</h2>
-            <p className={styles.stateSubtitle}>
-              Для этого трека нет синхронизированных строк.
-            </p>
+            <p className={styles.stateSubtitle}>Для этого трека нет синхронизированных строк.</p>
             {currentTrack && (
               <button
                 type="button"

@@ -1,357 +1,297 @@
-import React, { useEffect, useRef, useState } from 'react';
+import { useRef, useState } from 'react';
 import {
-  Play,
+  ChevronDown,
+  ListMusic,
+  Maximize2,
+  Minimize2,
   Pause,
-  SkipBack,
-  SkipForward,
-  Shuffle,
+  Play,
   Repeat,
   Repeat1,
-  Music2,
-  Captions,
+  RotateCcw,
+  Shuffle,
+  SkipBack,
+  SkipForward,
+  Volume1,
+  Volume2,
+  VolumeX,
 } from 'lucide-react';
-import { useQuery } from '@tanstack/react-query';
 import { usePlayerStore } from '../../store/usePlayerStore';
-import { useTagEditorStore } from '../../store/useTagEditorStore';
-import { useAuthStore } from '../../store/useAuthStore';
-import { getCoverUrl, fetchPlaylists, addTrackToPlaylist } from '../../api/tracks';
-import { AuthorizedImage } from '../common/AuthorizedImage';
-import { Track } from '../../types/track';
 import { hasLyricsContent } from '../../store/playerStoreHelpers';
-import { LyricsQuickPeek } from './LyricsQuickPeek';
-import { DockActionsMenu } from './DockActionsMenu';
-import { DockLikeMenu } from './DockLikeMenu';
+import { PlayingTrack, type PlayerTrackProps } from './ApplePlayerDeck';
 import styles from './FloatingPlayerDock.module.css';
 
-function formatTime(seconds: number): string {
-  if (!seconds || isNaN(seconds)) return '0:00';
-  const mins = Math.floor(seconds / 60);
-  const secs = Math.floor(seconds % 60);
-  return `${mins}:${secs.toString().padStart(2, '0')}`;
+function clock(value: number) {
+  const seconds = Number.isFinite(value) ? Math.max(0, Math.floor(value)) : 0;
+  return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
 }
 
-const MARQUEE_SPEED_PX_PER_SEC = 24;
-const MARQUEE_MIN_DURATION_S = 4;
-
-interface MarqueeLabelProps {
-  text: string;
-  className: string;
+function ElapsedTime() {
+  const elapsed = usePlayerStore((s) => Math.floor(s.currentTime));
+  return <time>{clock(elapsed)}</time>;
 }
 
-const MarqueeLabel: React.FC<MarqueeLabelProps> = ({ text, className }) => {
-  const viewportRef = useRef<HTMLSpanElement | null>(null);
-  const measureRef = useRef<HTMLSpanElement | null>(null);
-  const [overflowDistance, setOverflowDistance] = useState(0);
+function Seek({ duration }: { duration: number }) {
+  const currentTime = usePlayerStore((s) => s.currentTime);
+  const seek = usePlayerStore((s) => s.seek);
+  const [hover, setHover] = useState<number | null>(null);
+  const [preview, setPreview] = useState<number | null>(null);
+  const dragging = useRef(false);
+  const value = Math.min(duration, Math.max(0, preview ?? currentTime));
+  const progress = duration ? value / duration : 0;
+  const marker = preview === null ? hover : progress;
 
-  useEffect(() => {
-    const measure = () => {
-      const viewport = viewportRef.current;
-      const textMeasure = measureRef.current;
-      if (!viewport || !textMeasure) return;
-      const distance = textMeasure.getBoundingClientRect().width - viewport.clientWidth;
-      setOverflowDistance(distance > 1 ? distance : 0);
-    };
-    measure();
-    const observer = new ResizeObserver(measure);
-    if (viewportRef.current) observer.observe(viewportRef.current);
-    return () => observer.disconnect();
-  }, [text]);
-
-  const duration = overflowDistance > 0
-    ? Math.max(overflowDistance / MARQUEE_SPEED_PX_PER_SEC, MARQUEE_MIN_DURATION_S)
-    : 0;
+  function stopDrag() {
+    dragging.current = false;
+    setPreview(null);
+    setHover(null);
+  }
 
   return (
-    <span ref={viewportRef} className={className}>
-      <span ref={measureRef} className={styles.marqueeMeasure} aria-hidden="true">
-        {text}
+    <div className={styles.timeline}>
+      <span className={styles.trackBase}>
+        <span style={{ width: progress * 100 + '%' }} />
       </span>
-      {overflowDistance > 0 ? (
-        <span
-          className={styles.marqueeTrack}
-          style={{ animationDuration: `${duration.toFixed(2)}s` }}
-        >
-          <span className={styles.marqueeCopy}>{text}</span>
-          <span aria-hidden className={styles.marqueeCopy}>{text}</span>
-        </span>
-      ) : (
-        text
-      )}
-    </span>
-  );
-};
-
-function DockTimeline() {
-  const currentTime = usePlayerStore((state) => state.currentTime);
-  const duration = usePlayerStore((state) => state.duration);
-  const seek = usePlayerStore((state) => state.seek);
-  const [isHoveringScrubber, setIsHoveringScrubber] = useState(false);
-  const [hoverPositionPercent, setHoverPositionPercent] = useState(0);
-  const scrubberRef = useRef<HTMLDivElement | null>(null);
-
-  const progressPercent = duration > 0 ? Math.min(100, (currentTime / duration) * 100) : 0;
-
-  const handleScrubberClick = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (!scrubberRef.current || duration <= 0) return;
-    const rect = scrubberRef.current.getBoundingClientRect();
-    const clickX = Math.max(0, Math.min(e.clientX - rect.left, rect.width));
-    const targetSeconds = (clickX / rect.width) * duration;
-    seek(targetSeconds);
-  };
-
-  const handleMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (!scrubberRef.current) return;
-    const rect = scrubberRef.current.getBoundingClientRect();
-    const hoverX = Math.max(0, Math.min(e.clientX - rect.left, rect.width));
-    setHoverPositionPercent((hoverX / rect.width) * 100);
-  };
-
-  return (
-    <div className={styles.timelineArea}>
-      <span className={styles.timeLabel}>{formatTime(currentTime)}</span>
-
-      <div
-        className={styles.scrubberTrack}
-        ref={scrubberRef}
-        onClick={handleScrubberClick}
-        onMouseEnter={() => setIsHoveringScrubber(true)}
-        onMouseLeave={() => setIsHoveringScrubber(false)}
-        onMouseMove={handleMouseMove}
-      >
-        <div
-          className={styles.progressBar}
-          style={{ width: `${progressPercent}%` }}
-        >
-          <div className={styles.scrubberThumb} />
-        </div>
-
-        {isHoveringScrubber && (
-          <div
-            className={styles.hoverGuide}
-            style={{ left: `${hoverPositionPercent}%` }}
-          />
-        )}
-      </div>
-
-      <span className={styles.timeLabel}>{formatTime(duration)}</span>
-    </div>
-  );
-}
-
-interface FloatingPlayerDockProps {
-  onOpenLyrics?: () => void;
-  isLyricsActive?: boolean;
-  onAddToPlaylist?: (track: Track) => void;
-}
-
-export const FloatingPlayerDock: React.FC<FloatingPlayerDockProps> = ({
-  onOpenLyrics,
-  isLyricsActive = false,
-  onAddToPlaylist,
-}) => {
-  const currentTrack = usePlayerStore((state) => state.currentTrack);
-  const status = usePlayerStore((state) => state.status);
-  const isShuffled = usePlayerStore((state) => state.isShuffled);
-  const repeatMode = usePlayerStore((state) => state.repeatMode);
-  const lyrics = usePlayerStore((state) => state.lyrics);
-  const rawLyricsText = usePlayerStore((state) => state.rawLyricsText);
-
-  const togglePlay = usePlayerStore((state) => state.togglePlay);
-  const nextTrack = usePlayerStore((state) => state.nextTrack);
-  const previousTrack = usePlayerStore((state) => state.previousTrack);
-  const toggleShuffle = usePlayerStore((state) => state.toggleShuffle);
-  const setRepeatMode = usePlayerStore((state) => state.setRepeatMode);
-  const isTrackInfoOpen = usePlayerStore((state) => state.isTrackInfoOpen);
-  const toggleTrackInfo = usePlayerStore((state) => state.toggleTrackInfo);
-  const toggleLike = usePlayerStore((state) => state.toggleLike);
-  const openTagEditor = useTagEditorStore((state) => state.openTagEditor);
-  const user = useAuthStore((state) => state.user);
-  const token = useAuthStore((state) => state.token);
-  const userId = user?.id ?? null;
-  const isAuthorized = Boolean(token && user);
-
-  const [isLyricsPeekOpen, setIsLyricsPeekOpen] = useState(false);
-  const lyricsBtnRef = useRef<HTMLButtonElement | null>(null);
-
-  const hasLyrics = hasLyricsContent(currentTrack, lyrics, rawLyricsText);
-
-  useEffect(() => {
-    if (!hasLyrics && isLyricsPeekOpen) {
-      setIsLyricsPeekOpen(false);
-    }
-  }, [hasLyrics, isLyricsPeekOpen]);
-
-  const { data: playlists = [], isPending: isPlaylistsPending } = useQuery({
-    queryKey: ['playlists', userId],
-    queryFn: () => fetchPlaylists(),
-    enabled: isAuthorized,
-    staleTime: 30000,
-  });
-
-  const handleToggleRepeat = () => {
-    if (repeatMode === 'off') setRepeatMode('all');
-    else if (repeatMode === 'all') setRepeatMode('one');
-    else setRepeatMode('off');
-  };
-
-  const canPause = status === 'playing' || status === 'loading';
-  const coverUrl = getCoverUrl(currentTrack);
-
-  return (
-    <div
-      className={`${styles.dockContainer} ${isTrackInfoOpen ? styles.dockHiddenOnCompact : ''}`}
-      data-track-info-open={isTrackInfoOpen}
-      role="region"
-      aria-label="Панель воспроизведения"
-    >
-      {/* 1. Left Pill: Shuffle & Repeat */}
-      <div className={`${styles.glassCapsule} ${styles.modesCapsule}`}>
-        <button
-          type="button"
-          onClick={toggleShuffle}
-          className={`${styles.modeBtn} ${isShuffled ? styles.activeMode : ''}`}
-          title={isShuffled ? 'Перемешивание включено' : 'Перемешать'}
-          aria-label="Переключить случайный порядок"
-        >
-          <Shuffle size={18} />
-          {isShuffled && <span className={styles.activeDot} />}
-        </button>
-
-        <button
-          type="button"
-          onClick={handleToggleRepeat}
-          className={`${styles.modeBtn} ${repeatMode !== 'off' ? styles.activeMode : ''}`}
-          title={
-            repeatMode === 'one'
-              ? 'Повторять один трек'
-              : repeatMode === 'all'
-                ? 'Повторять всю очередь'
-                : 'Повтор выключен'
+      <input
+        type="range"
+        aria-label="Позиция"
+        aria-valuetext={`${clock(value)} из ${clock(duration)}`}
+        min={0}
+        max={duration}
+        step={0.01}
+        value={value}
+        disabled={!duration}
+        onPointerDown={(e) => {
+          if (!e.isPrimary || e.button !== 0) return;
+          e.currentTarget.setPointerCapture(e.pointerId);
+          dragging.current = true;
+        }}
+        onPointerMove={(e) => {
+          if (e.pointerType === 'touch') return;
+          const { x, width } = e.currentTarget.getBoundingClientRect();
+          setHover(Math.max(0, Math.min(1, (e.clientX - x) / width)));
+        }}
+        onPointerLeave={() => setHover(null)}
+        onPointerCancel={stopDrag}
+        onLostPointerCapture={stopDrag}
+        onPointerUp={(e) => {
+          // Position the stream once, after the drag, even if its ticket needs refreshing.
+          if (dragging.current && e.isPrimary && preview !== null) seek(preview);
+          stopDrag();
+        }}
+        onChange={(e) => {
+          if (dragging.current) setPreview(e.currentTarget.valueAsNumber);
+          else seek(e.currentTarget.valueAsNumber);
+        }}
+        onKeyDown={(e) => {
+          if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+            e.preventDefault();
+            seek(value + (e.key === 'ArrowLeft' ? -5 : 5));
           }
-          aria-label="Переключить повтор"
+        }}
+      />
+      {marker !== null && duration > 0 && (
+        <span
+          aria-hidden
+          className={styles.seekTime}
+          style={{ left: `clamp(34px, ${marker * 100}%, 100% - 34px)` }}
         >
-          {repeatMode === 'one' ? <Repeat1 size={18} /> : <Repeat size={18} />}
-          {repeatMode !== 'off' && <span className={styles.activeDot} />}
-        </button>
-      </div>
-
-      {/* 2. Transport Controls Capsule (Prev, Play/Pause, Next) */}
-      <div className={`${styles.glassCapsule} ${styles.transportCapsule}`}>
-        <button
-          type="button"
-          onClick={previousTrack}
-          className={styles.transportBtn}
-          title="Предыдущий трек"
-          aria-label="Предыдущий трек"
-        >
-          <SkipBack size={20} />
-        </button>
-
-        <button
-          type="button"
-          onClick={togglePlay}
-          className={`${styles.transportBtn} ${styles.playPauseBtn}`}
-          title={canPause ? 'Пауза' : 'Воспроизведение'}
-          aria-label={canPause ? 'Пауза' : 'Воспроизвести'}
-          aria-busy={status === 'loading'}
-        >
-          {canPause ? <Pause size={24} fill="currentColor" /> : <Play size={24} fill="currentColor" />}
-        </button>
-
-        <button
-          type="button"
-          onClick={nextTrack}
-          className={styles.transportBtn}
-          title="Следующий трек"
-          aria-label="Следующий трек"
-        >
-          <SkipForward size={20} />
-        </button>
-      </div>
-
-      {/* 3. Main Capsule: Artwork, Metadata, Scrubber, Badges */}
-      <div className={`${styles.glassCapsule} ${styles.centerDeckCapsule}`}>
-        {/* Cover thumbnail */}
-        <div
-          className={styles.coverWrapper}
-          onClick={hasLyrics ? onOpenLyrics : undefined}
-          title={hasLyrics ? "Открыть полный плеер и текст" : (currentTrack?.title || "Puuk")}
-          style={!hasLyrics ? { cursor: 'default' } : undefined}
-        >
-          {coverUrl ? (
-            <AuthorizedImage
-              src={coverUrl}
-              alt={currentTrack?.title || 'Обложка'}
-              className={styles.coverImg}
-            />
-          ) : (
-            <div className={styles.fallbackCover}>
-              <Music2 size={20} className={styles.fallbackIcon} />
-            </div>
-          )}
-        </div>
-
-        {/* Track Title & Artist */}
-        <div className={styles.trackInfo}>
-          <MarqueeLabel
-            text={currentTrack?.title || 'Выберите трек для воспроизведения'}
-            className={styles.trackTitle}
-          />
-          <MarqueeLabel
-            text={currentTrack?.artist || 'Puuk'}
-            className={styles.trackArtist}
-          />
-        </div>
-
-        {/* Like Button (left side, right after metadata) */}
-        {currentTrack && isAuthorized && (
-          <DockLikeMenu
-            isLiked={Boolean(currentTrack.is_liked)}
-            onLike={() => toggleLike(currentTrack.id)}
-            onRemoveFromFavorites={() => toggleLike(currentTrack.id)}
-            playlists={playlists}
-            isPlaylistsLoading={isPlaylistsPending}
-            onAddToPlaylist={(playlist) => addTrackToPlaylist(playlist.id, currentTrack.id)}
-          />
-        )}
-
-        {/* Scrubber Timeline */}
-        <DockTimeline />
-
-        {/* Lyrics & Queue toggles */}
-        <div className={styles.centerActions}>
-          <LyricsQuickPeek
-            expanded={isLyricsPeekOpen}
-            onClose={() => setIsLyricsPeekOpen(false)}
-            triggerRef={lyricsBtnRef}
-          />
-
-          <button
-            ref={lyricsBtnRef}
-            type="button"
-            onClick={() => setIsLyricsPeekOpen((v) => !v)}
-            disabled={!hasLyrics}
-            className={`${styles.actionIconBtn} ${isLyricsPeekOpen || isLyricsActive ? styles.activeActionBtn : ''}`}
-            title={!hasLyrics ? 'Текст песни отсутствует' : (isLyricsPeekOpen ? 'Скрыть текст' : 'Текст песни')}
-            aria-label="Показать или скрыть текст песни"
-            aria-expanded={isLyricsPeekOpen}
-          >
-            <Captions size={19} />
-          </button>
-
-          <DockActionsMenu
-            track={currentTrack}
-            isQueueInfoActive={isTrackInfoOpen}
-            onToggleQueueInfo={toggleTrackInfo}
-            onEditTags={currentTrack ? () => openTagEditor(currentTrack) : undefined}
-            onAddToPlaylist={
-              currentTrack && isAuthorized && onAddToPlaylist
-                ? () => onAddToPlaylist(currentTrack)
-                : undefined
-            }
-          />
-        </div>
-      </div>
+          {clock(marker * duration)}
+        </span>
+      )}
     </div>
   );
-};
+}
+
+function Transport() {
+  const status = usePlayerStore((s) => s.status);
+  const trackId = usePlayerStore((s) => s.currentTrack?.id);
+  const duration = usePlayerStore((s) => s.duration);
+  const shuffled = usePlayerStore((s) => s.isShuffled);
+  const canShuffle = usePlayerStore((s) => s.isShuffled || s.queue.length > s.currentTrackIndex + 2);
+  const repeat = usePlayerStore((s) => s.repeatMode);
+  const toggleShuffle = usePlayerStore((s) => s.toggleShuffle);
+  const previous = usePlayerStore((s) => s.previousTrack);
+  const togglePlay = usePlayerStore((s) => s.togglePlay);
+  const next = usePlayerStore((s) => s.nextTrack);
+  const setRepeat = usePlayerStore((s) => s.setRepeatMode);
+  const canPause = status === 'playing' || status === 'loading';
+  const MainIcon = canPause ? Pause : status === 'error' ? RotateCcw : Play;
+  const RepeatIcon = repeat === 'one' ? Repeat1 : Repeat;
+  const toggleLabel = canPause ? 'Пауза' : status === 'error' ? 'Повторить воспроизведение' : 'Воспроизвести';
+  const repeatLabel = { off: 'Повтор выключен', all: 'Повтор всей очереди', one: 'Повтор трека' }[repeat];
+
+  return (
+    <div className={styles.transport}>
+      <ElapsedTime />
+      <div className={styles.controls} role="group" aria-label="Воспроизведение">
+        <button
+          type="button"
+          className={styles.icon}
+          aria-label="Перемешать очередь"
+          title="Перемешать очередь"
+          aria-pressed={shuffled}
+          disabled={!canShuffle}
+          onClick={toggleShuffle}
+        >
+          <Shuffle size={19} />
+        </button>
+        <button
+          type="button"
+          className={`${styles.icon} ${styles.previous}`}
+          onClick={previous}
+          aria-label="Предыдущий трек"
+          title="Предыдущий трек"
+          disabled={!trackId}
+        >
+          <SkipBack size={23} fill="currentColor" />
+        </button>
+        <button
+          type="button"
+          className={`${styles.icon} ${styles.play}`}
+          aria-label={toggleLabel}
+          title={toggleLabel + ' (Пробел)'}
+          aria-busy={status === 'loading'}
+          onClick={togglePlay}
+        >
+          <MainIcon size={23} fill={status === 'error' ? 'none' : 'currentColor'} />
+        </button>
+        <button
+          type="button"
+          className={styles.icon}
+          onClick={next}
+          aria-label="Следующий трек"
+          title="Следующий трек"
+          disabled={!trackId}
+        >
+          <SkipForward size={23} fill="currentColor" />
+        </button>
+        <button
+          type="button"
+          className={styles.icon}
+          aria-label={repeatLabel}
+          title={repeatLabel}
+          aria-pressed={repeat !== 'off'}
+          onClick={() => setRepeat(repeat === 'off' ? 'all' : repeat === 'all' ? 'one' : 'off')}
+        >
+          <RepeatIcon size={19} />
+        </button>
+      </div>
+      <Seek key={trackId} duration={trackId && duration > 0 && Number.isFinite(duration) ? duration : 0} />
+      <time>{clock(duration)}</time>
+    </div>
+  );
+}
+
+function Volume() {
+  const volume = usePlayerStore((s) => s.volume);
+  const muted = usePlayerStore((s) => s.isMuted);
+  const setVolume = usePlayerStore((s) => s.setVolume);
+  const toggleMute = usePlayerStore((s) => s.toggleMute);
+  const audible = muted ? 0 : volume;
+  const VolumeIcon = !audible ? VolumeX : audible < 0.5 ? Volume1 : Volume2;
+  const label = audible ? 'Выключить звук' : 'Включить звук';
+
+  return (
+    <div className={styles.volume}>
+      <button
+        type="button"
+        className={styles.icon}
+        onClick={volume ? toggleMute : () => setVolume(0.5)}
+        title={label + ' (M)'}
+        aria-label={label}
+      >
+        <VolumeIcon size={20} />
+      </button>
+      <input
+        type="range"
+        className={styles.range}
+        min={0}
+        max={1}
+        step={0.01}
+        value={audible}
+        onChange={(e) => setVolume(e.currentTarget.valueAsNumber)}
+        aria-label="Громкость"
+        aria-valuetext={Math.round(audible * 100) + '%'}
+        style={{ '--amount': audible * 100 + '%' } as React.CSSProperties}
+      />
+    </div>
+  );
+}
+
+type FloatingPlayerDockProps = PlayerTrackProps & { onSpeed: () => void };
+
+export function FloatingPlayerDock({ onAddToPlaylist, onSpeed }: FloatingPlayerDockProps) {
+  const full = usePlayerStore((s) => s.isFullscreen);
+  const setFull = usePlayerStore((s) => s.setIsFullscreen);
+  const showPanel = usePlayerStore((s) => s.toggleRightPanel);
+  const panel = usePlayerStore((s) => (s.isRightPanelOpen ? s.rightPanelTab : null));
+  const speed = usePlayerStore((s) => s.playbackRate);
+  const hasTrack = usePlayerStore((s) => Boolean(s.currentTrack));
+  const hasLyrics = usePlayerStore((s) => hasLyricsContent(s.currentTrack, s.lyrics, s.rawLyricsText));
+  const loading = usePlayerStore((s) => s.isLyricsLoading);
+  const expandLabel = full ? 'Свернуть плеер' : 'Развернуть плеер';
+  const ExpandIcon = full ? Minimize2 : Maximize2;
+
+  return (
+    <footer className={styles.dock} aria-label="Панель воспроизведения">
+      {full ? (
+        <button type="button" data-player-shrink className={styles.shrink} onClick={() => setFull(false)}>
+          <ChevronDown size={20} />
+          Свернуть
+        </button>
+      ) : (
+        <PlayingTrack onAddToPlaylist={onAddToPlaylist} />
+      )}
+      <Transport />
+      <div className={styles.tools}>
+        <div className={styles.controls} role="group" aria-label="Скорость, текст и очередь">
+          <button
+            type="button"
+            className={`${styles.icon} ${styles.speed}`}
+            onClick={onSpeed}
+            aria-label="Скорость воспроизведения"
+            title="Скорость воспроизведения"
+            aria-haspopup="dialog"
+            aria-pressed={speed !== 1}
+            disabled={!hasTrack}
+          >
+            {speed}×
+          </button>
+          <button
+            type="button"
+            className={`${styles.icon} ${styles.lyrics}`}
+            onClick={() => showPanel('lyrics')}
+            aria-label="Текст песни"
+            aria-pressed={panel === 'lyrics'}
+            disabled={!hasLyrics}
+            title={hasLyrics ? 'Текст песни (L)' : loading ? 'Загрузка текста' : 'Текст песни отсутствует'}
+          >
+            Aa
+          </button>
+          <button
+            type="button"
+            className={styles.icon}
+            aria-label="Очередь"
+            title="Очередь (Q)"
+            aria-pressed={panel === 'queue'}
+            onClick={() => showPanel('queue')}
+          >
+            <ListMusic size={22} />
+          </button>
+        </div>
+        <Volume />
+        <button
+          type="button"
+          className={`${styles.icon} ${styles.maximize}`}
+          onClick={() => setFull(!full)}
+          aria-label={expandLabel}
+          title={expandLabel + ' (F)'}
+          disabled={!full && !hasTrack}
+        >
+          <ExpandIcon size={19} />
+        </button>
+      </div>
+    </footer>
+  );
+}

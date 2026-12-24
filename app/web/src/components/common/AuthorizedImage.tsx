@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import { useEffect, useEffectEvent, useRef, useState } from 'react';
 import { fetchAuthorizedBlobUrl } from '../../api/media';
 
 interface AuthorizedImageProps {
@@ -10,46 +10,60 @@ interface AuthorizedImageProps {
   onError?: () => void;
 }
 
-export const AuthorizedImage: React.FC<AuthorizedImageProps> = ({
+export function AuthorizedImage({
   src,
   alt = '',
   className,
   loading,
   draggable,
   onError,
-}) => {
-  const [blobUrl, setBlobUrl] = useState<string | null>(null);
-
+}: AuthorizedImageProps) {
+  const ref = useRef<HTMLImageElement>(null);
+  const [loaded, setLoaded] = useState<{ source: string; url: string } | null>(null);
+  const failed = useEffectEvent(() => onError?.());
   useEffect(() => {
+    if (!src) return;
     let cancelled = false;
-    setBlobUrl(null);
-    if (!src) {
-      return undefined;
+    function fetchArt() {
+      void fetchAuthorizedBlobUrl(src)
+        .then((url) => {
+          if (!cancelled) setLoaded({ source: src, url });
+        })
+        .catch(() => {
+          if (!cancelled) failed();
+        });
     }
-    fetchAuthorizedBlobUrl(src)
-      .then((url) => {
-        if (!cancelled) setBlobUrl(url);
-      })
-      .catch(() => {
-        if (!cancelled) onError?.();
-      });
+    // Native lazy loading only defers decoding a blob. Defer the authenticated
+    // request as well for offscreen rows and the hidden catalog tabs.
+    let observer: IntersectionObserver | undefined;
+    if (loading === 'lazy' && ref.current && typeof IntersectionObserver !== 'undefined') {
+      observer = new IntersectionObserver(
+        (entries) => {
+          if (cancelled || !entries.some((entry) => entry.isIntersecting)) return;
+          observer?.disconnect();
+          fetchArt();
+        },
+        { rootMargin: '280px' },
+      );
+      observer.observe(ref.current);
+    } else fetchArt();
     return () => {
       cancelled = true;
+      observer?.disconnect();
     };
-  }, [src]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [src, loading]);
 
-  if (!src || !blobUrl) {
-    return null;
-  }
-
+  const url = loaded?.source === src ? loaded.url : undefined;
+  if (!src || (!url && loading !== 'lazy')) return null;
   return (
     <img
-      src={blobUrl}
+      ref={ref}
+      src={url}
       alt={alt}
       className={className}
-      loading={loading}
+      style={url ? undefined : { opacity: 0 }}
       draggable={draggable}
       onError={onError}
     />
   );
-};
+}

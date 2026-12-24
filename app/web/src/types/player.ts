@@ -20,6 +20,8 @@ export interface PlayerStoreState {
   currentTime: number;
   duration: number;
   volume: number;
+  playbackRate: number;
+  sourceKey: string | null;
   isMuted: boolean;
   repeatMode: RepeatMode;
   isShuffled: boolean;
@@ -53,12 +55,13 @@ export interface PlayerStoreState {
   rawLyricsText: string;
 
   // Actions
-  playTrack: (track: Track, queue?: Track[], source?: 'collection' | 'search' | 'wave', atIndex?: number) => Promise<void>;
+  playTrack: (track: Track, queue?: Track[], source?: 'collection' | 'search' | 'wave', atIndex?: number, sourceKey?: string) => Promise<void>;
   togglePlay: () => void;
   pause: () => void;
   resume: () => void;
   seek: (seconds: number) => void;
   setVolume: (volume: number) => void;
+  setPlaybackRate: (rate: number) => void;
   toggleMute: () => void;
   nextTrack: () => void;
   previousTrack: () => void;
@@ -69,6 +72,7 @@ export interface PlayerStoreState {
   enqueueNext: (track: Track) => void;
   addToQueue: (track: Track) => void;
   removeFromQueue: (index: number) => void;
+  moveQueueTrack: (from: number, to: number) => void;
   purgeTrackFromQueue: (trackId: string) => void;
   clearQueue: () => void;
   setActiveView: (view: ActiveView) => void;

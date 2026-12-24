@@ -6,6 +6,7 @@ import { addTrackToPlaylist, fetchPlaylists } from '../../api/tracks';
 import { Playlist, Track } from '../../types/track';
 import { useAuthStore } from '../../store/useAuthStore';
 import { toast } from 'sonner';
+import { canEditPlaylist } from './canEditPlaylist';
 import { PlaylistFormModal } from './PlaylistFormModal';
 import styles from './AddToPlaylistModal.module.css';
 
@@ -46,15 +47,9 @@ export const AddToPlaylistModal: React.FC<AddToPlaylistModalProps> = ({ track, o
     staleTime: 30000,
   });
 
-  // Backend разрешает менять состав только владелец/админ —
-  // чужие публичные плейлисты не предлагаем как цель добавления
   const playlists = React.useMemo(
-    () =>
-      fetchedPlaylists.filter(
-        (p: Playlist) =>
-          p.user_id === undefined || String(p.user_id) === String(userId) || user?.role === 'admin'
-      ),
-    [fetchedPlaylists, userId, user]
+    () => fetchedPlaylists.filter(playlist => canEditPlaylist(playlist, user)),
+    [fetchedPlaylists, user]
   );
 
   const handleSelect = async (playlist: Playlist) => {

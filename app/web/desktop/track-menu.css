@@ -1,0 +1,92 @@
+.track-menu {
+  position: fixed;
+  inset: auto;
+  margin: 0;
+  box-sizing: border-box;
+  width: min(260px, 100vw - 16px);
+  max-height: calc(100dvh - 16px);
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  padding: 6px;
+  background: rgb(34 34 36 / 94%);
+  backdrop-filter: blur(28px) saturate(1.3);
+  border: 1px solid #ffffff1f;
+  border-radius: 18px;
+  box-shadow: 0 12px 44px #0007;
+  color: #fff;
+  font: inherit;
+  font-size: 15px;
+  line-height: 1.25;
+}
+
+.track-menu .track-menu-meta {
+  display: grid;
+  gap: 2px;
+  padding: 7px 11px 11px;
+}
+.track-menu .track-menu-meta > * {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.track-menu .track-menu-meta b {
+  font-weight: 600;
+}
+.track-menu .track-menu-meta span {
+  color: var(--muted);
+  font-size: 13px;
+}
+.track-menu hr {
+  margin: 5px 10px;
+  border: none;
+  border-top: 1px solid #ffffff17;
+}
+.track-menu button {
+  display: flex;
+  align-items: center;
+  text-align: left;
+  gap: 11px;
+  width: 100%;
+  box-sizing: border-box;
+  padding: 7px 11px;
+  min-height: 37px;
+  border-radius: 10px;
+}
+.track-menu button svg {
+  flex: none;
+  stroke-width: 1.8;
+}
+.track-menu .lucide-heart:not([fill='none']) {
+  color: var(--accent);
+}
+.track-menu .track-menu-delete {
+  color: #ff827a;
+}
+.track-menu button:disabled {
+  opacity: 0.38;
+  cursor: default;
+}
+.track-menu button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+@media (hover: hover) {
+  .track-menu button:enabled:hover {
+    background: #ffffff14;
+  }
+}
+.track-menu button:enabled:active {
+  background: #ffffff22;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .track-menu:popover-open {
+    animation: track-menu-in 0.13s ease-out;
+  }
+  @keyframes track-menu-in {
+    from {
+      opacity: 0;
+      transform: scale(0.98);
+    }
+  }
+}

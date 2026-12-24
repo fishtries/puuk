@@ -1,11 +1,15 @@
-import React from 'react';
-import { useQuery } from '@tanstack/react-query';
-import { Disc3 } from 'lucide-react';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { Check, Pencil, Plus } from 'lucide-react';
+import { toast } from 'sonner';
+import { apiClient } from '../api/client';
 import { fetchAlbumDetail, getCoverUrl } from '../api/tracks';
 import { ShareButton } from './TrackDetail';
-import type { AlbumDetail as AlbumDetailDTO } from '../types/track';
-import { Album } from '../types/track';
+import type { Album, AlbumDetail as AlbumDetailDTO } from '../types/track';
+import { useTrackNavigation } from '../components/common/trackContext';
+import { useAlbums } from '../components/catalog/useBrowse';
+import { QueryNotice } from '../components/catalog/Browse';
 import { CollectionDetail } from '../components/collection/CollectionDetail';
+import styles from '../components/collection/CollectionDetail.module.css';
 import { useAlbumEditorStore } from '../store/useAlbumEditorStore';
 
 interface AlbumDetailProps {
@@ -13,73 +17,106 @@ interface AlbumDetailProps {
   resolved?: AlbumDetailDTO;
 }
 
-export const AlbumDetail: React.FC<AlbumDetailProps> = ({ album, resolved }) => {
-  const openAlbumEditor = useAlbumEditorStore((state) => state.openAlbumEditor);
-
-  const { data, isFetching, isError } = useQuery({
-    queryKey: ['album-tracks', album.share_id ?? album.id],
-    enabled: !resolved,
-    queryFn: () => fetchAlbumDetail(album.share_id ?? String(album.id)),
-    staleTime: 60000,
+function SaveAlbum({ album }: { album: Album }) {
+  const id = album.share_id ?? String(album.id);
+  const client = useQueryClient();
+  const library = useAlbums(album.is_saved == null, false);
+  const mutation = useMutation({
+    mutationFn: (saved: boolean) =>
+      apiClient<{ is_saved: boolean }>(`/api/albums/${id}/library`, { method: saved ? 'PUT' : 'DELETE' }),
+    onSuccess: ({ is_saved }) => {
+      client.setQueryData<AlbumDetailDTO>(
+        ['album-tracks', id],
+        (previous) => previous && { ...previous, album: { ...previous.album, is_saved } },
+      );
+      void client.invalidateQueries({ queryKey: ['albums'] });
+      toast.success(is_saved ? 'Альбом добавлен в медиатеку' : 'Альбом удалён из медиатеки');
+    },
+    onError: () => toast.error('Не удалось обновить медиатеку. Попробуйте ещё раз.'),
   });
-
-  const detailAlbum = resolved?.album ?? data?.album ?? album;
-  const tracks = resolved?.tracks ?? data?.tracks ?? [];
-  const coverUrl = getCoverUrl(tracks[0] ?? detailAlbum);
-
-  const subtitleParts: string[] = [];
-  if (detailAlbum.album_artist || detailAlbum.artist) {
-    subtitleParts.push(detailAlbum.album_artist || detailAlbum.artist);
-  }
-  if (detailAlbum.year) subtitleParts.push(String(detailAlbum.year));
-
-  const headerActions = (
-    <>
-    <ShareButton type="album" entity={detailAlbum} />
+  const saved =
+    mutation.data?.is_saved ??
+    album.is_saved ??
+    library.data?.some((item) => (item.share_id ?? String(item.id)) === id);
+  return (
     <button
       type="button"
-      className="album-edit-trigger"
-      onClick={() => openAlbumEditor(detailAlbum)}
-      title="Редактировать альбом: название, исполнитель, год, обложку"
-      style={{
-        display: 'inline-flex',
-        alignItems: 'center',
-        gap: 6,
-        height: 32,
-        padding: '0 12px',
-        borderRadius: 8,
-        background: 'rgba(255, 255, 255, 0.06)',
-        border: '1px solid rgba(255, 255, 255, 0.1)',
-        color: 'var(--text-secondary, #d4d4d8)',
-        fontSize: 12,
-        fontWeight: 600,
-        cursor: 'pointer',
-      }}
+      className={styles.aux}
+      disabled={mutation.isPending || library.isLoading}
+      aria-pressed={!!saved}
+      onClick={() => mutation.mutate(!saved)}
+      title={saved ? 'Удалить из медиатеки' : 'Добавить в медиатеку'}
     >
-      <Disc3 size={13} />
-      <span>Редактировать</span>
+      {saved ? <Check size={16} /> : <Plus size={16} />}
+      {saved ? 'В медиатеке' : 'В медиатеку'}
     </button>
+  );
+}
+
+export function AlbumDetail({ album, resolved }: AlbumDetailProps) {
+  // The decimal share_id preserves the full server ID for albums outside JS's safe integer range.
+  const id = album.share_id ?? String(album.id);
+  const query = useQuery({
+    queryKey: ['album-tracks', id],
+    queryFn: () => fetchAlbumDetail(id),
+    enabled: !resolved,
+    staleTime: 60_000,
+  });
+  const { onArtist } = useTrackNavigation();
+  const data = resolved ?? query.data;
+  if (!data)
+    return (
+      <QueryNotice
+        query={query}
+        error="Не удалось загрузить альбом. Возможно, он был объединён или удалён."
+      />
+    );
+  const detail = data.album;
+  const name = detail.album_artist || detail.artist;
+  const artists = detail.artists?.length
+    ? detail.artists
+    : detail.artist_id
+      ? [{ id: detail.artist_id, name }]
+      : undefined;
+  const artistLink =
+    onArtist && name && name !== 'Various Artists' ? (
+      <button className={styles.artist} type="button" onClick={() => onArtist({ artist: name, artists })}>
+        {name}
+      </button>
+    ) : (
+      name
+    );
+  const subtitle = (
+    <>
+      {artistLink}
+      {detail.year && (name ? ' · ' : '')}
+      {detail.year}
     </>
   );
-
-  if (isError && !resolved) {
-    return (
-      <div style={{ padding: 24, color: 'var(--text-secondary, #d4d4d8)', fontSize: 13 }}>
-        Не удалось загрузить альбом. Возможно, он был объединён или удалён.
-      </div>
-    );
-  }
-
   return (
     <CollectionDetail
       numbered
-      name={detailAlbum.title}
-      subtitle={subtitleParts.join(' · ') || undefined}
-      coverUrl={coverUrl}
-      tracks={tracks}
-      isLoading={!resolved && isFetching && !data}
+      sourceKey={'album-' + id}
+      name={detail.title}
+      subtitle={subtitle}
+      coverUrl={getCoverUrl(detail.coverArt || detail.cover_id ? detail : data.tracks[0])}
+      tracks={data.tracks}
       emptyLabel="В этом альбоме пока нет треков"
-      headerActions={headerActions}
+      headerActions={
+        <>
+          <SaveAlbum key={id} album={detail} />
+          <ShareButton type="album" entity={detail} iconOnly className={styles.aux} />
+          <button
+            type="button"
+            className={styles.aux}
+            aria-label="Редактировать альбом"
+            title="Редактировать альбом"
+            onClick={() => useAlbumEditorStore.getState().openAlbumEditor(detail)}
+          >
+            <Pencil size={15} />
+          </button>
+        </>
+      }
     />
   );
-};
+}

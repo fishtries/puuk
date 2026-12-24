@@ -99,6 +99,8 @@ export interface LyricsSearchResultDTO {
 }
 
 export interface Album {
+  artists?: Track['artists'];
+  artist_id?: string | null;
   is_saved?: boolean;
   id: string;
   share_id?: string;
@@ -137,6 +139,7 @@ export interface AlbumEditResult {
 }
 
 export interface Playlist {
+  is_saved?: boolean;
   is_imported?: boolean;
   id: string;
   name: string;
@@ -151,6 +154,8 @@ export interface Playlist {
 }
 
 export interface Artist {
+  artwork_url?: string | null;
+  cover_track_id?: string | null;
   id?: string;
   share_id?: string;
   name: string;

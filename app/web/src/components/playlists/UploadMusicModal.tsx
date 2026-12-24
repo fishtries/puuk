@@ -49,7 +49,7 @@ export const UploadMusicModal: React.FC<UploadMusicModalProps> = ({ isOpen, onCl
               <div className={styles.iconWrap}>
                 <Upload size={26} />
               </div>
-              <p className={styles.message}>Загрузка музыки появится позже</p>
+              <p className={styles.message}>Отправьте ссылку на трек, альбом или плейлист Telegram-боту Puuk. После загрузки музыка появится в медиатеке.</p>
             </div>
 
             <div className={styles.actionsRow}>

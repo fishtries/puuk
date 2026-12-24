@@ -15,6 +15,8 @@ export default defineConfig({
   },
   server: {
     port: 5173,
+    // The sign-in background and catalog use the same artwork as iOS.
+    fs: { allow: [__dirname, path.resolve(__dirname, '../ios/puuk-ios/assets')] },
     proxy: {
       '/api': {
         target: process.env.VITE_API_URL || 'http://192.168.1.117:8000',
