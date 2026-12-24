@@ -1,8 +1,6 @@
-# CDN operations — current deployment, 2026-11-16
+# CDN operations — runbook
 
-This records executed infrastructure work and the remaining acceptance gates.
-It does not declare G3/G4 or a client rollout complete. The earlier
-CDN_RUNBOOK_DRAFT.md is retained as historical preparation.
+> **Статус:** актуальный runbook эксплуатации CDN и медиа-доставки. Контракт: [CONTRACT.md](CONTRACT.md).
 
 ## Targets and custody
 

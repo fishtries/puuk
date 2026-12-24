@@ -1,6 +1,6 @@
-# Несколько артистов: контракт реализации v1
+# Несколько артистов: контракт v1
 
-Gate 0, 2026-10-28. Frozen implementation contract для текущего Run; принятие координатором открывает реализацию, но не означает выполнение миграции или разрешение деплоя. Продуктовые решения MA-01…MA-12 из [плана](MULTI_ARTIST_ORCHESTRATION_PLAN.md#2-решения-владельца) обязательны и повторного опроса не требуют. Этот документ окончательно выбирает технические defaults из предложений плана. При противоречии технических предложений плана действует этот контракт; исторические D-1…D-13 из [первого контракта](ARTISTS_SECTION_CONTRACT.md) сохраняются, кроме явно заменённых ниже single-artist предположений.
+> **Статус:** актуальный контракт v1 (реализован в backend, боте и iOS; массовый редактор в вебе — отдельно). Дополняет и в части нескольких артистов замещает [ARTISTS_SECTION_CONTRACT.md](ARTISTS_SECTION_CONTRACT.md).
 
 ## 1. Граница и обязательные результаты
 
@@ -12,7 +12,7 @@ Identity: NFKC → collapse Unicode whitespace → trim, без casefold. `id = 
 
 ## 2. Фактическая база и границы замены
 
-Проверены `brain/repositories/{schema,base,tracks,albums,artists}.py`, `brain/db.py`, `brain/serializers.py`, routers tracks/albums/search, services track_metadata/album/media_locations/library/recommendation/personalized_recommendation, metadata engine, scan, heavy worker, embedding queue, bot download/index/tag readers и iOS/web editors (полный перечень в [отчёте](MA_CONTRACT_REPORT.md)). Следующие факты влияют на реализацию:
+Проверены `brain/repositories/{schema,base,tracks,albums,artists}.py`, `brain/db.py`, `brain/serializers.py`, routers tracks/albums/search, services track_metadata/album/media_locations/library/recommendation/personalized_recommendation, metadata engine, scan, heavy worker, embedding queue, bot download/index/tag readers и iOS/web editors (исторический отчёт `MA_CONTRACT_REPORT.md` удалён). Следующие факты влияют на реализацию:
 
 - Последняя migration — 011. `schema.py::apply_migrations` выполняет SQL statements по одному и записывает version с commit. `init_db` затем вызывает legacy `backfill_album_identities()` отдельным соединением: этот повторный backfill убирается из unconditional startup и выполняется только при первом применении 008, до её checkpoint.
 - Album identity уже case-insensitive `(title_normalized, album_artist_normalized)`; artist identity case-sensitive. Не смешивать эти нормализации.

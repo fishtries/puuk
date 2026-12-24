@@ -1,7 +1,6 @@
-Дизайн клиента: [общие решения Puuk](design/DESIGN.md) и [реализация веба](design/web.md).
-UI-skill: [puuk-ui](../.agents/skills/puuk-ui/SKILL.md). Этот документ описывает архитектуру; текущую компоновку проверять по `app/web/src/App.tsx`.
-
 # Архитектурная спецификация Puuk Web Client (`app/web`)
+
+> **Статус:** справочная архитектура (действует; актуальную компоновку проверять по `app/web/src/App.tsx` и [design/web.md](design/web.md)). Дизайн: [design/DESIGN.md](design/DESIGN.md) | Skill: [puuk-design](../.agents/skills/puuk-design/SKILL.md).
 
 Документ фиксирует согласованные архитектурные решения, стек технологий, слои приложения и скоуп версий для веб-клиента сервиса **puuk**.
 

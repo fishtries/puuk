@@ -1,10 +1,8 @@
-# CDN delivery and permanent links — contract v1, draft revision 2
+# CDN delivery and permanent links — contract v1
 
-Date: 2026-11-16. Baseline: `89ebc1c30b36837e584fbe72d51cdb0aed6303be` plus the preserved files in [BASELINE_MANIFEST.json](BASELINE_MANIFEST.json). **Draft pending independent G1 review; no implementation or release is approved by this document alone.** The coordinator owns acceptance and scheduling. S1 writes only this file and [DECISIONS.md](DECISIONS.md).
+> **Статус:** актуальный контракт v1 (реализован в backend, web и iOS). Принятые решения: [DECISIONS.md](DECISIONS.md); эксплуатация: [CDN_RUNBOOK.md](CDN_RUNBOOK.md).
 
-Revision 2 responds to G1-01 through G1-06 in [G1_REVIEW.md](G1_REVIEW.md), which rejected revision 1 SHA-256 `24ac98bd1fbb3fa1d85ea9b7ca7cffaa6c689271c8b3527b610a3acde840acb9`. The reviewer report remains unchanged; **independent re-review is required**, and the author does not declare G1 passed. Coordinator direction removes global artist rename/name aliases from v1. Resolution mapping and this revision's exact hash are recorded in DECISIONS.
-
-“Must” describes required behavior of the future implementation, not a claim about today's system. Values below are fixed proposals for G1; changing them after G1 requires a recorded contract revision and affected reviews. External evidence gates are explicit in §12. The architecture adds modules and SQLite state to the existing backend, one origin hostname/vhost on the existing server, and settings on the existing CDN resource; no new backend, object store, broker, proxy service, paid logging tier, or shielding is assumed.
+Архитектура добавляет модули и SQLite-состояние в существующий backend, отдельный origin vhost на сервере и настройки существующего CDN-ресурса без нового бэкенда, объектного хранилища или брокера. Глобальное переименование артистов / алиасы имён выведены за рамки v1.
 
 ## 1. Trust boundaries and verified evidence
 
@@ -14,7 +12,7 @@ The evidence boundary is:
 
 | Evidence | Established | Not established |
 |---|---|---|
-| [S0](S0_BASELINE.md) and corrected [J1](J1_PROVIDER_AUDIT.md) | HTTPS/DNS respond; media currently proxies SPA/API; bounded Range/416 on 709-byte HTML; no AASA/Associated Domains/team/device acceptance | Audio cache HIT, token enforcement, audio Range, current authenticated CDN settings, geographic improvement |
+| S0 (`S0_BASELINE.md`, removed) and corrected J1 (`J1_PROVIDER_AUDIT.md`, removed) | HTTPS/DNS respond; media currently proxies SPA/API; bounded Range/416 on 709-byte HTML; no AASA/Associated Domains/team/device acceptance | Audio cache HIT, token enforcement, audio Range, current authenticated CDN settings, geographic improvement |
 | Current source, checked by S1 | Tickets are stateless HS256 JWTs in `brain/auth.py`; `repositories/media_tickets.py` is absent; `get_stream_user` accepts Bearer or track-bound `mt`; iOS URL helper is synchronous; metadata/album editing can replace audio bytes | Runtime AVFoundation redirect/header behavior; signed iOS binary behavior |
 | Primary provider documentation, rechecked 2026-11-16, links in [DECISIONS](DECISIONS.md) | Per-path no-IP signing formula, configurable cache query handling, static request headers, Host/SNI, CORS facilities, purge limits and segmented purge syntax | Warm-cache authorization ordering or header overwrite in this resource |
 

@@ -1,16 +1,12 @@
 # Artist Section Contract
 
-Status: **final contract, approved 2026-10-27** for the iOS-first artist section (supersedes the earlier draft in this path). Web implementation is out of scope for this Run.
+> **Статус:** базовый контракт (реализован в backend и iOS). В части нескольких артистов замещён [MULTI_ARTIST_CONTRACT.md](MULTI_ARTIST_CONTRACT.md); нормализация, формула ID, all-time top 10, дедуп событий, права и ручной artwork сохраняют силу.
 
-Принимающая сторона: владелец продукта (решения) + координатор (проверка). Этот документ — единственный источник истины для backend/API/DB/ranking/artwork и iOS navigation. Любое расхождение с текущим кодом считается **несоответствием реализации**, а не частью контракта: существование файлов ничего не доказывает.
+### Изменения, внесённые [MULTI_ARTIST_CONTRACT.md](MULTI_ARTIST_CONTRACT.md)
 
-### Дополнение 2026-10-28: несколько артистов
+Заменены предположения §1.2 (ID также в registry), §1.3 (membership через track/album links, включая album-only профили), §3.2 (play-start eligibility по effective credits), §4.2/4.6 (аддитивные массивы, single `artist_id` только для одного участника), §5 (дискография исключительно по album credits непустого альбома) и §6.2 (0/1/N → текст / прямой переход / меню).
 
-Исторический контракт первого Run сохранён ниже вместе с D-1…D-13, результатами и гейтами. Для нового multi-artist Run источником истины служит [MULTI_ARTIST_CONTRACT.md](MULTI_ARTIST_CONTRACT.md); [план](MULTI_ARTIST_ORCHESTRATION_PLAN.md) хранит решения MA-01…MA-12. Это спецификация следующей реализации, а не заявление о выполненной migration.
-
-Явно заменены предположения §1.2 (ID теперь также в registry), §1.3 (membership через track/album links, включая album-only профили), §3.2 (play-start eligibility по effective credits), §4.2/4.6 (membership/аддитивные arrays, single artist_id только для одного участника), §5 (дискография исключительно по album credits непустого альбома) и §6.2 (0/1/N → текст/прямой переход/меню). §8 ownership и §9–10 gates ниже относятся к прежнему Run; текущие owners/T01…T23 заданы новым контрактом. Нормализация, различение регистра, формула ID, all-time top10, дедуп событий, права и ручной artwork не отменяются. Исторические счётчики тестов ниже не являются текущим baseline.
-
-Связанные документы: `docs/ARTISTS_SECTION_ORCHESTRATION_PLAN.md` (план и роли), `docs/design/DESIGN.md` и `docs/design/ios.md` (визуальные правила).
+Визуальные правила: [docs/design/DESIGN.md](design/DESIGN.md) и [docs/design/ios.md](design/ios.md).
 
 ---
 

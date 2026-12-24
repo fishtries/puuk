@@ -1,6 +1,6 @@
 # Deployment — Puuk
 
-Все сервисы работают на **192.168.1.117:59348**, только `heavy_worker.py` (векторизация, жанры, LUFS) запускается локально на машине разработки.
+Основной сервер доступен по SSH на **192.168.1.117:59348**. Публичный HTTPS обслуживает отдельный nginx. `heavy_worker.py` (векторизация, жанры, LUFS) запускается локально на машине разработки.
 
 ## Архитектура
 
@@ -12,6 +12,34 @@
 | **SQLite** | 192.168.1.117 `/home/fish/apps/puuk/puuk/brain/puuk.db` | Метаданные (WAL mode) |
 | **Музыкальная библиотека** | 192.168.1.117 `/mnt/data/projects/puuk/music/` | Плоская структура, ~3.5GB MP3 |
 | **Heavy worker** | Локально (эта машина) | `brain/heavy_worker.py` через SFTP |
+| **Внешний nginx** | `web.puuk.fun`, `media.puuk.fun` | Общий upstream `puuk_home_origin` на `127.0.0.1:18443` внешнего узла |
+
+### Канал между серверами
+
+На основном сервере пользовательская служба `puuk-origin-tunnel.service` устанавливает SSH-соединение с внешним узлом. Через него внешний nginx обращается к HTTPS на `127.0.0.1:443` основного сервера. Для обоих доменов nginx проверяет сертификат `origin-media.puuk.fun`. Заголовок `Host` для сайта равен `web.puuk.fun`, для аудио — `origin-media.puuk.fun`.
+
+Служба запускается при загрузке через systemd пользователя `fish` с `Linger=yes`. После завершения процесса systemd повторяет запуск через 5 секунд (`RestartSteps` намеренно не используется, так как счётчик перезапусков в systemd не сбрасывается сам после долгой работы и затормозил бы восстановление при обычных обрывах). Unit-файл `~/.config/systemd/user/puuk-origin-tunnel.service`, конфигурация SSH и закреплённый ключ узла в `~/.config/puuk/origin-tunnel/` хранятся только на основном сервере (вне git). Обычный `./deploy.sh` эту службу не меняет.
+
+На внешнем узле правила для `puuk-origin` заданы в `/etc/ssh/sshd_config.d/00-puuk-origin.conf` (внутри `Match User puuk-origin ... Match all`). Порт доступен только на loopback. Общий hardening SSH задаётся в `/etc/ssh/sshd_config.d/99-puuk-hardening.conf` (`PermitRootLogin no`, `PasswordAuthentication no`, `KbdInteractiveAuthentication no`, `PubkeyAuthentication yes`, `PerSourcePenaltyExemptList 128.69.178.203`); конфликтующий `00-custom-root.conf` отключён 2026-12-24 (копия в `/var/backups/puuk-ssh-hardening-20261224T064515Z/`). В `/etc/fail2ban/jail.d/sshd.local` текущий IP основного сервера добавлен в `ignoreip` (`127.0.0.1/8 ::1 128.69.178.203`), чтобы случайный бан домашнего IP в `fail2ban` не разрывал продакшен-туннель (бэкап конфигов до правки: `/var/backups/puuk-fail2ban-exempt-20261224T080240Z/`).
+
+При смене внешнего IP основного сервера обновите его в трёх местах на внешнем узле: ограничение `from=` в `/var/lib/puuk-origin/authorized_keys`, `ignoreip` в `/etc/fail2ban/jail.d/sshd.local` (с `sudo fail2ban-client reload`) и `PerSourcePenaltyExemptList` в `/etc/ssh/sshd_config.d/99-puuk-hardening.conf` (с `sudo sshd -t && sudo systemctl reload ssh`), затем проверьте `sudo fail2ban-client status sshd`. Реальный внешний IP проверяйте именно со стороны внешнего узла (например, по `journalctl -u ssh` или `ss`), а не через сторонние сервисы вроде `ifconfig.me`, так как при выборочной маршрутизации/VPN на роутере (split-routing) они могут показывать адрес VPN (`195.178.4.x`), а не прямой IP до edge (`128.69.178.203`). При смене ключа хоста сверяйте его отпечаток через доверенный административный доступ до обновления `known_hosts`.
+
+На внешнем nginx в `/etc/nginx/sites-available/puuk-web-edge` добавлен rewrite `location = /vite.svg { rewrite ^ /favicon.svg last; }` для совместимости со старой опубликованной сборкой веб-клиента (в исходнике ссылка уже заменена на `/favicon.svg`). Резервные копии конфигов до переключения канала и добавления rewrite сохранены на внешнем узле в `/var/backups/puuk-origin-link/20261222T171532Z/`.
+
+После перезагрузки или при ошибках 502/504 проверьте службу на основном сервере и доступность HTTPS через канал на внешнем. Запрос профиля без авторизации должен вернуть 401 и JSON. Скрипты и стили могут загружаться из кеша и при обрыве канала.
+
+```bash
+# Основной сервер, пользователь fish
+systemctl --user is-enabled puuk-origin-tunnel
+systemctl --user show puuk-origin-tunnel -p ActiveState -p SubState -p NRestarts
+journalctl --user -u puuk-origin-tunnel -n 20 --no-pager
+
+# Внешний узел
+ss -Hltn 'sport = :18443'
+curl -sS --max-time 10 --http1.1 --connect-to origin-media.puuk.fun:443:127.0.0.1:18443 \
+  -H 'Host: web.puuk.fun' -o /dev/null -w '%{http_code} %{content_type}\n' \
+  https://origin-media.puuk.fun/api/auth/me
+```
 
 ## Деплой изменений
 
@@ -25,11 +53,7 @@
 
 Скрипт использует `rsync` через SSH (порт 59348), исключает `venv/`, `__pycache__/`, `*.db*`.
 
-После деплоя автоматически перезапускаются:
-- Backend: `systemctl restart puuk-brain` (fallback: `pkill -9 -f uvicorn`)
-- Bot: `systemctl restart puuk-telegram-bot` (fallback: `pkill -9 -f bot.py`)
-
-**Известная проблема:** systemd-юниты не созданы, перезапуск идёт через `pkill`. Требуется создать юниты и перейти на управление через systemd.
+Backend и бот работают как системные службы `puuk-brain` и `puuk-telegram-bot`. Скрипт пытается перезапустить их через `systemctl`, при отказе использует `pkill` и скрывает ошибку. После деплоя проверьте время запуска процессов и ответы API.
 
 ### Яндекс Музыка в Telegram
 
@@ -73,20 +97,14 @@ SSH-доступ:
 ssh -p 59348 192.168.1.117
 ```
 
-### Backend
+### Backend и Telegram-бот
+
+Проверьте состояние нужной службы. Для запуска остановленной службы нужны права оператора. Второй экземпляр бота будет конкурировать за блокировку очереди.
 
 ```bash
-cd /home/fish/apps/puuk/puuk/brain/
-source venv/bin/activate
-python api.py  # uvicorn на 127.0.0.1:8000
-```
-
-### Telegram bot
-
-```bash
-cd /home/fish/apps/puuk/puuk/tg_music_bot/
-source venv/bin/activate
-python bot.py
+systemctl status puuk-brain puuk-telegram-bot --no-pager
+sudo systemctl start puuk-brain
+sudo systemctl start puuk-telegram-bot
 ```
 
 ### Сканер музыки (однократно)
@@ -149,31 +167,27 @@ Python-клиенты читают ключ из `~/.config/puuk/qdrant.key` с 
 Агент может выполнять без подтверждения:
 
 ```bash
-# Статус процессов
-ssh -p 59348 192.168.1.117 'ps aux | grep -E "uvicorn|bot.py|qdrant" | grep -v grep'
+# Статус процессов и время запуска
+ssh -p 59348 fish@192.168.1.117 'systemctl show puuk-brain puuk-telegram-bot -p MainPID -p ActiveState -p ExecMainStartTimestamp'
 
 # Тесты (изолированная БД через PUUK_DB_PATH)
 ssh -p 59348 192.168.1.117 'cd /home/fish/apps/puuk/puuk/brain && source venv/bin/activate && pytest -xvs'
 
-# Логи backend (если настроены systemd-юниты)
-ssh -p 59348 192.168.1.117 'journalctl --user -u puuk-brain -n 50'
-
-# API health-check
-curl http://192.168.1.117:8000/api/health
+# Ожидаются 200 для главной страницы и 401 для обоих запросов без авторизации
+curl -sS --max-time 10 -o /dev/null -w '%{http_code}\n' https://web.puuk.fun/
+curl -sS --max-time 10 -o /dev/null -w '%{http_code}\n' https://web.puuk.fun/api/auth/me
+ssh -p 59348 fish@192.168.1.117 'curl -sS --max-time 10 -o /dev/null -w "%{http_code}\n" http://127.0.0.1:8000/api/auth/me'
 ```
 
 ## Логи
 
-- **Backend:** пока в stdout процесса (требуется настроить systemd + journald)
-- **Bot:** пока в stdout процесса
+- Для API и бота на основном сервере используйте `sudo journalctl -u puuk-brain -u puuk-telegram-bot -n 50 --no-pager` (пользователь `fish` не состоит в группах `adm`/`systemd-journal`).
+- Для внешнего nginx проверяйте `/var/log/nginx/puuk-web-edge.error.log` и `/var/log/nginx/puuk-media-edge.access.log` (в `puuk-media-edge` задано `error_log /dev/null;`). Перед передачей записей удаляйте параметры URL и персональные данные.
 - **Heavy worker:** stdout локального терминала
 
 ## TODO (технический долг)
 
-- [ ] Создать systemd user units для `puuk-brain` и `puuk-telegram-bot`
-- [ ] Настроить journald для централизованных логов
-- [ ] Перейти на управление через `systemctl --user start/stop/restart`
-- [ ] Убрать fallback `pkill -9` из `deploy.sh` после настройки systemd
+- [ ] Настроить адресный перезапуск двух системных служб при деплое с проверкой готовности и убрать fallback `pkill -9`.
 
 ## Пословные тексты
 

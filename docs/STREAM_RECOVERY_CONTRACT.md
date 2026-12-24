@@ -1,5 +1,7 @@
 # Stream recovery contract
 
+> **Статус:** актуальный контракт (реализован в `brain/routers/streaming.py`).
+
 `GET /api/stream/{track_id}` is SQLite-first. For a track already present in
 SQLite, playback resolves its stored `file_path` and serves the local file with
 `FileResponse`; it does not query Qdrant. A missing local file for a known row

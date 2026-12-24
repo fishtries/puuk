@@ -1,8 +1,6 @@
-# CDN/share S1 decision record — draft revision 2
+# CDN and Share Links — Decision Record (v1)
 
-Date: 2026-11-16. Author task S1, dispatch `ctx_6e8629890f04`, requested senior Codex `gpt-6.1-sol`, high effort; no helpers. Baseline `89ebc1c30b36837e584fbe72d51cdb0aed6303be` plus [BASELINE_MANIFEST.json](BASELINE_MANIFEST.json). **Draft pending independent G1 review.** Coordinator owns acceptance and next dispatches; recording a choice here does not deploy or enable it. Normative details, ownership and test entrypoints are in [CONTRACT.md](CONTRACT.md).
-
-Revision task `task_3a5bcac6859b`, dispatch `ctx_3353fc619460`, responds to the independent [G1 FAIL review](G1_REVIEW.md). That report is unchanged and still identifies the rejected bytes; **revision 2 needs independent re-review, not an author-declared PASS**. Coordinator chose the smaller v1: no new global artist rename endpoint/name-alias system and no dirty recommendation edits. Only CONTRACT and DECISIONS are writable for this revision.
+> **Статус:** принятые решения (v1). Нормативные детали и контракты: [CONTRACT.md](CONTRACT.md). Эксплуатация: [CDN_RUNBOOK.md](CDN_RUNBOOK.md).
 
 ## Choices and rationale
 
