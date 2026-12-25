@@ -216,6 +216,7 @@ function pickRecommendation(plan, seed, playable, played, history, oldest, artis
 // Use the closest rank across all heard openings as a soft similarity signal.
 function localOpening(plan, choices, probes) {
   if (!plan?.groups?.length) return null;
+  const heard = new Set(probes);
   const closeness = new Map();
   for (const probe of probes) {
     const nearby = plan.next[probe] ?? [];
@@ -225,15 +226,18 @@ function localOpening(plan, choices, probes) {
   }
   let best = Infinity;
   let pick = null;
-  for (const [members, weight] of plan.groups) {
+  for (const [members, first, retry = first] of plan.groups) {
+    const weight = probes.length ? retry : first;
     const eligible = members.filter(key => choices.has(key));
     if (!eligible.length) continue;
     const key = eligible.reduce((a, b) => (closeness.get(a) ?? 0) <= (closeness.get(b) ?? 0) ? a : b);
-    const novelty = Math.exp(-8 * (closeness.get(key) ?? 0) ** 2);
+    const similarity = members.some(member => heard.has(member)) ? 1 :
+      eligible.reduce((sum, member) => sum + (closeness.get(member) ?? 0), 0) / eligible.length;
+    const novelty = Math.exp(-8 * similarity ** 2);
     const cost = -Math.log(1 - Math.random()) / (weight * novelty);
     if (cost < best) {
       best = cost;
-      pick = { key, source: 'local_start' };
+      pick = { key, source: 'local_start', group: eligible };
     }
   }
   return pick;
@@ -327,8 +331,8 @@ export async function selectLocalWaveTracks(
       pick = available.find(item => item.lastPlayed === pick.lastPlayed && item.artist && item.artist !== artist) ?? pick;
     }
     if (!seed && available.length > 1) {
-      // Keep the choice within the personal plan or saved Wave reserve.
-      const recommended = new Set([...(plan?.starts ?? []), ...reserveIds]);
+      // Artwork and lyrics can break ties only inside the chosen direction.
+      const recommended = new Set(proposal?.group ?? [...(plan?.starts ?? []), ...reserveIds]);
       const alternatives = available.filter(item => recommended.has(id(item.track)));
       pick = await preparedOpening(session, pick, alternatives.length ? alternatives : available);
     }

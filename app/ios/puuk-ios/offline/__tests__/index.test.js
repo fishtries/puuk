@@ -2105,6 +2105,58 @@ test('offline restarts use saved groups and both heard openings without banning 
   }
 });
 
+test('one unlisted neighbour cannot bring a dismissed offline group straight back', async () => {
+  const api = require('../../shared/api/api');
+  const { refreshWavePlan } = require('../wavePlan');
+  const session = await login('wave-repeat', { origin: 'https://wave-repeat.test', userId: '17' });
+  const ids = ['heard', 'close', 'edge', 'indie', 'next', 'third'];
+  for (const id of ids) await publishTrack(session, { id });
+  const fetch = jest.spyOn(api, 'authFetch').mockResolvedValue({
+    ok: true, json: async () => ({
+      starts: [], blocked: [],
+      next: { heard: ['close'], indie: ['next'] },
+      groups: [[ids.slice(0, 3), 10], [ids.slice(3), 1]],
+    }),
+  });
+  const random = jest.spyOn(Math, 'random').mockReturnValue(0.5);
+  try {
+    await refreshWavePlan(session, new AbortController().signal);
+    const { tracks } = await selectLocalWaveTracks(session, { probes: ['heard'] });
+    expect(tracks.slice(0, 2).map(track => track.id)).toEqual(['indie', 'next']);
+    expect(tracks.map(track => track.id)).toContain('edge');
+  } finally {
+    fetch.mockRestore();
+    random.mockRestore();
+  }
+});
+
+test('a saved plan uses the separate restart weight only after an audible attempt', async () => {
+  const api = require('../../shared/api/api');
+  const { refreshWavePlan } = require('../wavePlan');
+  const session = await login('wave-retry', { origin: 'https://wave-retry.test', userId: '17' });
+  const ids = ['heard', 'a', 'b', 'c', 'd', 'e', 'f'];
+  for (const id of ids) await publishTrack(session, { id });
+  const fetch = jest.spyOn(api, 'authFetch').mockResolvedValue({
+    ok: true, json: async () => ({
+      starts: [], blocked: [],
+      next: { heard: ['a', 'b', 'c'] },
+      groups: [[['a', 'b', 'c'], 50, 0.5], [['d', 'e', 'f'], 0.2, 0.2]],
+    }),
+  });
+  const random = jest.spyOn(Math, 'random').mockReturnValue(0.5);
+  try {
+    await refreshWavePlan(session, new AbortController().signal);
+    mockReopenDatabase();
+    const first = await selectLocalWaveTracks(session, {});
+    expect(first.tracks[0].id).toBe('a');
+    const retry = await selectLocalWaveTracks(session, { probes: ['heard'] });
+    expect(retry.tracks[0].id).toBe('d');
+  } finally {
+    fetch.mockRestore();
+    random.mockRestore();
+  }
+});
+
 test('local openings rotate after process restart without playback history', async () => {
   const session = await login('opening-rotation', { origin: 'https://rotation.test', userId: '17' });
   for (const id of ['a', 'b', 'c']) await publishTrack(session, { id });

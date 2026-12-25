@@ -59,10 +59,11 @@ export async function refreshWavePlan(session, signal, force = false) {
         throw new Error('Invalid Wave neighbors');
       next[id] = neighbors;
     }
-    for (const [members, weight] of plan.groups ?? []) {
+    for (const [members, weight, retry = weight] of plan.groups ?? []) {
       if (!Array.isArray(members) || !members.every(key => allowed.has(key)) ||
-          !Number.isFinite(weight) || weight <= 0) throw new Error('Invalid Wave group');
-      groups.push([members, weight]);
+          !Number.isFinite(weight) || weight <= 0 ||
+          !Number.isFinite(retry) || retry <= 0) throw new Error('Invalid Wave group');
+      groups.push([members, weight, retry]);
     }
     ranked.push(...plan.starts);
     blocked.push(...plan.blocked);

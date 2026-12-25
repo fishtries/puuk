@@ -1248,31 +1248,67 @@ describe('usePlayerController', () => {
     expect(queueIds()).toEqual(['c']);
   });
 
+  test('sync after a restart carries the dismissed opening but keeps the new one as the seed', async () => {
+    const batches = [[{ id: 'house' }], [{ id: 'vacations' }, { id: 'old', duration: 3600 }]];
+    authFetch.mockImplementation(async url => ({
+      ok: true, json: async () => isWaveStart(url) ? batches.shift() : [{ id: 'indie', duration: 3600 }],
+    }));
+    for (let i = 0; i < 2; i++) {
+      await act(async () => controller.startWave());
+      await act(async () => confirmWaveStart());
+    }
+    await act(async () => notifyOfflineIndex({ type: 'interactions-drained', session: mockSession }));
+    const query = new URL(authFetch.mock.lastCall[0], 'https://puuk.app').searchParams;
+    expect(query.get('current_track_id')).toBe('vacations');
+    expect(query.getAll('probe_track_ids')).toEqual(['house']);
+    expect(queueIds()).toEqual(['indie']);
+  });
+
+  const playBriefly = async () => {
+    const requestId = defaultPlaybackCoordinator.play.mock.lastCall[2].requestId;
+    const status = mockPlayerInstance.addListener.mock.calls.filter(([name]) => name === 'playbackStatusUpdate')
+      .at(-1)[1];
+    for (const currentTime of [0, 0.1]) {
+      defaultPlaybackCoordinator.handleNativeStatus.mockReturnValueOnce({
+        requestId, accepted: true, didStart: currentTime > 0, intent: 'play',
+      });
+      status({ nativeEvent: 'progress', nativeIntent: 'play', isLoaded: true, playing: true, currentTime });
+    }
+  };
+
+  test('two early Next presses steer sync without replacing the selected song or launching another Wave', async () => {
+    const songs = ['house1', 'house2', 'vacations', 'indie', 'more'].map(id => ({ id, duration: 240 }));
+    let response = songs;
+    authFetch.mockImplementation(async () => ({ ok: true, json: async () => response }));
+    await act(async () => controller.startWave());
+    for (const n of [1, 2]) {
+      await act(playBriefly);
+      await act(async () => controller.fetchNextTrack());
+      response = songs.slice(n + 1);
+      await act(async () => notifyOfflineIndex({ type: 'interactions-drained', session: mockSession }));
+      const query = new URL(authFetch.mock.lastCall[0], 'https://puuk.app').searchParams;
+      expect(query.get('current_track_id')).toBe(songs[n].id);
+      expect(query.getAll('probe_track_ids')).toEqual(n === 1 ? [] : ['house1', 'house2']);
+    }
+    expect(authFetch.mock.calls.filter(([url]) => isWaveStart(url))).toHaveLength(1);
+    expect(controller.currentTrack.id).toBe('vacations');
+    expect(queueIds()).toEqual(['indie', 'more']);
+  });
+
   test('without prefetch, audible restarts and normal skips share a search but send different outcomes', async () => {
     const { recordOutcome } = require('../../offline/outbox/runtime');
-    const play = async () => {
-      const requestId = defaultPlaybackCoordinator.play.mock.lastCall[2].requestId;
-      const status = mockPlayerInstance.addListener.mock.calls.filter(([name]) => name === 'playbackStatusUpdate')
-        .at(-1)[1];
-      for (const currentTime of [0, 0.1]) {
-        defaultPlaybackCoordinator.handleNativeStatus.mockReturnValueOnce({
-          requestId, accepted: true, didStart: currentTime > 0, intent: 'play',
-        });
-        status({ nativeEvent: 'progress', nativeIntent: 'play', isLoaded: true, playing: true, currentTime });
-      }
-    };
     const head = id => ({ id, duration: 240, wave_trace: { source: 'group', allow_preview: false } });
     const batches = [[head('a')], [head('b'), { id: 'c' }, { id: 'd' }, { id: 'e' }]];
     authFetch.mockImplementation(async url => ({
       ok: true, json: async () => isWaveStart(url) ? batches.shift() : [],
     }));
     await act(async () => controller.startWave());
-    await act(play);
+    await act(playBriefly);
     const starts = () => authFetch.mock.calls.map(([url]) => url).filter(isWaveStart);
     expect(starts()).toHaveLength(1);
     await act(async () => controller.startWave());
     expect(new URL(starts()[1], 'https://puuk.app').searchParams.getAll('probe_track_ids')).toEqual(['a']);
-    await act(play);
+    await act(playBriefly);
     await act(async () => controller.fetchNextTrack());
     expect(controller.currentTrack.id).toBe('c');
     expect(starts()).toHaveLength(2);
@@ -1373,7 +1409,7 @@ describe('usePlayerController', () => {
       selectLocalWaveTracks.mockResolvedValue({ tracks: [{ id: 'ready' }, { id: 'also-ready' }], reserveIds: new Set(['ready']) });
       authFetch.mockImplementation(url => isWaveStart(url)
         ? new Promise(resolve => {
-          reply = () => resolve({ ok: true, json: async () => [{ id: 'ready' }, { id: 'fresh', duration: 3600 }] });
+          reply = (id = 'ready') => resolve({ ok: true, json: async () => [{ id }, { id: 'fresh', duration: 3600 }] });
         })
         : Promise.resolve({ ok: true, json: async () => [] }));
     });
@@ -1417,6 +1453,34 @@ describe('usePlayerController', () => {
       const url = authFetch.mock.calls.map(([path]) => path).filter(isWaveStart).at(-1);
       expect(new URL(url, 'https://puuk.app').searchParams.getAll('probe_track_ids')).toEqual(['ready']);
       expect(controller.currentTrack.id).toBe('other');
+    });
+
+    test.each(['ok', 'offline', 'switched'])('a different late opening never seeds the local continuation (%s)', async state => {
+      let start;
+      await act(async () => { start = controller.startWave(); });
+      await act(async () => jest.advanceTimersByTimeAsync(120));
+      await start;
+      expect(controller.currentTrack.id).toBe('ready');
+      if (state === 'switched')
+        await act(async () => controller.playTrackList([{ id: 'manual' }, { id: 'next' }]));
+      authFetch.mockResolvedValue({
+        ok: state === 'ok', status: 503,
+        json: async () => [{ id: 'local-neighbour', duration: 3600 }],
+      });
+      await act(async () => { reply('unheard-house'); });
+      const requests = authFetch.mock.calls.map(([url]) => url).filter(url => url.includes('/wave/queue'));
+      if (state === 'switched') {
+        expect(requests).toHaveLength(1);
+        expect(queueIds()).toEqual(['next']);
+        return;
+      }
+      expect(requests).toHaveLength(2);
+      const query = new URL(requests[1], 'https://puuk.app').searchParams;
+      expect(query.get('mode')).toBe('mix');
+      expect(query.get('current_track_id')).toBe('ready');
+      expect(query.getAll('exclude_track_ids')).toContain('recent');
+      expect(controller.currentTrack.id).toBe('ready');
+      expect(queueIds()).toEqual([state === 'ok' ? 'local-neighbour' : 'also-ready']);
     });
 
     test.each(['play', 'switch'])('slow recommendations arrive after local playback (%s)', async action => {

@@ -1,3 +1,4 @@
+import { DeviceEventEmitter } from 'react-native';
 async function mockResolveMedia(track) { const headers = this._getHeadersAsyncFn ? await this._getHeadersAsyncFn() : {}; return { uri: this._resolveServerUrl() + '/api/stream/' + (track.id ?? track.track_id), headers, delivery: 'direct', usableUntil: Infinity }; }
 import React from 'react';
 import TestRenderer, { act } from 'react-test-renderer';
@@ -1215,6 +1216,25 @@ describe('usePlayerController with accepted real coordinator', () => {
     await advance(1000);
     expect(mockPlayer.replaceWithAttempt).toHaveBeenCalledTimes(installs);
     expect(controller.currentTrack.id).toBe('A');
+  });
+
+  test('saved metadata survives returning to a track and updates queued copies', async () => {
+    await act(async () => {
+      controller.playTrackList([track('A'), track('B'), { ...track('A'), playlist_entry_id: 7 }]);
+      await flush();
+    });
+    const saved = { id: 'A', title: 'Edited', coverArt: '/api/cover/A?v=2' };
+    await act(async () => {
+      mockPlayer.emit(mockPlayer.event({ nativeEvent: 'finish', didJustFinish: true, currentTime: 100 }));
+      await flush();
+    });
+    expect(controller.currentTrack.id).toBe('B');
+    await act(async () => {
+      DeviceEventEmitter.emit('PUUK_TRACK_UPDATED', { ...saved, playlist_entry_id: 3 });
+    });
+    expect(controller.upNextQueue[0]).toMatchObject({ ...saved, playlist_entry_id: 7 });
+    await act(async () => { await controller.playPreviousTrack(true); await flush(); });
+    expect(controller.currentTrack).toMatchObject(saved);
   });
 
   test('accepted finish advances exactly once even with duplicate events and React didJustFinish', async () => {

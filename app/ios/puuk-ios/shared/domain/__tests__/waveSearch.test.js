@@ -64,3 +64,88 @@ test('late or stale previews cannot replace a different selection', async () => 
     clock.mockRestore();
   }
 });
+
+test('continuations remember the sound left behind, including a restart from a non-opening song', () => {
+  const search = new WaveSearch();
+  const episode = trackId => ({ context: 'wave', recommended: true, trackId });
+  const first = episode('house');
+  search.select(null, first, true);
+  search.heard(first);
+  expect(search.dismissed).toEqual([]);
+  const next = episode('another-house');
+  search.select(first, next, false);
+  expect(search.restartProbes(next)).toEqual(['house']); // not yet heard
+  next.play = {};
+  expect(search.restartProbes(next)).toEqual(['house', 'another-house']);
+  const chosen = episode('vacations');
+  search.select(next, chosen, true);
+  search.heard(chosen);
+  expect(search.dismissed).toEqual(['house', 'another-house']);
+  let playing = chosen;
+  for (const id of ['second', 'third', 'fourth']) {
+    search.finish(playing);
+    playing.finished = 'finish';
+    const item = episode(id);
+    search.select(playing, item, false);
+    playing = item;
+  }
+  expect(search.dismissed).toEqual([]);
+  playing.play = {};
+  expect(search.restartProbes(playing)).toEqual(['fourth']);
+  search.select(playing, episode('other'), true);
+  expect(search.dismissed).toEqual(['fourth']);
+  search.select(null, { context: 'manual' }, false);
+  expect(search.dismissed).toEqual([]);
+});
+
+test('only consecutive early skips of different, audible recommendations steer the next refresh', () => {
+  const search = new WaveSearch();
+  const song = (trackId, extra) => ({ context: 'wave', trackId, duration: 160, recommended: true,
+    play: {}, listenSeconds: 4, ...extra });
+  const first = song('one');
+  search.select(null, first, true);
+  search.heard(first);
+  search.skip(first);
+  search.skip(first);
+  expect(search.dismissed).toEqual([]);
+  for (const override of [{ recommended: false }, { listenSeconds: 45 }, { duration: 6 }, { play: null }]) {
+    search.skip(song('interruption', override));
+    search.skip(first);
+    expect(search.dismissed).toEqual([]);
+  }
+  search.skip(song('two'));
+  expect(search.dismissed).toEqual(['one', 'two']);
+  search.reset();
+  expect(search.dismissed).toEqual([]);
+});
+
+test.each([true, false])('three new finishes clear skips in an ongoing Wave (restored=%s)', restored => {
+  const search = new WaveSearch();
+  let current;
+  function select(trackId, opening = false) {
+    const next = { context: 'wave', recommended: true, trackId, play: {}, duration: 180, listenSeconds: 2 };
+    search.select(current, next, opening);
+    current = next;
+  }
+  function finish() {
+    search.finish(current);
+    current.finished = 'finish';
+  }
+  for (const id of ['one', 'two', 'three']) {
+    select(id, !restored && !current);
+    finish();
+  }
+  const oldId = search.id;
+  for (const id of ['skip1', 'skip2']) {
+    select(id);
+    search.skip(current);
+  }
+  for (const id of ['four', 'five', 'six']) {
+    select(id);
+    expect(search.dismissed).toEqual(['skip1', 'skip2']);
+    finish();
+  }
+  expect(search.dismissed).toEqual([]);
+  select('fresh', true);
+  expect(search.id).not.toBe(oldId);
+});
