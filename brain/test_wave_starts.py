@@ -84,6 +84,44 @@ def test_all_heard_starts_demote_neighbours_but_do_not_ban_a_misclassified_track
     assert index.shortlist(snap, {'2-1', '2-2', '2-0', '1-2'}, set(), set(), probes) == ['0-1']
 
 
+def test_restart_leaves_a_past_winner_even_if_one_track_in_it_sounds_different():
+    # Both edges are close to the group centre but far from one another.
+    # One such outlier used to make the entire winning group look novel.
+    ids = ['middle', 'heard', 'similar', 'edge', 'a', 'b', 'c']
+    vectors = np.array([[.8, .6, 0], [1, 0, 0], [1, 0, 0], [.28, .96, 0],
+                        [0, 0, 1], [0, 0, 1], [0, 0, 1]], dtype=np.float32)
+    index = starts.WaveCatalog(ids, vectors)
+    snap = snapshot([event(tid, i, search=str(n)) for n in range(10)
+                     for i, tid in enumerate(ids[:3])], likes=['a'])
+    assert [len(g) for g in index.groups] == [4, 3]
+    rng = random.Random(5)
+    def changes(probes):
+        return sum(index.shortlist(snap, set(), set(), set(), probes, rng=rng)[0] in ids[4:]
+                   for _ in range(200))
+    assert changes(set()) < 15
+    assert changes({'heard'}) > 165
+    # Only the heard ID is forbidden, even if the whole collection is one style.
+    assert set(index.shortlist(snap, set(ids[4:]), set(), set(), {'heard'})) == {'middle', 'similar', 'edge'}
+    assert changes(set()) < 15
+
+
+def test_restart_limits_total_history_when_one_style_spans_multiple_groups():
+    ids = ['a', 'b', 'c', 'd', 'e', 'f', 'indie1', 'indie2', 'indie3']
+    vectors = np.repeat(np.array([[1., 0, 0], [.6, .8, 0], [0, 0, 1]], dtype=np.float32), 3, axis=0)
+    index = starts.WaveCatalog(ids, vectors)
+    snap = snapshot([event(ids[3 * (n % 2) + i], i, search=str(n)) for n in range(60)
+                     for i in range(3)], likes=['indie1'])
+    first, retry = zip(*index.weight_pairs(snap))
+    assert sum(first) == pytest.approx(60 + starts.KNOWN_PRIOR)
+    assert sum(retry) == pytest.approx(2 * starts.KNOWN_PRIOR)
+    rng = random.Random(37)
+    def samples(probes):
+        return sum(index.shortlist(snap, set(), set(), set(), probes, rng=rng)[0].startswith('indie')
+                   for _ in range(200))
+    assert samples(set()) < 5
+    assert samples({'b'}) > 150
+
+
 @pytest.fixture
 def listener():
     db.init_db()
@@ -155,6 +193,48 @@ def test_prepared_start_does_not_change_rotation_or_history_and_seed_really_play
     assert not taste_snapshot(user)['events']
 
 
+def test_refresh_keeps_the_new_direction_ahead_of_dismissed_music_only_during_search(listener, monkeypatch):
+    user, ids, api = listener
+    heard, related, other, current, neighbour, followup = ids
+    vectors = np.repeat(np.eye(2, dtype=np.float32), 3, axis=0)
+    monkeypatch.setattr(starts, 'catalog', starts.WaveCatalog(ids, vectors))
+    monkeypatch.setattr(route, 'retrieve_track_point', lambda tid: [SimpleNamespace(id=tid)])
+    def mix(uid, seed, restart, limit, hard, recent, queued, *, trace):
+        assert seed.id == current and not restart
+        assert not hard
+        order = [key for key in [heard, related, neighbour, other, followup] if key not in hard][:limit]
+        for i, key in enumerate(order, 1):
+            trace[key] = dict(anchor_id=current, source='current', mix_position=i)
+        return [SimpleNamespace(id=tid, payload={}, score=.9) for tid in order]
+    monkeypatch.setattr(route.wave_mix, 'mixed_queue', mix)
+    def nearby(**kwargs):
+        assert kwargs['current_track_id'] == current and kwargs['personal_mix']
+        assert kwargs['dislike_ids'] == {heard}
+        return [SimpleNamespace(id=tid, payload={}, score=.9) for tid in (related, neighbour, other, followup)]
+    monkeypatch.setattr(route, 'get_smart_recommendations', nearby)
+    params = dict(mode='mix', current_track_id=current, explain=True)
+    result = api.get('/api/wave/queue', params=dict(params, probe_track_ids=[heard])).json()
+    assert [row['id'] for row in result] == [neighbour, followup, related, other]
+    assert result[0]['wave_trace']['mix_position'] == 2
+    assert result[0]['wave_trace']['server_position'] == 1
+    assert api.get('/api/wave/queue', params=params).json()[0]['id'] == heard
+    assert not db.get_user_dislike_ids(user)
+
+
+def test_refresh_can_still_escape_when_the_current_song_matches_the_skips(listener, monkeypatch):
+    _, ids, api = listener
+    heard, related, current, different, _, _ = ids
+    vectors = np.repeat(np.eye(2, dtype=np.float32), 3, axis=0)
+    monkeypatch.setattr(starts, 'catalog', starts.WaveCatalog(ids, vectors))
+    monkeypatch.setattr(route, 'retrieve_track_point', lambda tid: [SimpleNamespace(id=tid)])
+    def mix(uid, seed, restart, limit, hard, recent, queued, *, trace):
+        assert seed.id == current and hard == {heard}
+        return [SimpleNamespace(id=tid, score=.9, payload={}) for tid in (related, different)]
+    monkeypatch.setattr(route.wave_mix, 'mixed_queue', mix)
+    params = dict(mode='mix', current_track_id=current, probe_track_ids=[heard])
+    assert [row['id'] for row in api.get('/api/wave/queue', params=params).json()] == [different, related]
+
+
 def test_tiny_or_stale_catalog_keeps_exclusions_on_fallback(listener, monkeypatch):
     user, ids, api = listener
     calls = []
@@ -223,6 +303,7 @@ def test_local_qdrant_index_queue_and_download_plan_share_playable_directions(li
         assert recent_openings(user) == [tracks[0]['id']]
         plan = api.post('/api/wave/offline-plan', json={'track_ids': ids}).json()
         assert len(plan['groups']) == 1 and set(plan['groups'][0][0]) == set(ids[:3])
+        assert plan['groups'][0][1:] == [starts.UNEXPLORED_PRIOR, starts.UNEXPLORED_PRIOR]
         assert ids[5] not in plan['next']
         assert not taste_snapshot(user)['events']
 

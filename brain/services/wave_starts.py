@@ -90,10 +90,11 @@ class WaveCatalog:
                 free[members] = False
                 self.groups.append(members)
 
-    def weights(self, snapshot):
+    def weight_pairs(self, snapshot):
+        """Return first-launch and restart weights from the same listening window."""
         known, wins = evidence(snapshot)
-        # All weak evidence combined gets less weight than one successful
-        # search. A hundred one-off plays must not swamp the winning runs.
+        # On the first launch, all weak evidence combined gets less weight
+        # than one successful search, even with hundreds of one-off plays.
         scores = []
         for group in self.groups:
             votes = sum(wins[self.ids[i]] for i in group)
@@ -102,29 +103,64 @@ class WaveCatalog:
         unknown = scores.count(None)
         prior = KNOWN_PRIOR / max(1, len(scores) - unknown)
         discovery = UNEXPLORED_PRIOR / max(1, unknown)
-        return [score + prior if score is not None else discovery for score in scores]
+        # On an explicit change, different groups can still reflect the same
+        # past mood. Give all past wins together at most the familiar prior.
+        total = sum(votes for votes in scores if votes is not None)
+        scale = KNOWN_PRIOR / max(1, total)
+        return [(votes + prior, votes * scale + prior) if votes is not None
+                else (discovery, discovery) for votes in scores]
+
+    def weights(self, snapshot, *, restart=False):
+        return [retry if restart else first for first, retry in self.weight_pairs(snapshot)]
+
+    def _probe_similarity(self, vectors, probes):
+        """Nearest audible attempt for each track, including ungrouped tracks."""
+        similarity = np.zeros(len(vectors), dtype=np.float32)
+        for key in probes:
+            i = self.index.get(key)
+            if i is None:
+                continue
+            np.maximum(similarity, np.einsum('ij,j->i', vectors, self.vectors[i]), out=similarity)
+        return similarity
+
+    def changed_direction(self, current, probes):
+        """Only anchor a new run when both sides of the comparison are known."""
+        i = self.index.get(current)
+        if i is None or not any(key in self.index for key in probes):
+            return False
+        return self._probe_similarity(self.vectors[i:i + 1], probes)[0] < MIN_SIMILARITY
+
+    def defer_repeats(self, tracks, probes):
+        """Preserve mix order within both tiers and keep a playable fallback."""
+        if not probes or len(tracks) < 2:
+            return tracks
+        rows = [self.index[str(p.id)] for p in tracks if str(p.id) in self.index]
+        if not rows:
+            return tracks
+        close = self._probe_similarity(self.vectors[rows], probes) >= MIN_SIMILARITY
+        later = {self.ids[i] for i, repeat in zip(rows, close) if repeat}
+        return sorted(tracks, key=lambda p: str(p.id) in later)
 
     def shortlist(self, snapshot, hard, recent, queued, probes, *, rng=random):
-        """Sample a direction once, then rank its possible opening tracks.
-
-        The best available track sets a group's novelty. A large collection
-        of similar tracks cannot buy extra tickets in the draw.
-        """
+        """Draw a direction first and rank individual recordings within it."""
         forbidden = hard | probes | snapshot['dislikes']
-        tried = [self.index[key] for key in probes if key in self.index]
-        similarity = np.zeros(len(self.ids), dtype=np.float32)
-        for i in tried:
-            np.maximum(similarity, np.einsum('ij,j->i', self.vectors, self.vectors[i]), out=similarity)
+        similarity = self._probe_similarity(self.vectors, probes)
         novelty = np.exp(-SIMILARITY_COST * similarity**2)
         choices, weights = [], []
-        for group, weight in zip(self.groups, self.weights(snapshot)):
+        for group, weight in zip(self.groups, self.weights(snapshot, restart=bool(probes))):
             candidates = [i for i in group if self.ids[i] not in forbidden]
             if not candidates:
                 continue
             fresh = [i for i in candidates if self.ids[i] not in queued and self.ids[i] not in recent]
             eligible = fresh or [i for i in candidates if self.ids[i] not in queued] or candidates
             choices.append(eligible)
-            weights.append(weight * max(novelty[eligible]) * (1. if fresh else .1))
+            # One outlier must not make a whole familiar group look new.
+            # Keep heard groups eligible if the library has no better options.
+            if probes:
+                heard = any(self.ids[i] in probes for i in group)
+                close = 1. if heard else float(similarity[eligible].mean())
+                weight *= np.exp(-SIMILARITY_COST * close**2)
+            weights.append(weight * (1. if fresh else .1))
         if not choices:
             return []
         picks = rng.choices(choices, weights=weights, k=1)[0]

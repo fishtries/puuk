@@ -38,8 +38,8 @@ def rank_downloads(user_id, track_ids, client):
     catalog = WaveCatalog(tracks, audio) if WAVE_GROUP_STARTS_ENABLED else None
     if catalog and catalog.groups:
         plan['groups'] = [
-            [[tracks[i] for i in group], weight]
-            for group, weight in zip(catalog.groups, catalog.weights(taste_snapshot(user_id)))
+            [[tracks[i] for i in group], first, retry]
+            for group, (first, retry) in zip(catalog.groups, catalog.weight_pairs(taste_snapshot(user_id)))
         ]
     profile = get_or_compute_user_embedding(user_id, client)
     affinity = np.zeros(len(tracks))

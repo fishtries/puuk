@@ -77,10 +77,11 @@ def _group_queue(catalog, inputs, limit, hard, recent, queued, probes, preview, 
     result = [SimpleNamespace(id=tid, payload=first.payload or {}, score=1.)]
     if limit > 1:
         try:
-            result.extend(get_smart_recommendations(
+            neighbours = get_smart_recommendations(
                 tid, limit - 1, first, dislike_ids=hard | probes, exclude_ids=recent,
                 queued_ids=queued, user_id=user_id, personal_mix=True, inputs=inputs,
-            ))
+            )
+            result.extend(catalog.defer_repeats(neighbours, probes))
         except (ApiException, OSError):
             # The player can refill from this head after a transient outage.
             logging.getLogger(__name__).warning('Wave continuation unavailable', exc_info=True)
@@ -201,9 +202,10 @@ def get_wave_queue_endpoint(
     recent = _normalize_exclude_ids(exclude_track_ids)
     queued = _normalize_exclude_ids(queued_track_ids)
     trace = {} if explain else None
+    probes = _normalize_exclude_ids(probe_track_ids)
     if restart:
         recommendations = _start_queue(user_id, previous_track_id, limit, hard, recent, queued, trace=trace,
-                                       probes=_normalize_exclude_ids(probe_track_ids), preview=preview)
+                                       probes=probes, preview=preview)
     else:
         try:
             existing = retrieve_track_point(current_track_id)
@@ -212,17 +214,27 @@ def get_wave_queue_endpoint(
         if not existing:
             raise HTTPException(status_code=404, detail=f"Трек {current_track_id} не найден.")
         queued.discard(current_track_id)
-        if mode == "mix":
-            recommendations = wave_mix.mixed_queue(user_id, existing[0], False, limit, hard, recent, queued, trace=trace)
+        mix = mode == "mix"
+        catalog = wave_starts.catalog
+        if mix:
+            probes.discard(current_track_id)
+            hard = hard | probes
+        # A sync after two skips would otherwise insert a contrasting past
+        # favourite just two songs into a newly discovered direction.
+        if mix and (not probes or catalog is None or not catalog.changed_direction(current_track_id, probes)):
+            recommendations = wave_mix.mixed_queue(user_id, existing[0], False, limit, hard,
+                                                    recent, queued, trace=trace)
         else:
             recommendations = get_smart_recommendations(
                 current_track_id=current_track_id, limit=limit, existing_track=existing,
                 dislike_ids=hard, exclude_ids=recent, queued_ids=queued, user_id=user_id,
-                personalization_weight=WAVE_PERSONALIZATION_WEIGHT,
+                personalization_weight=WAVE_PERSONALIZATION_WEIGHT, personal_mix=mix,
             )
             if explain:
                 trace = {str(p.id): dict(anchor_id=current_track_id, source='current', mix_position=i)
                          for i, p in enumerate(recommendations, 1)}
+        if mix and catalog is not None and probes:
+            recommendations = catalog.defer_repeats(recommendations, probes)
 
     if not recommendations:
         return []
