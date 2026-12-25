@@ -28,26 +28,28 @@
 .brand span{font:750 clamp(94px,12vw,224px)/1 var(--display);letter-spacing:-0.018em;text-shadow:0 6px 40px #0005;transform:translateY(-.1em)}
 .modal{position:relative;width:min(390px,82%);padding:40px 0;margin-right:10%}
 [data-mandatory=false] .modal{margin:0;padding:28px;width:min(440px,94%);background:#19191b;border-radius:26px}
-.header{display:flex;align-items:center;justify-content:space-between;margin-bottom:16px}
+.header{display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:space-between;margin-bottom:16px}
 .title{font:700 44px/1.12 var(--display);letter-spacing:-.035em}
 .closeBtn,.secret button{display:grid;place-items:center;width:42px;height:42px;border-radius:50%;color:#bbb}
 .closeBtn:hover,.secret button:hover{background:#ffffff14;color:white}
 .form,.fieldGroup{display:grid;gap:20px;min-width:0}
 .fieldGroup{gap:9px}
-.hint{color:#b6b6bc;font-size:17px;line-height:1.5;max-width:350px}
+.botPrompt { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
+.hint{flex:1 1 185px;color:#b6b6bc;font-size:17px;line-height:1.5;max-width:350px}
 .hint code{color:var(--accent-color);font:600 1em var(--display);user-select:all}
 .botLink {
   display: flex;
   align-items: center;
   justify-content: center;
-  gap: 9px;
-  min-height: 48px;
-  margin-bottom: 10px;
+  gap: 6px;
+  min-height: 44px;
+  padding: 0 13px;
+  flex: none;
   border-radius: 100px;
   background: #ffdab91a;
   border: 1px solid #ffdab93d;
   color: var(--accent-color);
-  font: 600 16px/20px var(--display);
+  font: 600 14px/20px var(--display);
   text-decoration: none;
   transition: background .16s, transform .16s;
 }

@@ -109,19 +109,22 @@ export const LoginModal: React.FC<{ mandatory?: boolean; onCancelDestination?: (
             <form onSubmit={handleSubmit} className={styles.form}>
               {authMode === 'code' ? (
                 <div className={styles.fieldGroup} key="telegram">
-                  <a
-                    className={styles.botLink}
-                    href="https://t.me/music_to_puuk_bot?text=%2Fcode"
-                    target="_blank"
-                    rel="noopener noreferrer"
-                  >
-                    <TelegramIcon size={20} />
-                    Открыть бота в Telegram
-                    <ArrowUpRight size={17} aria-hidden="true" />
-                  </a>
-                  <p id="puuk-code-help" className={styles.hint}>
-                    Отправьте боту <code>/code</code> и введите шесть цифр из ответа.
-                  </p>
+                  <div className={styles.botPrompt}>
+                    <p id="puuk-code-help" className={styles.hint}>
+                      Отправьте <code>/code</code> боту и введите код из ответа.
+                    </p>
+                    <a
+                      className={styles.botLink}
+                      aria-label="Открыть бота в Telegram"
+                      href="https://t.me/music_to_puuk_bot?text=%2Fcode"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                    >
+                      <TelegramIcon size={18} />
+                      Открыть бота
+                      <ArrowUpRight size={15} aria-hidden="true" />
+                    </a>
+                  </div>
                   <label className={styles.digits}>
                     <input type="text" id="puuk-code" aria-label="Одноразовый код" autoComplete="one-time-code" inputMode="numeric"
                       aria-describedby="puuk-code-help" value={telegramCode}
