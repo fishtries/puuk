@@ -67,6 +67,7 @@ class TelegramImports:
         self.music_dir = music_dir
         self.workers = workers
         self.pending = defaultdict(set)
+        self.batch_notices = {}
         self.message_locks = WeakValueDictionary()
         self.dirty = set()
         self.delivery_after = {}
@@ -129,7 +130,21 @@ class TelegramImports:
                     await message.answer(str(exc))
                     return
                 if added is not None:
-                    await message.answer(f'Файлов в альбоме · {added}', disable_notification=True)
+                    # Telegram delivers each attachment separately, often concurrently.
+                    key = (message.chat.id, telegram_id, user['id'])
+                    notice = object()
+                    self.batch_notices[key] = notice
+                    try:
+                        await asyncio.sleep(0.6)
+                        if self.batch_notices.get(key) is notice:
+                            await message.answer(
+                                f'Файлов в альбоме · {added}\n'
+                                'Если отправили все треки, напишите «Готово», чтобы начать импорт.',
+                                disable_notification=True,
+                            )
+                    finally:
+                        if self.batch_notices.get(key) is notice:
+                            del self.batch_notices[key]
                     return
         await self._submit(message, request, 'server')
 
@@ -152,6 +167,7 @@ class TelegramImports:
         if not files:
             await message.answer('Чтобы собрать альбом из нескольких файлов, начните с /album.')
             return
+        self.batch_notices.pop((message.chat.id, telegram_id, user['id']), None)
         if await self._submit(message, {'attachments': list(files.values())}, 'server'):
             self.jobs.finish_batch(message.chat.id, telegram_id, user['id'])
 

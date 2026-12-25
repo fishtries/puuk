@@ -291,6 +291,31 @@ class TestPhase4TelegramBot(unittest.TestCase):
             imports = TelegramImports(None, get_puuk_user, os.path.join(state, 'queue.db'), state)
             asyncio.run(verify(imports))
 
+    def test_album_burst_reports_total_and_waits_for_done(self):
+        async def verify(imports):
+            key = (self.tg_id, self.tg_id, self.user_id)
+            imports.jobs.start_batch(*key)
+            answer = AsyncMock(return_value=SimpleNamespace(message_id=20))
+            def message(i):
+                return SimpleNamespace(
+                    from_user=SimpleNamespace(id=self.tg_id), chat=SimpleNamespace(id=self.tg_id),
+                    message_id=i, reply_to_message=None, answer=answer,
+                    audio=SimpleNamespace(file_name=f'{i}.mp3', file_id=str(i), file_size=100),
+                )
+            await asyncio.gather(*(imports.attachment(message(i)) for i in range(1, 11)))
+            answer.assert_awaited_once()
+            self.assertIn('· 10', answer.await_args.args[0])
+            self.assertIn('Готово', answer.await_args.args[0])
+            self.assertFalse(imports.batch_notices)
+            self.assertEqual(len(imports.jobs.batch_files(*key)), 10)
+            await imports.finish_album(message(11))
+            self.assertIsNone(imports.jobs.batch_files(*key))
+            self.assertEqual(len(imports.jobs.outstanding(self.tg_id, self.user_id)), 1)
+
+        with tempfile.TemporaryDirectory() as state:
+            imports = TelegramImports(None, get_puuk_user, Path(state) / 'queue.db', state)
+            asyncio.run(verify(imports))
+
     def test_09_import_cards_show_progress_and_partial_results(self):
         with tempfile.TemporaryDirectory() as state:
             root = Path(state)
