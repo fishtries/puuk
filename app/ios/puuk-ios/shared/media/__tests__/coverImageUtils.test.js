@@ -126,6 +126,22 @@ describe('components/CoverImage and utils', () => {
       } finally { fetch.mockRestore(); }
     });
 
+    it('uses the saved cover version online and keeps local artwork offline', async () => {
+      const local = jest.spyOn(artwork, 'getOfflineCoverUri').mockReturnValue('file:///old.jpg');
+      const fetch = jest.spyOn(api, 'authFetch').mockResolvedValue({
+        ok: true, json: async () => ({ ticket: 'new' }),
+      });
+      try {
+        const uri = '/api/cover/abcd?v=2';
+        await expect(resolveLockScreenCover(uri, { offlineOnly: true })).resolves.toBe('file:///old.jpg');
+        await expect(resolveLockScreenCover(uri)).resolves.toContain('v=2&size=512&ct=new');
+        expect(fetch).toHaveBeenCalledTimes(1);
+      } finally {
+        local.mockRestore();
+        fetch.mockRestore();
+      }
+    });
+
     it('reads downloaded artwork without fetching a ticket, including during offline playback', async () => {
       const fetch = jest.spyOn(api, 'authFetch');
       const local = jest.spyOn(artwork, 'getOfflineCoverUri').mockReturnValue('file:///covers/song.jpg');

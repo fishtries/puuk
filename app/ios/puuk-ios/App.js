@@ -290,9 +290,6 @@ function AppContent() {
             areTrackIdsEqual(t, updated) ? { ...t, ...updated } : t,
           ),
         );
-        if (areTrackIdsEqual(currentTrack, updated)) {
-          setCurrentTrack((prev) => (prev ? { ...prev, ...updated } : prev));
-        }
       },
     );
     const subDeleted = DeviceEventEmitter.addListener(
@@ -309,7 +306,7 @@ function AppContent() {
       subUpdated.remove();
       subDeleted.remove();
     };
-  }, [currentTrack, setCurrentTrack, setTracks]);
+  }, [setTracks]);
 
   useSavedCreditsSync(currentTrack, currentUser);
 

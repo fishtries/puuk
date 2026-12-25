@@ -1,6 +1,6 @@
 import React from 'react';
 import TestRenderer, { act } from 'react-test-renderer';
-import { ActionSheetIOS, Alert, Modal, TouchableOpacity } from 'react-native';
+import { ActionSheetIOS, Alert, DeviceEventEmitter, Modal, TouchableOpacity } from 'react-native';
 import TrackEditScreen from '../TrackEditScreen';
 import AlbumEditScreen from '../../albums/AlbumEditScreen';
 import { setTrackArtists, setAlbumArtists } from '../../../shared/api/artistCredits';
@@ -84,7 +84,14 @@ test.each([
   expect(ImagePicker.requestMediaLibraryPermissionsAsync).not.toHaveBeenCalled();
   expect(ImagePicker.getMediaLibraryPermissionsAsync).not.toHaveBeenCalled();
   expect(tree.root.findByProps({ source: 'draft-cover' })).toBeDefined();
+  const emit = jest.spyOn(DeviceEventEmitter, 'emit');
+  if (kind === 'track') {
+    authFetch.mockResolvedValueOnce({ ok: true, json: async () => ({ track: { coverArt: '/api/cover/t?v=2' } }) });
+  }
   await press(tree.root, save);
+  if (kind === 'track') {
+    expect(emit).toHaveBeenCalledWith('PUUK_TRACK_UPDATED', expect.objectContaining({ coverArt: '/api/cover/t?v=2' }));
+  }
   expect(authFetch.mock.calls.find(([, options]) => options?.method === 'PATCH')[1].body)
     .toMatchObject({ cover_action: 'replace', cover_base64: 'data:image/jpeg;base64,abc' });
   await act(async () => tree.unmount());

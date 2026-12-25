@@ -292,7 +292,7 @@ export default function TrackEditScreen({ route, navigation }) {
         track_number: rawPos || null,
         album_track_position: parsedPos,
         coverArt:
-          coverAction === 'remove' ? null : coverPreview || track.coverArt,
+          coverAction === 'remove' ? null : savedData?.track?.coverArt || coverPreview || track.coverArt,
       });
       if (edited.current.lyrics || selectedLrclib) {
         DeviceEventEmitter.emit('PUUK_LYRICS_UPDATED', {

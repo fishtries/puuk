@@ -134,7 +134,9 @@ export async function resolveLockScreenCover(rawUri, { offlineOnly = false } = {
   const uri = resolveCoverUri(rawUri, { size: 512 });
   if (!uri) return undefined;
   const cached = getOfflineCoverUri(uri);
-  if (cached) return cached;
+  // The downloaded file is keyed only by track ID and may predate an edit.
+  if (cached && (offlineOnly || isOffline() || !new URL(uri).searchParams.has('v')))
+    return cached;
   if (offlineOnly) return uri.startsWith('file:') ? uri : undefined;
   if (!isServerCoverUri(uri)) return uri;
   const url = new URL(uri);
@@ -142,8 +144,9 @@ export async function resolveLockScreenCover(rawUri, { offlineOnly = false } = {
   const generation = getAuthSessionGeneration();
   const response = await authFetch(url.pathname + '/ticket', {
     method: 'POST', timeout: 2000, retry: 0, redirect: 'error', cache: 'no-store',
-  });
-  if (!response.ok || response.redirected) return undefined;
+  }).catch(() => null);
+  if (generation !== getAuthSessionGeneration()) return undefined;
+  if (!response?.ok || response.redirected) return cached || undefined;
   const { ticket } = await response.json();
   if (generation !== getAuthSessionGeneration() || !ticket || typeof ticket !== 'string') return undefined;
   url.searchParams.set('ct', ticket);
