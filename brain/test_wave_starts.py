@@ -196,12 +196,15 @@ def test_prepared_start_does_not_change_rotation_or_history_and_seed_really_play
 def test_refresh_keeps_the_new_direction_ahead_of_dismissed_music_only_during_search(listener, monkeypatch):
     user, ids, api = listener
     heard, related, other, current, neighbour, followup = ids
+    # Catalog-wide review blocks outlive a search and are independent of this listener.
+    blocked = str(uuid.uuid4())
+    monkeypatch.setattr(route, 'blocked_track_ids', lambda: {blocked})
     vectors = np.repeat(np.eye(2, dtype=np.float32), 3, axis=0)
     monkeypatch.setattr(starts, 'catalog', starts.WaveCatalog(ids, vectors))
     monkeypatch.setattr(route, 'retrieve_track_point', lambda tid: [SimpleNamespace(id=tid)])
     def mix(uid, seed, restart, limit, hard, recent, queued, *, trace):
         assert seed.id == current and not restart
-        assert not hard
+        assert hard == {blocked}
         order = [key for key in [heard, related, neighbour, other, followup] if key not in hard][:limit]
         for i, key in enumerate(order, 1):
             trace[key] = dict(anchor_id=current, source='current', mix_position=i)
@@ -209,7 +212,7 @@ def test_refresh_keeps_the_new_direction_ahead_of_dismissed_music_only_during_se
     monkeypatch.setattr(route.wave_mix, 'mixed_queue', mix)
     def nearby(**kwargs):
         assert kwargs['current_track_id'] == current and kwargs['personal_mix']
-        assert kwargs['dislike_ids'] == {heard}
+        assert kwargs['dislike_ids'] == {blocked, heard}
         return [SimpleNamespace(id=tid, payload={}, score=.9) for tid in (related, neighbour, other, followup)]
     monkeypatch.setattr(route, 'get_smart_recommendations', nearby)
     params = dict(mode='mix', current_track_id=current, explain=True)
@@ -224,11 +227,13 @@ def test_refresh_keeps_the_new_direction_ahead_of_dismissed_music_only_during_se
 def test_refresh_can_still_escape_when_the_current_song_matches_the_skips(listener, monkeypatch):
     _, ids, api = listener
     heard, related, current, different, _, _ = ids
+    blocked = str(uuid.uuid4())
+    monkeypatch.setattr(route, 'blocked_track_ids', lambda: {blocked})
     vectors = np.repeat(np.eye(2, dtype=np.float32), 3, axis=0)
     monkeypatch.setattr(starts, 'catalog', starts.WaveCatalog(ids, vectors))
     monkeypatch.setattr(route, 'retrieve_track_point', lambda tid: [SimpleNamespace(id=tid)])
     def mix(uid, seed, restart, limit, hard, recent, queued, *, trace):
-        assert seed.id == current and hard == {heard}
+        assert seed.id == current and hard == {blocked, heard}
         return [SimpleNamespace(id=tid, score=.9, payload={}) for tid in (related, different)]
     monkeypatch.setattr(route.wave_mix, 'mixed_queue', mix)
     params = dict(mode='mix', current_track_id=current, probe_track_ids=[heard])
