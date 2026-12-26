@@ -392,9 +392,17 @@ test('Library shows the saved overlay while the in-flight rating attempt blocks 
   }
 });
 
+jest.mock('react-native-gesture-handler', () => ({
+  ...jest.requireActual('react-native-gesture-handler'),
+  GestureDetector: 'GestureDetector',
+}));
+
 jest.mock('react-native-reanimated', () => {
   const { View } = require('react-native');
   return { __esModule: true, default: { createAnimatedComponent: Comp => Comp, View },
+    ReduceMotion: { System: 'system' },
+    useSharedValue: value => ({ value }),
+    useAnimatedStyle: fn => fn(),
     FadeInDown: { delay: () => ({ duration: () => ({}) }) },
     FadeInRight: { delay: () => ({ duration: () => ({}) }) },
     LinearTransition: { springify: () => ({}) } };

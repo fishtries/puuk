@@ -18,39 +18,50 @@ function pinFile({ serverUrl, userId }) {
   return { owner, name, file: new File(Paths.document, name + '.json') };
 }
 
-// Built-in cards have a fixed order ahead of timestamped pins.
-export const defaultLibraryPins = Object.freeze({
-  favorites: 1,
-  downloaded: 1,
-});
+export const defaultLibraryPins = Object.freeze(['favorites', 'downloaded']);
 const validKey = /^(favorites|downloaded|(album|artist|playlist)-.+)$/;
 
 async function read(scope) {
-  if (!scope) return {};
-  if (!scope.file.exists) return { ...defaultLibraryPins };
+  if (!scope) return [];
+  if (!scope.file.exists) return defaultLibraryPins;
   const text = await scope.file.text();
   let data;
   try {
     data = JSON.parse(text);
   } catch {
-    return { ...defaultLibraryPins };
+    return defaultLibraryPins;
   }
-  if (data?.owner !== scope.owner || !data.pins)
-    return { ...defaultLibraryPins };
-  const pins = Object.fromEntries(
-    Object.entries(data.pins).filter(
-      ([key, time]) =>
-        validKey.test(key) && Number.isSafeInteger(time) && time > 0,
-    ),
+  if (data?.owner !== scope.owner) return defaultLibraryPins;
+  if (data.version === 3) {
+    if (!Array.isArray(data.order)) return defaultLibraryPins;
+    return [
+      ...new Set(
+        data.order.filter(
+          (key) => typeof key === 'string' && validKey.test(key),
+        ),
+      ),
+    ];
+  }
+
+  // Earlier versions displayed built-ins first, followed by newest pins.
+  // Only v2 allowed the built-ins to be explicitly unpinned.
+  if (!data.pins) return defaultLibraryPins;
+  const keys = Object.keys(data.pins).filter(
+    (key) =>
+      validKey.test(key) &&
+      Number.isSafeInteger(data.pins[key]) &&
+      data.pins[key] > 0,
   );
-  // Unversioned files only contained user collections. In v2 an absent
-  // built-in means the user explicitly unpinned it, even when pins is empty.
-  return data.version === 2 ? pins : { ...defaultLibraryPins, ...pins };
+  const builtIns = defaultLibraryPins.filter(
+    (key) => data.version !== 2 || keys.includes(key),
+  );
+  const custom = keys.filter((key) => !defaultLibraryPins.includes(key));
+  return [...builtIns, ...custom.sort((a, b) => data.pins[b] - data.pins[a])];
 }
 
-async function writePins(scope, pins) {
+async function writePins(scope, order) {
   const temp = new File(Paths.document, scope.name + '.tmp');
-  await temp.write(JSON.stringify({ version: 2, owner: scope.owner, pins }));
+  await temp.write(JSON.stringify({ version: 3, owner: scope.owner, order }));
   try {
     await temp.move(scope.file, { overwrite: true });
   } catch (error) {
@@ -65,33 +76,54 @@ export function loadPinnedCollections(account) {
   return serialize(() => read(pinFile(account)));
 }
 
-export function togglePinnedCollection(account, key) {
+function updatePins(account, change) {
   return serialize(async () => {
     const scope = pinFile(account);
-    if (!scope || !validKey.test(key)) throw new Error('Invalid library pin');
-    const pins = await read(scope);
-    if (pins[key]) {
-      delete pins[key];
-    } else {
-      // Preserve tap order even within one millisecond or after a clock change.
-      pins[key] = Object.values(pins).reduce(
-        (next, time) => Math.max(next, time + 1),
-        Date.now(),
-      );
-    }
-    await writePins(scope, pins);
-    return pins;
+    if (!scope) throw new Error('Invalid library account');
+    const current = await read(scope);
+    const next = change(current);
+    if (next !== current) await writePins(scope, next);
+    return next;
   });
 }
 
+export function togglePinInOrder(order, key) {
+  if (typeof key !== 'string' || !validKey.test(key))
+    throw new Error('Invalid library pin');
+  if (order.includes(key)) return order.filter((pin) => pin !== key);
+
+  // Keep any leading built-ins in place without moving manually sorted cards.
+  let index = 0;
+  if (defaultLibraryPins.includes(key)) {
+    if (key === 'downloaded' && order[0] === 'favorites') index = 1;
+  } else {
+    while (defaultLibraryPins.includes(order[index])) index++;
+  }
+  return [...order.slice(0, index), key, ...order.slice(index)];
+}
+
+export function togglePinnedCollection(account, key) {
+  return updatePins(account, (order) => togglePinInOrder(order, key));
+}
+
 export function removePinnedCollection(account, key) {
-  return serialize(async () => {
-    const scope = pinFile(account);
-    if (!scope || !validKey.test(key)) return {};
-    const pins = await read(scope);
-    if (!pins[key]) return pins;
-    delete pins[key];
-    await writePins(scope, pins);
-    return pins;
-  });
+  return updatePins(account, (order) =>
+    order.includes(key) ? order.filter((pin) => pin !== key) : order,
+  );
+}
+
+// Use identities, not visible indices. Some pins may still be loading or
+// unavailable offline, and a removal may have been queued before this move.
+export function movePin(order, key, targetKey) {
+  const from = order.indexOf(key);
+  const to = order.indexOf(targetKey);
+  if (from < 0 || to < 0 || from === to) return order;
+  const next = [...order];
+  next.splice(from, 1);
+  next.splice(to, 0, key);
+  return next;
+}
+
+export function movePinnedCollection(account, key, targetKey) {
+  return updatePins(account, (order) => movePin(order, key, targetKey));
 }

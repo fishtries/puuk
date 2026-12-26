@@ -44,6 +44,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { SymbolView } from 'expo-symbols';
 import { BlurView } from 'expo-blur';
 import { MenuView } from '@react-native-menu/menu';
+import { Gesture, GestureDetector } from 'react-native-gesture-handler';
 import NativeSegmentedControl from '@react-native-segmented-control/segmented-control';
 
 import CoverImage from '../../shared/media/CoverImage';
@@ -61,7 +62,14 @@ import {
 
 import * as Haptics from 'expo-haptics';
 import { getSettings } from '../../shared/storage/settings';
-import { defaultLibraryPins, loadPinnedCollections, togglePinnedCollection } from './pinnedCollections';
+import {
+  defaultLibraryPins,
+  loadPinnedCollections,
+  movePin,
+  movePinnedCollection,
+  togglePinnedCollection,
+} from './pinnedCollections';
+import PinnedGrid from './PinnedGrid';
 
 const libraryFilters = [
   { value: 'all', label: 'libraryAll', emptyLabel: 'libraryEmpty' },
@@ -116,10 +124,11 @@ function LibrarySymbol({ name, fallback, size, color = libraryColors.secondaryTe
 
 function LibraryCollectionCard({
   type, menuProps, title, detail, cover, coverWidth, symbol, fallback,
-  accentColor, pinnedLabel, compact, onPress,
+  accentColor, pinnedLabel, compact, hasHandle, onPress,
 }) {
   const Menu = collectionMenus[type] ?? EntityPreviewMenu;
   const singleLineTitle = compact && !type;
+  const narrow = hasHandle && coverWidth < 180;
   const label = detail || pinnedLabel;
   const image = cover || type === 'album' ? (
     <CoverImage
@@ -138,7 +147,9 @@ function LibraryCollectionCard({
   const subtitle = !!label && (
     <Text
       style={compact ? styles.featuredDetail : styles.playlistCardSubtitle}
-      numberOfLines={type ? 1 : 2}
+      numberOfLines={type || !detail ? 1 : 2}
+      adjustsFontSizeToFit={hasHandle && (!detail || type === 'artist')}
+      minimumFontScale={0.85}
     >
       {label}
     </Text>
@@ -150,9 +161,13 @@ function LibraryCollectionCard({
       accessibilityLabel={[title, pinnedLabel, detail].filter(Boolean).join(', ')}
       activeOpacity={0.7}
       onPress={onPress}
-      style={compact && [styles.groupedSurface, styles.featuredCard]}
+      style={compact && [styles.groupedSurface, styles.featuredCard, hasHandle && styles.withHandle]}
     >
-      <View style={[compact ? styles.featuredCover : styles.playlistCardCover, type === 'artist' && styles.artistCoverFrame]}>
+      <View style={[
+        compact ? styles.featuredCover : styles.playlistCardCover,
+        narrow && styles.narrowFeaturedCover,
+        type === 'artist' && styles.artistCoverFrame,
+      ]}>
         {image}
       </View>
       <View style={compact && styles.featuredText}>
@@ -232,6 +247,13 @@ export default function LibraryScreen({
     markTabTrace(isLoading ? 'library-placeholder-commit' : 'library-content-commit');
   }, [isLoading]);
   const listRef = useRef(null);
+  const listViewport = useRef({ offset: 0, height: 0, bottomInset });
+  const showGrid = !searchTerm && !isLoading;
+  React.useLayoutEffect(() => {
+    listViewport.current.bottomInset = bottomInset;
+    if (!showGrid) listViewport.current.offset = 0;
+  }, [showGrid, bottomInset]);
+  const scrollGesture = useMemo(() => Gesture.Native(), []);
   const libraryAbortRef = useRef(null);
   const userGenerationRef = useRef(0);
   const wasActiveRef = useRef(isActive);
@@ -253,12 +275,17 @@ export default function LibraryScreen({
   const account = useMemo(() => ({ serverUrl, userId }), [serverUrl, userId]);
   const activeAccount = useRef(null);
   const [pinState, setPinState] = useState(null);
-  const pins = pinState?.account === account ? pinState.pins : defaultLibraryPins;
+  const order = pinState?.account === account ? pinState.pins : defaultLibraryPins;
+  const pins = useMemo(() => new Set(order), [order]);
+  const pinRevision = useRef(0);
 
   const refreshPins = useCallback(() => {
     if (!canLoad || userId == null || activeAccount.current !== account) return;
+    const revision = ++pinRevision.current;
     loadPinnedCollections(account).then(loaded => {
-      if (activeAccount.current === account) setPinState({ account, pins: loaded });
+      if (activeAccount.current === account && revision === pinRevision.current) {
+        setPinState({ account, pins: loaded });
+      }
     }).catch(() => console.warn('[Library] Could not read pins'));
   }, [account, canLoad, userId]);
 
@@ -269,18 +296,35 @@ export default function LibraryScreen({
     return () => { activeAccount.current = null; };
   }, [account, canLoad, userId, refreshPins]);
 
-  const togglePin = useCallback(async key => {
+  const savePins = useCallback(async (operation, optimisticOrder) => {
     if (activeAccount.current !== account) return;
+    const revision = ++pinRevision.current;
+    if (optimisticOrder) setPinState({ account, pins: optimisticOrder });
+    try {
+      const updated = await operation(account);
+      if (activeAccount.current !== account || revision !== pinRevision.current) return;
+      if (optimisticOrder?.length === updated.length && updated.every((key, i) => key === optimisticOrder[i])) return;
+      setPinState({ account, pins: updated });
+    } catch {
+      if (activeAccount.current !== account || revision !== pinRevision.current) return;
+      if (optimisticOrder) setPinState({ account, pins: order });
+      refreshPins();
+      Alert.alert(translate('saveFailed'));
+    }
+  }, [account, order, translate, refreshPins]);
+
+  const togglePin = useCallback(key => {
     if (getSettings().hapticsEnabled ?? true) {
       Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
     }
-    try {
-      const updated = await togglePinnedCollection(account, key);
-      if (activeAccount.current === account) setPinState({ account, pins: updated });
-    } catch {
-      if (activeAccount.current === account) Alert.alert(translate('saveFailed'));
-    }
-  }, [account, translate]);
+    return savePins(scope => togglePinnedCollection(scope, key));
+  }, [savePins]);
+
+  const movePinned = useCallback((key, targetKey) => {
+    const next = movePin(order, key, targetKey);
+    if (next === order) return;
+    return savePins(scope => movePinnedCollection(scope, key, targetKey), next);
+  }, [order, savePins]);
 
   const { featured, saved } = useMemo(() => {
     const builtIns = [
@@ -308,14 +352,13 @@ export default function LibraryScreen({
       title: playlist.name,
       date: libraryDate(playlist.created_at),
     }));
-    const pinned = [];
-    const saved = builtIns.filter(item => !pins[item.key]);
-    for (const item of [...albums, ...artists, ...lists]) {
-      if (pins[item.key]) pinned.push(item);
+    const pinned = new Map();
+    const saved = [];
+    for (const item of [...builtIns, ...albums, ...artists, ...lists]) {
+      if (pins.has(item.key)) pinned.set(item.key, item);
       else saved.push(item);
     }
-    pinned.sort((a, b) => pins[b.key] - pins[a.key]);
-    const featured = [...builtIns.filter(item => pins[item.key]), ...pinned];
+    const featured = order.map(key => pinned.get(key)).filter(Boolean);
     const sort = sortIndex === 1
       ? (a, b) => (a.title ?? '').localeCompare(b.title ?? '', language, { sensitivity: 'base' })
       : (a, b) => (b.date ?? Number.MAX_SAFE_INTEGER) - (a.date ?? Number.MAX_SAFE_INTEGER);
@@ -323,7 +366,7 @@ export default function LibraryScreen({
       Number(a.entity?.is_saved === false) - Number(b.entity?.is_saved === false) || sort(a, b)
     );
     return { featured, saved };
-  }, [savedAlbums, savedArtists, playlists, pins, sortIndex, language, translate]);
+  }, [savedAlbums, savedArtists, playlists, pins, order, sortIndex, language, translate]);
   const gridItems = useMemo(() => filter === 'all' ? saved
     : saved.filter(item => item.type === filter), [saved, filter]);
   const allPinned = !gridItems.length && featured.some(item =>
@@ -657,7 +700,7 @@ export default function LibraryScreen({
   }));
   const sortLabel = `${translate('librarySort')}, ${sortActions[sortIndex].title}`;
   const filterLabels = libraryFilters.map(({ label }) => translate(label));
-  const compactSort = width < (language === 'ru' ? 410 : 365) || fontScale > 1.15;
+  const compactSort = layoutWidth < (language === 'ru' ? 410 : 365) || fontScale > 1.15;
   const sortButtonContent = (
     <>
       <LibrarySymbol name="arrow.up.arrow.down" fallback="swap-vertical" size={15} color={secondaryControlLabel} />
@@ -674,9 +717,9 @@ export default function LibraryScreen({
     });
   };
 
-  const renderCollection = useCallback((item, compact = false) => {
+  const renderCollection = useCallback((item, compact = false, hasHandle = false) => {
     const { key, type, entity, title } = item;
-    const pinned = !!pins[key];
+    const pinned = pins.has(key);
     const id = pinned ? 'unpin' : 'pin';
     const extraActions = [{ id, title: translate(id), image: pinned ? 'pin.slash' : 'pin' }];
     const menuProps = {
@@ -688,6 +731,7 @@ export default function LibraryScreen({
     };
     const card = {
       compact,
+      hasHandle,
       coverWidth,
       accentColor: actionColor,
       type: entity ? type : undefined,
@@ -862,50 +906,59 @@ export default function LibraryScreen({
           <TabContentPlaceholder library="full" />
         </View>
       ) : (
-        <FlatList
-          ref={listRef}
-          data={gridItems}
-          numColumns={2}
-          keyExtractor={collectionKey}
-          columnWrapperStyle={styles.gridRow}
-          renderItem={renderGridCell}
-          contentContainerStyle={[
-            styles.scrollContent,
-            { paddingBottom: bottomInset + 16 },
-          ]}
-          showsVerticalScrollIndicator={false}
-          refreshControl={
-            <RefreshControl
-              refreshing={isRefreshing}
-              onRefresh={onRefresh}
-              tintColor={actionColor}
-            />
-          }
-          ListHeaderComponent={
-            <>
-              {featured.length > 0 && (
-                <View style={styles.featuredGrid} testID="library-featured">
-                  {featured.map(item => (
-                    <View key={item.key} style={styles.featuredCell}>
-                      {renderCollection(item, true)}
-                    </View>
-                  ))}
-                </View>
-              )}
-              <Text accessibilityRole="header" style={[styles.sectionTitle, styles.savedTitle]}>
-                {translate('librarySaved')}
+        <GestureDetector gesture={scrollGesture}>
+          <FlatList
+            ref={listRef}
+            onLayout={({ nativeEvent }) => { listViewport.current.height = nativeEvent.layout.height; }}
+            onScroll={({ nativeEvent }) => { listViewport.current.offset = nativeEvent.contentOffset.y; }}
+            scrollEventThrottle={16}
+            data={gridItems}
+            numColumns={2}
+            keyExtractor={collectionKey}
+            columnWrapperStyle={styles.gridRow}
+            renderItem={renderGridCell}
+            contentContainerStyle={[
+              styles.scrollContent,
+              { paddingBottom: bottomInset + 16 },
+            ]}
+            showsVerticalScrollIndicator={false}
+            refreshControl={
+              <RefreshControl
+                refreshing={isRefreshing}
+                onRefresh={onRefresh}
+                tintColor={actionColor}
+              />
+            }
+            ListHeaderComponent={
+              <>
+                {featured.length > 0 && (
+                  <PinnedGrid
+                    key={JSON.stringify([serverUrl, userId])}
+                    items={featured}
+                    active={isActive}
+                    renderCollection={renderCollection}
+                    onMove={movePinned}
+                    gap={gridGap}
+                    listRef={listRef}
+                    viewport={listViewport}
+                    scrollGesture={scrollGesture}
+                  />
+                )}
+                <Text accessibilityRole="header" style={[styles.sectionTitle, styles.savedTitle]}>
+                  {translate('librarySaved')}
+                </Text>
+                {savedFilters}
+              </>
+            }
+            ListEmptyComponent={currentUser && collectionStatus === 'loading' ? (
+              <TabContentPlaceholder library="grid" />
+            ) : (
+              <Text style={styles.emptyText}>
+                {translate(allPinned ? 'libraryAllPinned' : libraryFilters.find(({ value }) => value === filter).emptyLabel)}
               </Text>
-              {savedFilters}
-            </>
-          }
-          ListEmptyComponent={currentUser && collectionStatus === 'loading' ? (
-            <TabContentPlaceholder library="grid" />
-          ) : (
-            <Text style={styles.emptyText}>
-              {translate(allPinned ? 'libraryAllPinned' : libraryFilters.find(({ value }) => value === filter).emptyLabel)}
-            </Text>
-          )}
-        />
+            )}
+          />
+        </GestureDetector>
       )}
     </View>
   );
@@ -1009,16 +1062,9 @@ const styles = StyleSheet.create({
   searchRow: {
     flexDirection: 'row',
   },
-  featuredGrid: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    marginHorizontal: -gridGap / 2,
-    rowGap: gridGap,
-    marginBottom: 18,
-  },
-  featuredCell: {
-    width: '50%',
-    paddingHorizontal: gridGap / 2,
+  withHandle: {
+    paddingRight: 28,
+    gap: 6,
   },
   featuredCard: {
     flexDirection: 'row',
@@ -1035,6 +1081,10 @@ const styles = StyleSheet.create({
     overflow: 'hidden',
     alignItems: 'center',
     justifyContent: 'center',
+  },
+  narrowFeaturedCover: {
+    width: 40,
+    height: 40,
   },
   featuredText: {
     flex: 1,
