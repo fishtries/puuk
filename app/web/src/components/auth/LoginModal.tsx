@@ -1,6 +1,7 @@
-import React, { useState } from 'react';
-import { motion, AnimatePresence } from 'framer-motion';
-import { X, Lock, ArrowRight, ArrowUpRight, Eye, EyeOff } from 'lucide-react';
+import React, { useLayoutEffect, useRef, useState } from 'react';
+import { motion, AnimatePresence, useIsPresent, useReducedMotion } from 'framer-motion';
+import { X, Lock, ArrowRight, ArrowUpRight, Eye, EyeOff, LoaderCircle } from 'lucide-react';
+import { ApiRequestError } from '../../api/client';
 import { usePlayerStore } from '../../store/usePlayerStore';
 import { useAuthStore } from '../../store/useAuthStore';
 import { Aurora } from '../../../preview/Aurora';
@@ -15,21 +16,72 @@ function TelegramIcon({ size }: { size: number }) {
   );
 }
 
+const settle = { type: 'spring', stiffness: 280, damping: 33 } as const;
+
+function LoginFields({ mode, children, onMeasure }: React.PropsWithChildren<{
+  mode: 'code' | 'password';
+  onMeasure: (height: number) => void;
+}>) {
+  const present = useIsPresent();
+  const reduced = useReducedMotion();
+  const fields = useRef<HTMLDivElement>(null);
+  const offset = mode === 'code' ? -10 : 10;
+
+  // Only the incoming panel drives the height, including wrapped hints and errors.
+  useLayoutEffect(() => {
+    const panel = fields.current;
+    if (!present || !panel) return;
+    const measure = () => onMeasure(panel.getBoundingClientRect().height);
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(panel);
+    panel.querySelector('input')?.focus();
+    return () => observer.disconnect();
+  }, [present, onMeasure]);
+
+  return (
+    <motion.div
+      ref={fields}
+      inert={!present}
+      aria-hidden={!present}
+      className={styles.modePanel}
+      data-mode={mode}
+      initial={reduced ? false : { opacity: 0, x: offset }}
+      animate={{ opacity: 1, x: 0 }}
+      transition={{ x: settle, opacity: { duration: 0.22, delay: mode === 'password' ? 0.13 : 0.08, ease: 'easeOut' } }}
+      exit={reduced ? undefined : { opacity: 0, x: offset, transition: { duration: 0.12, ease: 'easeOut' } }}
+    >
+      {children}
+    </motion.div>
+  );
+}
+
 export const LoginModal: React.FC<{ mandatory?: boolean; onCancelDestination?: () => void }> = ({
   mandatory = false,
   onCancelDestination,
 }) => {
+  const reduced = useReducedMotion();
   const isLoginOpen = usePlayerStore((state) => state.isLoginOpen);
   const setIsLoginOpen = usePlayerStore((state) => state.setIsLoginOpen);
 
+  const [panelHeight, setPanelHeight] = useState<number>();
   const [authMode, setAuthMode] = useState<'code' | 'password'>('code');
+  const digits = useRef<HTMLLabelElement>(null);
   const [telegramCode, setTelegramCode] = useState('');
   const [username, setUsername] = useState('');
-  const [visible,setVisible]=useState(false);
+  const [visible, setVisible] = useState(false);
   const [password, setPassword] = useState('');
   const [localError, setLocalError] = useState<string | null>(null);
 
   const { login, loginWithTelegramCode, isLoading, error: authError } = useAuthStore();
+
+  function shakeCode() {
+    if (reduced) return;
+    digits.current?.animate(
+      [0, -7, 6, -4, 2, 0].map(x => ({ transform: `translateX(${x}px)`, easing: 'ease-in-out' })),
+      { duration: 420 },
+    );
+  }
 
   function selectMode(mode: 'code' | 'password') {
     setLocalError(null);
@@ -43,17 +95,19 @@ export const LoginModal: React.FC<{ mandatory?: boolean; onCancelDestination?: (
     setLocalError(null);
   };
 
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
+  async function submitLogin(code: string) {
+    // Enter and automatic submission can arrive before React disables the button.
+    if (useAuthStore.getState().isLoading) return;
     setLocalError(null);
 
     try {
       if (authMode === 'code') {
-        if (telegramCode.length!==6) {
+        if (code.length !== 6) {
+          shakeCode();
           setLocalError('Введите все шесть цифр кода');
           return;
         }
-        await loginWithTelegramCode(telegramCode.trim());
+        await loginWithTelegramCode(code);
       } else {
         if (!username.trim() || !password) {
           setLocalError('Заполните имя пользователя и пароль');
@@ -62,10 +116,29 @@ export const LoginModal: React.FC<{ mandatory?: boolean; onCancelDestination?: (
         await login({ username: username.trim(), password });
       }
       handleClose();
-    } catch {
-      // Handled by store
+    } catch (error) {
+      // Keep the code available for manual retry after a network failure.
+      if (authMode === 'code' && error instanceof ApiRequestError && [400, 401].includes(error.status)) {
+        setTelegramCode('');
+        digits.current?.control?.focus();
+        shakeCode();
+      }
     }
-  };
+  }
+
+  function changeCode(event: React.ChangeEvent<HTMLInputElement>) {
+    const code = event.currentTarget.value.replace(/\D/g, '').slice(0, 6);
+    if (code === telegramCode) return;
+    setTelegramCode(code);
+    setLocalError(null);
+    if (authError) useAuthStore.setState({ error: null });
+    if (code.length === 6) void submitLogin(code);
+  }
+
+  function handleSubmit(event: React.FormEvent) {
+    event.preventDefault();
+    void submitLogin(telegramCode);
+  }
 
   return (
     <AnimatePresence>
@@ -84,10 +157,10 @@ export const LoginModal: React.FC<{ mandatory?: boolean; onCancelDestination?: (
           <motion.div
             className={styles.modal}
             onClick={(e) => e.stopPropagation()}
-            initial={{ opacity: 0, scale: 0.95, y: 16 }}
-            animate={{ opacity: 1, scale: 1, y: 0 }}
-            exit={{ opacity: 0, scale: 0.95, y: 16 }}
-            transition={{ duration: 0.22, ease: [0.23, 1, 0.32, 1] }}
+            initial={reduced ? false : { opacity: 0, y: 14 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={reduced ? undefined : { opacity: 0, y: 8 }}
+            transition={{ y: settle, opacity: { duration: 0.2 } }}
             role="dialog"
             aria-modal="true"
             aria-label="Вход в аккаунт"
@@ -106,82 +179,143 @@ export const LoginModal: React.FC<{ mandatory?: boolean; onCancelDestination?: (
               )}
             </header>
 
-            <form onSubmit={handleSubmit} className={styles.form}>
-              {authMode === 'code' ? (
-                <div className={styles.fieldGroup} key="telegram">
-                  <div className={styles.botPrompt}>
-                    <p id="puuk-code-help" className={styles.hint}>
-                      Отправьте <code>/code</code> боту и введите код из ответа.
-                    </p>
-                    <a
-                      className={styles.botLink}
-                      aria-label="Открыть бота в Telegram"
-                      href="https://t.me/music_to_puuk_bot?text=%2Fcode"
-                      target="_blank"
-                      rel="noopener noreferrer"
-                    >
-                      <TelegramIcon size={18} />
-                      Открыть бота
-                      <ArrowUpRight size={15} aria-hidden="true" />
-                    </a>
-                  </div>
-                  <label className={styles.digits}>
-                    <input type="text" id="puuk-code" aria-label="Одноразовый код" autoComplete="one-time-code" inputMode="numeric"
-                      aria-describedby="puuk-code-help" value={telegramCode}
-                      onChange={e=>{setTelegramCode(e.target.value.replace(/\D/g,'').slice(0,6));setLocalError(null)}}
-                      onClick={e=>{const el=e.currentTarget;el.setSelectionRange(el.value.length,el.value.length)}}
-                      autoFocus/>
-                    {Array.from({length:6},(_,i)=><span key={i} aria-hidden="true" data-active={i===Math.min(5,telegramCode.length)}>{telegramCode[i]}</span>)}
-                  </label>
-                </div>
-              ) : (
-                <>
-                  <div className={styles.fieldGroup}>
-                    <label className={styles.label} htmlFor="puuk-user">
-                      Имя пользователя
-                    </label>
-                    <input
-                      type="text"
-                      id="puuk-user"
-                      autoComplete="username"
-                      value={username}
-                      onChange={(e) => setUsername(e.target.value)}
-                      className={styles.input}
-                      autoFocus
-                    />
-                  </div>
-                  <div className={styles.fieldGroup}>
-                    <label className={styles.label} htmlFor="puuk-password">
-                      Пароль
-                    </label>
-                    <div className={styles.secret}>
-                    <input
-                      type={visible?'text':'password'}
-                      id="puuk-password"
-                      autoComplete="current-password"
-                      value={password}
-                      onChange={(e) => setPassword(e.target.value)}
-                      className={styles.input}
-                    />
-                    <button type="button" aria-label={visible?'Скрыть пароль':'Показать пароль'} onClick={()=>setVisible(!visible)}>{visible?<EyeOff size={19}/>:<Eye size={19}/>}</button>
+            <motion.form
+              className={styles.form}
+              onSubmit={handleSubmit}
+              initial={false}
+              animate={{ height: reduced ? 'auto' : panelHeight ?? 'auto' }}
+              transition={settle}
+            >
+              <AnimatePresence initial={false}>
+                <LoginFields key={authMode} mode={authMode} onMeasure={setPanelHeight}>
+                  {authMode === 'code' ? (
+                    <>
+                      <div className={styles.botPrompt}>
+                        <p id="puuk-code-help" className={styles.hint}>
+                          Отправьте <code>/code</code> боту и введите код из ответа.
+                        </p>
+                        <a
+                          className={styles.botLink}
+                          aria-label="Открыть бота в Telegram"
+                          href="https://t.me/music_to_puuk_bot?text=%2Fcode"
+                          target="_blank"
+                          rel="noopener noreferrer"
+                        >
+                          <TelegramIcon size={18} />
+                          Открыть бота
+                          <ArrowUpRight size={15} aria-hidden="true" />
+                        </a>
+                      </div>
+                      <label ref={digits} className={styles.digits}>
+                        <input type="text" id="puuk-code" aria-label="Одноразовый код" autoComplete="one-time-code" inputMode="numeric"
+                          aria-describedby="puuk-code-help" value={telegramCode}
+                          readOnly={isLoading}
+                          onChange={changeCode}
+                          onClick={e=>{const el=e.currentTarget;el.setSelectionRange(el.value.length,el.value.length)}}
+                        />
+                        {Array.from({ length: 6 }, (_, i) => (
+                          <span key={i} aria-hidden="true" data-active={i === Math.min(5, telegramCode.length)}>
+                            <AnimatePresence custom={authError && !telegramCode ? (5 - i) * 0.025 : 0}>
+                              {telegramCode[i] && (
+                                <motion.b
+                                  key="digit"
+                                  initial={reduced ? false : { opacity: 0, y: 4 }}
+                                  animate={{ opacity: 1, y: 0, scale: 1 }}
+                                  transition={{ duration: reduced ? 0 : 0.16, ease: 'easeOut' }}
+                                  exit={reduced ? undefined : 'clear'}
+                                  variants={{
+                                    clear: (delay: number) => ({
+                                      opacity: 0, y: -6, scale: 0.86,
+                                      transition: { duration: 0.18, delay, ease: 'easeInOut' },
+                                    }),
+                                  }}
+                                >
+                                  {telegramCode[i]}
+                                </motion.b>
+                              )}
+                            </AnimatePresence>
+                          </span>
+                        ))}
+                      </label>
+                    </>
+                  ) : (
+                    <>
+                      <div className={styles.fieldGroup}>
+                        <label className={styles.label} htmlFor="puuk-user">
+                          Имя пользователя
+                        </label>
+                        <input
+                          type="text"
+                          id="puuk-user"
+                          autoComplete="username"
+                          value={username}
+                          onChange={(e) => setUsername(e.target.value)}
+                          className={styles.input}
+                        />
+                      </div>
+                      <div className={styles.fieldGroup}>
+                        <label className={styles.label} htmlFor="puuk-password">
+                          Пароль
+                        </label>
+                        <div className={styles.secret}>
+                          <input
+                            type={visible ? 'text' : 'password'}
+                            id="puuk-password"
+                            autoComplete="current-password"
+                            value={password}
+                            onChange={(e) => setPassword(e.target.value)}
+                            className={styles.input}
+                          />
+                          <button
+                            type="button"
+                            aria-label={visible ? 'Скрыть пароль' : 'Показать пароль'}
+                            onClick={() => setVisible(!visible)}
+                          >
+                            {visible ? <EyeOff size={19} /> : <Eye size={19} />}
+                          </button>
+                        </div>
+                      </div>
+                    </>
+                  )}
+
+                  {(localError || authError) && (
+                    <div className={styles.feedback}>
+                      <div role="alert" className={styles.errorAlert}>
+                        {localError || authError}
+                      </div>
+                      {authMode === 'code' && authError && telegramCode.length === 6 && (
+                        <button type="submit" className={styles.botLink}>Повторить</button>
+                      )}
                     </div>
-                  </div>
-                </>
-              )}
+                  )}
 
-              {(localError || authError) && (
-                <div role="alert" className={styles.errorAlert}>
-                  {localError || authError}
-                </div>
+                  {authMode === 'password' && (
+                    <button type="submit" className={styles.submitBtn} disabled={isLoading}>
+                      <span key={String(isLoading)} className={styles.actionLabel}>
+                        {isLoading ? <>Проверяем… <LoaderCircle className={styles.spinner} size={19} /></>
+                          : <>Войти <ArrowRight size={19} /></>}
+                      </span>
+                    </button>
+                  )}
+                </LoginFields>
+              </AnimatePresence>
+            </motion.form>
+            <button
+              type="button"
+              className={styles.switchMode}
+              disabled={isLoading}
+              onClick={() => selectMode(authMode === 'code' ? 'password' : 'code')}
+            >
+              {authMode === 'code' && isLoading ? (
+                <span role="status" className={styles.actionLabel}>
+                  <LoaderCircle className={styles.spinner} size={16} /> Проверяем код…
+                </span>
+              ) : (
+                <span key={authMode} className={styles.actionLabel}>
+                  {authMode === 'code' ? <><Lock size={16} />Войти с паролем</>
+                    : <><TelegramIcon size={18} />Войти через Telegram</>}
+                </span>
               )}
-
-              <button type="submit" className={styles.submitBtn} disabled={isLoading}>
-                <span>{isLoading ? 'Проверяем…' : 'Войти'}</span><ArrowRight size={19}/>
-              </button>
-            </form>
-            <button type="button" className={styles.switchMode} disabled={isLoading}
-              onClick={()=>selectMode(authMode==='code'?'password':'code')}>
-              {authMode==='code'? <><Lock size={16}/>Войти с паролем</>:<><TelegramIcon size={18} />Войти через Telegram</>}
             </button>
           </motion.div>
         </div>

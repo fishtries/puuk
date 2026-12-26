@@ -19,7 +19,8 @@ export default defineConfig({
     fs: { allow: [__dirname, path.resolve(__dirname, '../ios/puuk-ios/assets')] },
     proxy: {
       '/api': {
-        target: process.env.VITE_API_URL || 'http://192.168.1.117:8000',
+        // FastAPI listens on the server's loopback. Use the HTTPS gateway from dev machines.
+        target: process.env.VITE_API_URL || 'https://web.puuk.fun',
         changeOrigin: true,
       },
     },

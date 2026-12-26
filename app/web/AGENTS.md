@@ -10,7 +10,7 @@
 npm run build   # tsc -b && vite build (проверка типов + сборка)
 npm test        # node --test --experimental-strip-types 'src/**/__tests__/*.test.ts'
 npm run lint    # oxlint
-npm run dev     # Vite dev-сервер на :5173 (проксирует /api на VITE_API_URL или 192.168.1.117:8000)
+npm run dev     # Vite dev-сервер на :5173 (проксирует /api на VITE_API_URL или https://web.puuk.fun)
 ```
 
 Автономные HTML-прототипы (работают без сервера, не входят в основную сборку `dist/`):
