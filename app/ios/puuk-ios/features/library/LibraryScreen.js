@@ -61,9 +61,8 @@ import {
 
 import * as Haptics from 'expo-haptics';
 import { getSettings } from '../../shared/storage/settings';
-import { loadPinnedCollections, togglePinnedCollection } from './pinnedCollections';
+import { defaultLibraryPins, loadPinnedCollections, togglePinnedCollection } from './pinnedCollections';
 
-const emptyPins = {};
 const libraryFilters = [
   { value: 'all', label: 'libraryAll', emptyLabel: 'libraryEmpty' },
   { value: 'album', label: 'albums', emptyLabel: 'libraryNoAlbums' },
@@ -73,6 +72,11 @@ const libraryFilters = [
 const gridInset = 20;
 const gridGap = 12;
 const collectionKey = item => item.key;
+const collectionMenus = {
+  album: AlbumPreviewMenu,
+  artist: ArtistPreviewMenu,
+  playlist: PlaylistPreviewMenu,
+};
 const featuredCoverSize = 48;
 const librarySortLabels = ['librarySortByDate', 'librarySortByName'];
 const controlLabel = Platform.OS === 'ios' ? PlatformColor('label') : libraryColors.text;
@@ -110,80 +114,63 @@ function LibrarySymbol({ name, fallback, size, color = libraryColors.secondaryTe
   );
 }
 
-function FeaturedCard({ item, accentColor }) {
-  const { title, detail, cover, symbol, fallback, onPress } = item;
-  return (
-    <EntityPreviewMenu
-      preview={{ title, subtitle: detail, symbol }}
-      accessibilityRole="button"
-      accessibilityLabel={detail ? `${title}, ${detail}` : title}
-      activeOpacity={0.7}
-      onPress={onPress}
-      style={[styles.groupedSurface, styles.featuredCard]}
+function LibraryCollectionCard({
+  type, menuProps, title, detail, cover, coverWidth, symbol, fallback,
+  accentColor, pinnedLabel, compact, onPress,
+}) {
+  const Menu = collectionMenus[type] ?? EntityPreviewMenu;
+  const singleLineTitle = compact && !type;
+  const label = detail || pinnedLabel;
+  const image = cover || type === 'album' ? (
+    <CoverImage
+      source={cover}
+      style={styles.playlistCardImage}
+      previewWidth={compact ? featuredCoverSize : coverWidth}
+    />
+  ) : (
+    <LibrarySymbol
+      name={symbol}
+      fallback={fallback}
+      size={compact ? 26 : 32}
+      color={!compact && type === 'playlist' ? libraryColors.secondaryText : accentColor}
+    />
+  );
+  const subtitle = !!label && (
+    <Text
+      style={compact ? styles.featuredDetail : styles.playlistCardSubtitle}
+      numberOfLines={type ? 1 : 2}
     >
-      <View style={styles.featuredCover}>
-        {cover ? (
-          <CoverImage source={cover} style={styles.playlistCardImage} previewWidth={featuredCoverSize} />
-        ) : (
-          <LibrarySymbol name={symbol} fallback={fallback} size={26} color={accentColor} />
-        )}
-      </View>
-      <View style={styles.featuredText}>
-        <Text style={styles.featuredTitle} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.8}>
-          {title}
-        </Text>
-        {!!detail && <Text style={styles.featuredDetail} numberOfLines={2}>{detail}</Text>}
-      </View>
-    </EntityPreviewMenu>
+      {label}
+    </Text>
   );
-}
-
-function CollectionSubtitle({ text, pinned, accentColor, pinnedLabel, numberOfLines = 1 }) {
-  const label = text || (pinned ? pinnedLabel : '');
-  if (!label) return null;
-  if (!pinned) {
-    return (
-      <Text style={styles.playlistCardSubtitle} numberOfLines={numberOfLines}>
-        {label}
-      </Text>
-    );
-  }
-  return (
-    <View style={styles.collectionSubtitleRow}>
-      <LibrarySymbol name="pin.fill" fallback="pin" size={12} color={accentColor} />
-      <Text style={styles.playlistCardSubtitle} numberOfLines={1}>
-        {label}
-      </Text>
-    </View>
-  );
-}
-
-function LibraryCollectionCard({ pinned, pinnedLabel, menuProps, title, detail, cover, coverWidth, artist, symbol, fallback, accentColor, onPress }) {
-  const Menu = artist ? ArtistPreviewMenu : EntityPreviewMenu;
   return (
     <Menu
       {...menuProps}
-      {...(artist ? { artist } : { preview: { title, subtitle: detail, symbol } })}
       accessibilityRole="button"
-      accessibilityLabel={menuProps?.accessibilityLabel ?? (detail ? `${title}, ${detail}` : title)}
+      accessibilityLabel={[title, pinnedLabel, detail].filter(Boolean).join(', ')}
       activeOpacity={0.7}
       onPress={onPress}
+      style={compact && [styles.groupedSurface, styles.featuredCard]}
     >
-      <View style={[styles.playlistCardCover, artist && styles.artistCoverFrame]}>
-        {cover ? (
-          <CoverImage source={cover} style={styles.playlistCardImage} previewWidth={coverWidth} />
-        ) : (
-          <LibrarySymbol name={symbol} fallback={fallback} size={32} color={accentColor} />
-        )}
+      <View style={[compact ? styles.featuredCover : styles.playlistCardCover, type === 'artist' && styles.artistCoverFrame]}>
+        {image}
       </View>
-      <Text style={styles.playlistCardTitle} numberOfLines={2}>{title}</Text>
-      <CollectionSubtitle
-        text={detail}
-        pinned={pinned}
-        accentColor={accentColor}
-        pinnedLabel={pinnedLabel}
-        numberOfLines={artist ? 1 : 2}
-      />
+      <View style={compact && styles.featuredText}>
+        <Text
+          style={compact ? styles.featuredTitle : styles.playlistCardTitle}
+          numberOfLines={singleLineTitle ? 1 : 2}
+          adjustsFontSizeToFit={singleLineTitle}
+          minimumFontScale={0.8}
+        >
+          {title}
+        </Text>
+        {pinnedLabel ? (
+          <View style={[styles.collectionSubtitleRow, compact && styles.featuredSubtitleRow]}>
+            <LibrarySymbol name="pin.fill" fallback="pin" size={12} color={accentColor} />
+            {subtitle}
+          </View>
+        ) : subtitle}
+      </View>
     </Menu>
   );
 }
@@ -266,7 +253,7 @@ export default function LibraryScreen({
   const account = useMemo(() => ({ serverUrl, userId }), [serverUrl, userId]);
   const activeAccount = useRef(null);
   const [pinState, setPinState] = useState(null);
-  const pins = pinState?.account === account ? pinState.pins : emptyPins;
+  const pins = pinState?.account === account ? pinState.pins : defaultLibraryPins;
 
   const refreshPins = useCallback(() => {
     if (!canLoad || userId == null || activeAccount.current !== account) return;
@@ -295,7 +282,11 @@ export default function LibraryScreen({
     }
   }, [account, translate]);
 
-  const collections = useMemo(() => {
+  const { featured, saved } = useMemo(() => {
+    const builtIns = [
+      { type: 'playlist', key: 'favorites', title: translate('favorites') },
+      { type: 'playlist', key: 'downloaded', title: translate('downloaded') },
+    ];
     const albums = savedAlbums.map((album) => ({
       type: 'album',
       entity: album,
@@ -317,18 +308,26 @@ export default function LibraryScreen({
       title: playlist.name,
       date: libraryDate(playlist.created_at),
     }));
+    const pinned = [];
+    const saved = builtIns.filter(item => !pins[item.key]);
+    for (const item of [...albums, ...artists, ...lists]) {
+      if (pins[item.key]) pinned.push(item);
+      else saved.push(item);
+    }
+    pinned.sort((a, b) => pins[b.key] - pins[a.key]);
+    const featured = [...builtIns.filter(item => pins[item.key]), ...pinned];
     const sort = sortIndex === 1
       ? (a, b) => (a.title ?? '').localeCompare(b.title ?? '', language, { sensitivity: 'base' })
-      : (a, b) => b.date - a.date;
-    return [...albums, ...artists, ...lists].sort((a, b) => {
-      const aTime = pins[a.key] ?? 0;
-      const bTime = pins[b.key] ?? 0;
-      if (aTime || bTime) return bTime - aTime || sort(a, b);
-      return Number(a.entity.is_saved === false) - Number(b.entity.is_saved === false) || sort(a, b);
-    });
-  }, [savedAlbums, savedArtists, playlists, sortIndex, language, pins]);
-  const gridItems = useMemo(() => filter === 'all' ? collections
-    : collections.filter((item) => item.type === filter), [collections, filter]);
+      : (a, b) => (b.date ?? Number.MAX_SAFE_INTEGER) - (a.date ?? Number.MAX_SAFE_INTEGER);
+    saved.sort((a, b) =>
+      Number(a.entity?.is_saved === false) - Number(b.entity?.is_saved === false) || sort(a, b)
+    );
+    return { featured, saved };
+  }, [savedAlbums, savedArtists, playlists, pins, sortIndex, language, translate]);
+  const gridItems = useMemo(() => filter === 'all' ? saved
+    : saved.filter(item => item.type === filter), [saved, filter]);
+  const allPinned = !gridItems.length && featured.some(item =>
+    item.entity && (filter === 'all' || item.type === filter));
 
   useEffect(() => {
     const sub = DeviceEventEmitter.addListener(
@@ -651,58 +650,6 @@ export default function LibraryScreen({
     }
   }, [navigation, translate, userId, fetchLibraryData, refreshPins]);
 
-  const renderAlbumCard = useCallback((album, menuProps, pinned, title, detail) => (
-    <AlbumPreviewMenu
-      album={album}
-      {...menuProps}
-      accessibilityRole="button"
-      activeOpacity={0.7}
-      onPress={() => navigation.navigate('Album', { albumId: album.id })}
-    >
-      <View style={styles.playlistCardCover}>
-        <CoverImage source={album.coverArt} style={styles.playlistCardImage} previewWidth={coverWidth} />
-      </View>
-      <Text style={styles.playlistCardTitle} numberOfLines={2}>{title}</Text>
-      <CollectionSubtitle
-        text={detail}
-        pinned={pinned}
-        accentColor={actionColor}
-        pinnedLabel={translate('pinned')}
-      />
-    </AlbumPreviewMenu>
-  ), [navigation, coverWidth, actionColor, translate]);
-
-  const renderPlaylistCard = useCallback((playlist, menuProps, pinned, detail) => (
-    <PlaylistPreviewMenu
-      playlist={playlist}
-      openTitle={translate('openPlaylist')}
-      {...menuProps}
-      accessibilityRole="button"
-      activeOpacity={0.7}
-      onPress={() =>
-        navigation.navigate('Playlist', {
-          playlistId: playlist.id,
-          playlistName: playlist.name,
-        })
-      }
-    >
-      <View style={styles.playlistCardCover}>
-        {playlist.coverArt ? (
-          <CoverImage source={playlist.coverArt} style={styles.playlistCardImage} previewWidth={coverWidth} />
-        ) : (
-          <LibrarySymbol name="music.note.list" fallback="musical-notes-outline" size={32} />
-        )}
-      </View>
-      <Text style={styles.playlistCardTitle} numberOfLines={2}>{playlist.name}</Text>
-      <CollectionSubtitle
-        text={detail}
-        pinned={pinned}
-        accentColor={actionColor}
-        pinnedLabel={translate('pinned')}
-      />
-    </PlaylistPreviewMenu>
-  ), [navigation, coverWidth, actionColor, translate]);
-
   const sortActions = librarySortLabels.map((id, index) => ({
     id,
     title: translate(id),
@@ -727,83 +674,93 @@ export default function LibraryScreen({
     });
   };
 
-  const favoritesTitle = translate('favorites');
-  const featured = [
-    {
-      key: 'favorites',
-      title: favoritesTitle,
-      detail: translate('trackCount', { count: favorites.length }),
-      cover: favoritesCover,
-      symbol: 'heart.fill',
-      fallback: 'heart',
-      onPress: () => navigation.navigate('Playlist', { playlistId: 'favorites', playlistName: favoritesTitle }),
-    },
-    {
-      key: 'downloaded',
-      title: translate('downloaded'),
-      detail: offline ? translate('libraryOfflineCount', { count: translate('trackCount', { count: offline.count }) }) : null,
-      cover: downloadsCover,
-      symbol: 'arrow.down.circle',
-      fallback: 'arrow-down-circle-outline',
-      onPress: () => navigation.navigate('Downloaded'),
-    },
-  ];
-
-  const renderCollection = useCallback((item) => {
-    if (!['artist', 'album', 'playlist'].includes(item.type)) {
-      const { key, ...card } = item;
-      return <LibraryCollectionCard {...card} coverWidth={coverWidth} accentColor={actionColor} />;
-    }
-    const pinned = !!pins[item.key];
+  const renderCollection = useCallback((item, compact = false) => {
+    const { key, type, entity, title } = item;
+    const pinned = !!pins[key];
     const id = pinned ? 'unpin' : 'pin';
     const extraActions = [{ id, title: translate(id), image: pinned ? 'pin.slash' : 'pin' }];
-    const { entity } = item;
-    const title = item.type === 'playlist' ? item.title : musicLabel(item.title, translate);
-    let detail = translate('artist');
-    if (item.type === 'playlist') {
-      detail = translate(entity.is_saved === false ? 'libraryPublicPlaylistDetail' : 'libraryPlaylistDetail', {
-        count: translate('trackCount', { count: entity.track_count ?? 0 }),
-      });
-      extraActions.push(...playlistManagementActions.map(({ label, ...action }) => ({
-        ...action, title: translate(label),
-      })));
-    } else if (item.type === 'album') {
-      detail = musicLabel(entity.album_artist || entity.artist, translate);
-    }
     const menuProps = {
       extraActions,
-      accessibilityLabel: [title, pinned && translate('pinned'), detail].filter(Boolean).join(', '),
       onSelect: action => {
-        if (action === id) togglePin(item.key);
-        else if (item.type === 'playlist') selectPlaylistAction(entity, action);
+        if (action === id) togglePin(key);
+        else if (entity && type === 'playlist') selectPlaylistAction(entity, action);
       },
     };
-    if (item.type === 'artist') {
+    const card = {
+      compact,
+      coverWidth,
+      accentColor: actionColor,
+      type: entity ? type : undefined,
+      pinnedLabel: pinned ? translate('pinned') : null,
+      title: type === 'playlist' ? title : musicLabel(title, translate),
+    };
+    if (!entity) {
+      const isFavorites = key === 'favorites';
+      const detail = isFavorites
+        ? translate('trackCount', { count: favorites.length })
+        : offline ? translate('libraryOfflineCount', { count: translate('trackCount', { count: offline.count }) }) : null;
+      const symbol = isFavorites ? 'heart.fill' : 'arrow.down.circle';
       return (
         <LibraryCollectionCard
-          coverWidth={coverWidth}
-          artist={item.entity}
-          menuProps={menuProps}
-          pinned={pinned}
-          pinnedLabel={translate('pinned')}
-          title={title}
-          detail={translate('artist')}
-          cover={item.entity.artwork_url}
-          symbol="music.mic"
-          fallback="mic-outline"
-          accentColor={actionColor}
-          onPress={() => navigation.navigate('ArtistDetail', { artistId: item.entity.id })}
+          {...card}
+          menuProps={{ ...menuProps, preview: { title, subtitle: detail, symbol } }}
+          detail={detail}
+          cover={isFavorites ? favoritesCover : downloadsCover}
+          symbol={symbol}
+          fallback={isFavorites ? 'heart' : 'arrow-down-circle-outline'}
+          onPress={isFavorites
+            ? () => navigation.navigate('Playlist', { playlistId: 'favorites', playlistName: title })
+            : () => navigation.navigate('Downloaded')}
         />
       );
     }
-    if (item.type === 'album') return renderAlbumCard(entity, menuProps, pinned, title, detail);
-    return renderPlaylistCard(entity, menuProps, pinned, detail);
-  }, [coverWidth, translate, actionColor, navigation, renderAlbumCard, renderPlaylistCard, pins, togglePin, selectPlaylistAction]);
+    if (type === 'artist') {
+      return (
+        <LibraryCollectionCard
+          {...card}
+          menuProps={{ ...menuProps, artist: entity }}
+          detail={translate('artist')}
+          cover={entity.artwork_url}
+          symbol="music.mic"
+          fallback="mic-outline"
+          onPress={() => navigation.navigate('ArtistDetail', { artistId: entity.id })}
+        />
+      );
+    }
+    if (type === 'album') {
+      return (
+        <LibraryCollectionCard
+          {...card}
+          menuProps={{ ...menuProps, album: entity }}
+          detail={musicLabel(entity.album_artist || entity.artist, translate)}
+          cover={entity.coverArt}
+          onPress={() => navigation.navigate('Album', { albumId: entity.id })}
+        />
+      );
+    }
+    extraActions.push(...playlistManagementActions.map(({ label, ...action }) => ({
+      ...action, title: translate(label),
+    })));
+    const count = translate('trackCount', { count: entity.track_count ?? 0 });
+    const detailLabel = entity.is_saved === false ? 'libraryPublicPlaylistDetail' : 'libraryPlaylistDetail';
+    return (
+      <LibraryCollectionCard
+        {...card}
+        menuProps={{ ...menuProps, playlist: entity, openTitle: translate('openPlaylist') }}
+        detail={compact ? count : translate(detailLabel, { count })}
+        cover={entity.coverArt}
+        symbol="music.note.list"
+        fallback="musical-notes-outline"
+        onPress={() => navigation.navigate('Playlist', { playlistId: entity.id, playlistName: entity.name })}
+      />
+    );
+  }, [coverWidth, translate, actionColor, navigation, pins, togglePin, selectPlaylistAction,
+    favorites.length, offline?.count, favoritesCover, downloadsCover]);
   const renderGridCell = useCallback(({ item }) => (
     <GridCell item={item} renderCollection={renderCollection} />
   ), [renderCollection]);
   const renderCollectionPair = (pair) => (
-    <View style={[styles.gridRow, styles.featuredRow]}>
+    <View style={[styles.gridRow, styles.searchRow]}>
       {pair.map((item) => <GridCell key={item.key} item={item} renderCollection={renderCollection} />)}
     </View>
   );
@@ -889,7 +846,7 @@ export default function LibraryScreen({
           term={searchTerm}
           bottomInset={bottomInset}
           featured={featured}
-          collections={collections}
+          collections={saved}
           collectionStatus={collectionStatus}
           onRetryCollections={onRefresh}
           favorites={favorites}
@@ -926,13 +883,15 @@ export default function LibraryScreen({
           }
           ListHeaderComponent={
             <>
-              <View style={[styles.gridRow, styles.featuredRow]}>
-                {featured.map(item => (
-                  <View key={item.key} style={styles.gridCell}>
-                    <FeaturedCard item={item} accentColor={actionColor} />
-                  </View>
-                ))}
-              </View>
+              {featured.length > 0 && (
+                <View style={styles.featuredGrid} testID="library-featured">
+                  {featured.map(item => (
+                    <View key={item.key} style={styles.featuredCell}>
+                      {renderCollection(item, true)}
+                    </View>
+                  ))}
+                </View>
+              )}
               <Text accessibilityRole="header" style={[styles.sectionTitle, styles.savedTitle]}>
                 {translate('librarySaved')}
               </Text>
@@ -943,7 +902,7 @@ export default function LibraryScreen({
             <TabContentPlaceholder library="grid" />
           ) : (
             <Text style={styles.emptyText}>
-              {translate(libraryFilters.find(({ value }) => value === filter).emptyLabel)}
+              {translate(allPinned ? 'libraryAllPinned' : libraryFilters.find(({ value }) => value === filter).emptyLabel)}
             </Text>
           )}
         />
@@ -1047,8 +1006,19 @@ const styles = StyleSheet.create({
     marginHorizontal: -gridGap / 2,
     justifyContent: 'center',
   },
-  featuredRow: {
+  searchRow: {
     flexDirection: 'row',
+  },
+  featuredGrid: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    marginHorizontal: -gridGap / 2,
+    rowGap: gridGap,
+    marginBottom: 18,
+  },
+  featuredCell: {
+    width: '50%',
+    paddingHorizontal: gridGap / 2,
   },
   featuredCard: {
     flexDirection: 'row',
@@ -1075,7 +1045,11 @@ const styles = StyleSheet.create({
     fontSize: 14,
     fontWeight: '600',
   },
+  featuredSubtitleRow: {
+    justifyContent: 'flex-start',
+  },
   featuredDetail: {
+    flexShrink: 1,
     color: libraryColors.secondaryText,
     fontSize: 12,
   },

@@ -18,29 +18,39 @@ function pinFile({ serverUrl, userId }) {
   return { owner, name, file: new File(Paths.document, name + '.json') };
 }
 
-const validKey = /^(album|artist|playlist)-.+$/;
+// Built-in cards have a fixed order ahead of timestamped pins.
+export const defaultLibraryPins = Object.freeze({
+  favorites: 1,
+  downloaded: 1,
+});
+const validKey = /^(favorites|downloaded|(album|artist|playlist)-.+)$/;
 
 async function read(scope) {
-  if (!scope?.file.exists) return {};
+  if (!scope) return {};
+  if (!scope.file.exists) return { ...defaultLibraryPins };
   const text = await scope.file.text();
   let data;
   try {
     data = JSON.parse(text);
   } catch {
-    return {};
+    return { ...defaultLibraryPins };
   }
-  if (data?.owner !== scope.owner || !data.pins) return {};
-  return Object.fromEntries(
+  if (data?.owner !== scope.owner || !data.pins)
+    return { ...defaultLibraryPins };
+  const pins = Object.fromEntries(
     Object.entries(data.pins).filter(
       ([key, time]) =>
         validKey.test(key) && Number.isSafeInteger(time) && time > 0,
     ),
   );
+  // Unversioned files only contained user collections. In v2 an absent
+  // built-in means the user explicitly unpinned it, even when pins is empty.
+  return data.version === 2 ? pins : { ...defaultLibraryPins, ...pins };
 }
 
 async function writePins(scope, pins) {
   const temp = new File(Paths.document, scope.name + '.tmp');
-  await temp.write(JSON.stringify({ owner: scope.owner, pins }));
+  await temp.write(JSON.stringify({ version: 2, owner: scope.owner, pins }));
   try {
     await temp.move(scope.file, { overwrite: true });
   } catch (error) {

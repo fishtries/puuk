@@ -36,33 +36,65 @@ jest.mock('expo-file-system', () => {
 });
 
 const account = { serverUrl: 'https://one.test', userId: 1 };
+const defaults = { favorites: 1, downloaded: 1 };
 const load = () => loadPinnedCollections(account);
 const toggle = (key) => togglePinnedCollection(account, key);
 
 beforeEach(() => File.files.clear());
 afterEach(() => jest.restoreAllMocks());
 
-it('starts empty, persists typed keys, and removes only the selected pin', async () => {
-  expect(await load()).toEqual({});
+it('starts with both built-ins, persists typed keys, and removes only the selected pin', async () => {
+  expect(await load()).toEqual(defaults);
   jest.spyOn(Date, 'now').mockReturnValue(100);
   await toggle('album-1');
   await toggle('playlist-1');
   await toggle('artist-1');
   expect(await load()).toEqual({
+    ...defaults,
     'album-1': 100,
     'playlist-1': 101,
     'artist-1': 102,
   });
   await toggle('playlist-1');
-  expect(await load()).toEqual({ 'album-1': 100, 'artist-1': 102 });
+  expect(await load()).toEqual({
+    ...defaults,
+    'album-1': 100,
+    'artist-1': 102,
+  });
+});
+
+it('preserves legacy pins and remembers built-in removals after the last pin is gone', async () => {
+  await toggle('album-1');
+  const [path, text] = [...File.files.entries()][0];
+  const { owner } = JSON.parse(text);
+  File.files.set(path, JSON.stringify({ owner, pins: { 'playlist-9': 42 } }));
+
+  expect(await load()).toEqual({ ...defaults, 'playlist-9': 42 });
+  await toggle('favorites');
+  expect(await load()).toEqual({ downloaded: 1, 'playlist-9': 42 });
+  await removePinnedCollection(account, 'playlist-9');
+  expect(await load()).toEqual({ downloaded: 1 });
+  await toggle('downloaded');
+  expect(await load()).toEqual({});
+  expect(await loadPinnedCollections({ ...account, userId: 2 })).toEqual(
+    defaults,
+  );
+  await toggle('downloaded');
+  await toggle('favorites');
+  expect(await load()).toEqual({
+    favorites: expect.any(Number),
+    downloaded: expect.any(Number),
+  });
 });
 
 it('isolates accounts and server origins while normalizing equivalent URLs', async () => {
   const pins = await toggle('artist-1');
-  expect(await loadPinnedCollections({ ...account, userId: 2 })).toEqual({});
+  expect(await loadPinnedCollections({ ...account, userId: 2 })).toEqual(
+    defaults,
+  );
   expect(
     await loadPinnedCollections({ ...account, serverUrl: 'https://two.test' }),
-  ).toEqual({});
+  ).toEqual(defaults);
   expect(
     await loadPinnedCollections({ ...account, serverUrl: 'https://ONE.test/' }),
   ).toEqual(pins);
@@ -72,9 +104,12 @@ it('isolates accounts and server origins while normalizing equivalent URLs', asy
 it('recovers from corrupt JSON on the next toggle', async () => {
   await toggle('artist-1');
   File.files.set([...File.files.keys()][0], '{');
-  expect(await load()).toEqual({});
+  expect(await load()).toEqual(defaults);
   await toggle('playlist-2');
-  expect(await load()).toEqual({ 'playlist-2': expect.any(Number) });
+  expect(await load()).toEqual({
+    ...defaults,
+    'playlist-2': expect.any(Number),
+  });
 });
 
 it('serializes overlapping toggles and the following read', async () => {
@@ -84,7 +119,7 @@ it('serializes overlapping toggles and the following read', async () => {
     toggle('artist-1'),
     load(),
   ]);
-  expect(results[3]).toEqual({ 'album-1': expect.any(Number) });
+  expect(results[3]).toEqual({ ...defaults, 'album-1': expect.any(Number) });
 });
 
 it('keeps the last snapshot, cleans temp files, and resumes the queue after a write error', async () => {
@@ -97,7 +132,7 @@ it('keeps the last snapshot, cleans temp files, and resumes the queue after a wr
     false,
   );
   expect(await load()).toEqual(pins);
-  expect(await toggle('artist-1')).toEqual({});
+  expect(await toggle('artist-1')).toEqual(defaults);
 });
 
 it('removes an existing pin cleanly and no-ops when the key is not pinned', async () => {
@@ -105,14 +140,16 @@ it('removes an existing pin cleanly and no-ops when the key is not pinned', asyn
   await toggle('album-3');
   const writeSpy = jest.spyOn(File.prototype, 'write');
   expect(await removePinnedCollection(account, 'playlist-999')).toEqual({
+    ...defaults,
     'playlist-7': expect.any(Number),
     'album-3': expect.any(Number),
   });
   expect(writeSpy).not.toHaveBeenCalled();
 
   expect(await removePinnedCollection(account, 'playlist-7')).toEqual({
+    ...defaults,
     'album-3': expect.any(Number),
   });
   expect(writeSpy).toHaveBeenCalledTimes(1);
-  expect(await load()).toEqual({ 'album-3': expect.any(Number) });
+  expect(await load()).toEqual({ ...defaults, 'album-3': expect.any(Number) });
 });

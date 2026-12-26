@@ -34,16 +34,21 @@ import * as Haptics from 'expo-haptics';
 import { SymbolView } from 'expo-symbols';
 import { presentShareEntity } from '../../../utils/shareLinks';
 import {
+  defaultLibraryPins,
   loadPinnedCollections,
   removePinnedCollection,
   togglePinnedCollection,
 } from '../pinnedCollections';
 
-jest.mock('../pinnedCollections', () => ({
-  loadPinnedCollections: jest.fn().mockResolvedValue({}),
-  togglePinnedCollection: jest.fn(),
-  removePinnedCollection: jest.fn().mockResolvedValue({}),
-}));
+jest.mock('../pinnedCollections', () => {
+  const { defaultLibraryPins } = jest.requireActual('../pinnedCollections');
+  return {
+    defaultLibraryPins,
+    loadPinnedCollections: jest.fn().mockResolvedValue(defaultLibraryPins),
+    togglePinnedCollection: jest.fn(),
+    removePinnedCollection: jest.fn().mockResolvedValue(defaultLibraryPins),
+  };
+});
 jest.mock('expo-haptics', () => ({
   impactAsync: jest.fn().mockResolvedValue(undefined),
   ImpactFeedbackStyle: { Light: 'light' },
@@ -288,6 +293,8 @@ describe('LibraryScreen', () => {
     const screen = id => <LibraryScreen navigation={mockNavigation} currentUser={{ id }} />;
     let renderer;
     const keys = () => renderer.root.findByType(FlatList).props.data.map(item => item.key);
+    const shortcuts = () => renderer.root.findByProps({ testID: 'library-featured' });
+    const shortcutTitles = () => shortcuts().findAllByType(MenuView).map(node => node.props.puukPreview.title);
     const menu = title => renderer.root.findAllByType(MenuView).find(node => node.props.puukPreview?.title === title);
     const select = (title, event) => act(async () => {
       const card = menu(title);
@@ -300,7 +307,7 @@ describe('LibraryScreen', () => {
       .find(node => node.props.shouldOpenOnLongPress === false).props.onPressAction({ nativeEvent: { event } }));
 
     beforeEach(() => {
-      const state = {};
+      const state = { ...defaultLibraryPins };
       let time = 0;
       togglePinnedCollection.mockImplementation(async (_, key) => {
         if (state[key]) delete state[key];
@@ -315,17 +322,31 @@ describe('LibraryScreen', () => {
       }));
       fetchCatalogWithCache.mockImplementation(async (path, { onData }) => {
         onData(path === '/api/playlists'
-          ? [{id: 1, name:'A list'}, {id: 2, name:'Z list', is_saved:false}] : []);
+          ? [{id: 1, name:'A list', coverArt: '/api/cover/1'}, {id: 2, name:'Z list', is_saved:false}] : []);
       });
     });
 
-    it('keeps newest pins first across filters and both sorts, including public playlists', async () => {
+    it('moves pinned items out of Saved across all filters and sorts and returns them on unpin', async () => {
       await act(async () => { renderer = renderLibrary(screen(1)); });
-      const cases = [['Albums','Z album','album-2'],['Artists','Z artist','artist-' + artistId],['Playlists','Z list','playlist-2']];
+      const cases = [
+        ['Albums', 'Z album', 'album-2'],
+        ['Artists', 'Z artist', 'artist-' + artistId],
+        ['Playlists', 'Z list', 'playlist-2'],
+      ];
+      const initialKeys = keys();
+      const remaining = [...initialKeys];
+      const expected = ['Favorites', 'Downloaded'];
+      expect(shortcutTitles()).toEqual(expected);
       const hasPin = title => menu(title).findAllByType(SymbolView).some(node => node.props.name === 'pin.fill');
-      for (const [,title] of cases) {
+      for (const [, title, key] of cases) {
         expect(hasPin(title)).toBe(false);
         await select(title, 'pin');
+        expected.splice(2, 0, title);
+        expect(shortcutTitles()).toEqual(expected);
+        remaining.splice(remaining.indexOf(key), 1);
+        expect(keys()).toEqual(remaining);
+        expect(StyleSheet.flatten(menu(title).findByType(TouchableOpacity).props.style))
+          .toMatchObject({ flexDirection: 'row', minHeight: 72 });
         expect(hasPin(title)).toBe(true);
         const pinIcon = menu(title)
           .findAllByType(SymbolView)
@@ -334,27 +355,110 @@ describe('LibraryScreen', () => {
         expect(menu(title).findByType(TouchableOpacity).props.accessibilityLabel).toContain('Pinned');
       }
       expect(Haptics.impactAsync).toHaveBeenCalledTimes(3);
+      expect(StyleSheet.flatten(shortcuts().props.style)).toMatchObject({ flexWrap: 'wrap' });
       for (const mode of ['librarySortByName', 'librarySortByDate']) {
         sort(mode);
-        expect(keys().slice(0,3)).toEqual(cases.map(item => item[2]).reverse());
-        for (const [label,,key] of cases) {
+        expect(keys()).toEqual(remaining);
+        for (const [label, , key] of cases) {
           filter(label);
-          expect(keys()[0]).toBe(key);
+          expect(keys()).toHaveLength(1);
+          expect(keys()).not.toContain(key);
+          expect(shortcutTitles()).toEqual(expected);
         }
         filter('All');
       }
-      for (const [label,title,key] of cases) {
+      for (const [label, title, key] of cases) {
         filter(label);
-        await select(title,'unpin');
+        await select(title, 'unpin');
+        expected.splice(expected.indexOf(title), 1);
+        expect(shortcutTitles()).toEqual(expected);
         expect(keys()[1]).toBe(key);
         expect(hasPin(title)).toBe(false);
       }
       filter('All');
-      expect(keys().at(-1)).toBe('playlist-2');
+      expect(keys()).toEqual(initialKeys);
+    });
+
+    it('opens and unpins a playlist from its only card, restoring the full grid cover', async () => {
+      await act(async () => { renderer = renderLibrary(screen(1)); });
+      await select('A list', 'pin');
+      const matches = () => renderer.root.findAllByType(MenuView)
+        .filter(node => node.props.puukPreview?.title === 'A list');
+      expect(matches()).toHaveLength(1);
+      const shortcut = menu('A list');
+      expect(shortcut.findByType('CoverImage').props.previewWidth).toBe(48);
+      const title = shortcut.findAllByType(Text).find(node => node.props.children === 'A list');
+      expect(title.props.numberOfLines).toBe(2);
+      expect(title.props.adjustsFontSizeToFit).toBeFalsy();
+      act(() => shortcut.findByType(TouchableOpacity).props.onPress());
+      expect(mockNavigation.navigate).toHaveBeenCalledWith('Playlist', { playlistId: 1, playlistName: 'A list' });
+      await select('A list', 'unpin');
+      expect(shortcutTitles()).toEqual(['Favorites', 'Downloaded']);
+      expect(matches()).toHaveLength(1);
+      expect(menu('A list').findByType('CoverImage').props.previewWidth).toBeGreaterThan(48);
+      expect(menu('A list').props.actions.map(action => action.id)).toContain('pin');
+    });
+
+    it('unpins both built-ins into Saved and restores either from Playlists or search', async () => {
+      await act(async () => { renderer = renderLibrary(screen(1)); });
+      const actions = title => menu(title).props.actions.map(action => action.id);
+      expect(actions('Favorites')).toEqual(['open', 'unpin']);
+      expect(actions('Downloaded')).toEqual(['open', 'unpin']);
+      await select('Favorites', 'unpin');
+      expect(shortcutTitles()).toEqual(['Downloaded']);
+      expect(keys()[0]).toBe('favorites');
+      await select('Downloaded', 'unpin');
+      expect(renderer.root.findAllByProps({ testID: 'library-featured' })).toHaveLength(0);
+      expect(keys().slice(0, 2)).toEqual(['favorites', 'downloaded']);
+      expect(actions('Favorites')).toEqual(['open', 'pin']);
+      expect(actions('Downloaded')).toEqual(['open', 'pin']);
+      await select('Favorites', 'open');
+      expect(mockNavigation.navigate).toHaveBeenCalledWith('Playlist', {
+        playlistId: 'favorites', playlistName: 'Favorites',
+      });
+      await select('Downloaded', 'open');
+      expect(mockNavigation.navigate).toHaveBeenCalledWith('Downloaded');
+
+      filter('Playlists');
+      sort('librarySortByName');
+      expect(keys()).toEqual(['playlist-1', 'downloaded', 'favorites', 'playlist-2']);
+      await select('Downloaded', 'pin');
+      expect(keys()).not.toContain('downloaded');
+      expect(shortcutTitles()).toEqual(['Downloaded']);
+      filter('Albums');
+      expect(keys()).toEqual(['album-1', 'album-2']);
+      const search = term => act(() => renderer.root.findByType(TextInput).props.onChangeText(term));
+      search('favorites');
+      const hits = () => renderer.root.findAllByType(MenuView)
+        .filter(node => node.props.puukPreview?.title === 'Favorites');
+      expect(hits()).toHaveLength(1);
+      await select('Favorites', 'pin');
+      expect(hits()).toHaveLength(1);
+      expect(actions('Favorites')).toEqual(['open', 'unpin']);
+      search('');
+      expect(shortcutTitles()).toEqual(['Favorites', 'Downloaded']);
+      filter('All');
+      expect(keys()).not.toContain('favorites');
+      expect(keys()).not.toContain('downloaded');
+    });
+
+    it('shows where all pinned albums went and clears that message on unpin', async () => {
+      await act(async () => { renderer = renderLibrary(screen(1)); });
+      filter('Albums');
+      await select('A album', 'pin');
+      await select('Z album', 'pin');
+      expect(keys()).toEqual([]);
+      const message = () => renderer.root.findAllByProps({ children: 'All items in this section are pinned above' });
+      expect(message().length).toBeGreaterThan(0);
+      await select('A album', 'unpin');
+      expect(message()).toHaveLength(0);
+      expect(keys()).toEqual(['album-1']);
     });
 
     it('preserves sharing when a canonical link is available', async () => {
       await act(async () => { renderer = renderLibrary(screen(1)); });
+      await select('Z album', 'pin');
+      await select('Z artist', 'pin');
       await select('Z album','share');
       await select('Z artist','share');
       expect(presentShareEntity).toHaveBeenCalledWith('https://web.puuk.fun/album/2');
@@ -381,7 +485,8 @@ describe('LibraryScreen', () => {
             expect(config.options).toContain('Share');
           }
           await act(async () => choose(config.options.indexOf('Pin')));
-          expect(keys()[0]).toMatch(/-2$|art_a+$/);
+          expect(shortcuts().findAllByType(TouchableOpacity)[2].props.accessibilityLabel)
+            .toContain(`${title}, Pinned`);
         }
         expect(togglePinnedCollection).toHaveBeenCalledTimes(3);
       } finally {
@@ -394,18 +499,20 @@ describe('LibraryScreen', () => {
     it('discards earlier pin loads after switching account and server', async () => {
       let finish;
       loadPinnedCollections.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }))
-        .mockResolvedValueOnce({'playlist-2': 10});
+        .mockResolvedValueOnce({ downloaded: 1, 'playlist-2': 10 });
       await act(async () => { renderer = renderLibrary(screen(1)); });
       await act(async () => renderer.update(screen(2)));
       await act(async () => finish({'album-2': 20}));
-      expect(keys()[0]).toBe('playlist-2');
+      expect(shortcutTitles()).toEqual(['Downloaded', 'Z list']);
+      expect(keys()).toContain('favorites');
       const api = require('../../../shared/api/api');
       const previous = api.SERVER_URL;
       try {
         api.SERVER_URL = 'https://other.test';
         await act(async () => renderer.update(screen(2)));
         expect(loadPinnedCollections).toHaveBeenLastCalledWith({ serverUrl:api.SERVER_URL, userId:2 });
-        expect(keys().at(-1)).toBe('playlist-2');
+        expect(shortcutTitles()).toEqual(['Favorites', 'Downloaded']);
+        expect(keys()).not.toContain('favorites');
       } finally {
         api.SERVER_URL = previous;
       }
@@ -450,8 +557,9 @@ describe('LibraryScreen', () => {
         .mockResolvedValueOnce({});
       try {
         await act(async () => { renderer = renderLibrary(screen(1)); });
-        expect(keys()[0]).toBe('playlist-1');
+        expect(shortcutTitles()).toContain('A list');
         await select('A list', 'delete');
+        expect(renderer.root.findAllByProps({ testID: 'library-featured' })).toHaveLength(0);
         expect(removePinnedCollection).toHaveBeenCalledWith(
           { serverUrl: 'https://puuk.app', userId: 1 },
           'playlist-1',
@@ -613,9 +721,9 @@ describe('LibraryScreen', () => {
     expect(renderer.root.findAllByType(ScrollView).some(({ props }) => props.horizontal)).toBe(false);
     expect(button('All history')).toBeUndefined();
     expect(renderer.root.findAllByProps({ children: 'Recent Song 1' })).toHaveLength(0);
-    const favoritesCard = button('Favorites, 0 tracks');
+    const favoritesCard = button('Favorites, Pinned, 0 tracks');
     expect(favoritesCard.findByProps({ source: require('../../../assets/favorites-cover.jpg') })).toBeDefined();
-    const downloadedCard = button('Downloaded, 1 track offline');
+    const downloadedCard = button('Downloaded, Pinned, 1 track offline');
     expect(downloadedCard.findByProps({ source: require('../../../assets/downloads-cover.jpg') })).toBeDefined();
     act(() => downloadedCard.props.onPress());
     expect(mockNavigation.navigate).toHaveBeenCalledWith('Downloaded');
