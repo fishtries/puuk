@@ -130,7 +130,8 @@ export const resolveCoverUri = (rawUri, optionsOrLegacyToken = null, legacyOptio
   return formatParsedCoverUri(url, options);
 };
 
-export async function resolveLockScreenCover(rawUri, { offlineOnly = false } = {}) {
+export async function resolveLockScreenCover(rawUri, { offlineOnly = false, signal } = {}) {
+  if (signal?.aborted) return undefined;
   const uri = resolveCoverUri(rawUri, { size: 512 });
   if (!uri) return undefined;
   const cached = getOfflineCoverUri(uri);
@@ -143,12 +144,12 @@ export async function resolveLockScreenCover(rawUri, { offlineOnly = false } = {
   if (!/^\/api\/cover\/[a-f0-9-]+$/i.test(url.pathname)) return undefined;
   const generation = getAuthSessionGeneration();
   const response = await authFetch(url.pathname + '/ticket', {
-    method: 'POST', timeout: 2000, retry: 0, redirect: 'error', cache: 'no-store',
+    method: 'POST', timeout: 2000, retry: 0, redirect: 'error', cache: 'no-store', signal,
   }).catch(() => null);
-  if (generation !== getAuthSessionGeneration()) return undefined;
+  if (signal?.aborted || generation !== getAuthSessionGeneration()) return undefined;
   if (!response?.ok || response.redirected) return cached || undefined;
   const { ticket } = await response.json();
-  if (generation !== getAuthSessionGeneration() || !ticket || typeof ticket !== 'string') return undefined;
+  if (signal?.aborted || generation !== getAuthSessionGeneration() || !ticket || typeof ticket !== 'string') return undefined;
   url.searchParams.set('ct', ticket);
   return url.toString();
 }

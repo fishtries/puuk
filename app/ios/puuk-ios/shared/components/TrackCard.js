@@ -69,6 +69,7 @@ export default React.memo(function TrackCard({
 const TrackCardRow = React.memo(function TrackCardRow({
   track,
   coverSource,
+  onCoverError,
   onPress,
   onPressEllipsis,
   number,
@@ -134,7 +135,7 @@ const TrackCardRow = React.memo(function TrackCardRow({
       {number != null ? (
         <Text style={styles.number}>{number}</Text>
       ) : (
-        <CoverImage source={coverSource ?? track.coverArt} style={styles.cover} />
+        <CoverImage source={coverSource ?? track.coverArt} style={styles.cover} onError={onCoverError} />
       )}
       <View style={styles.copy}>
         <Text style={[styles.title, isPlaying && { color: accent }]} numberOfLines={1} ellipsizeMode="tail">

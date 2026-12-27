@@ -27,7 +27,7 @@ const EDGE_ZONE = 56;
 const BOTTOM_INSET = 120;
 const spring = { damping: 24, stiffness: 260, reduceMotion: ReduceMotion.System };
 
-function OrderRow({ item, index, rowHeight, shift = 0, hidden, lifted, disabled, canMoveUp, canMoveDown, onMove }) {
+const OrderRow = React.memo(function OrderRow({ item, index, rowHeight, shift = 0, hidden, lifted, disabled, canMoveUp, canMoveDown, onMove }) {
   const translate = useTranslation();
   const title = musicLabel(item.title, translate);
   const position = useAnimatedStyle(() => ({ transform: [{ translateY: withSpring(shift, spring) }] }));
@@ -53,7 +53,7 @@ function OrderRow({ item, index, rowHeight, shift = 0, hidden, lifted, disabled,
       </View>
     </Animated.View>
   );
-}
+});
 
 export default function TrackOrderEditor({ tracks, identify = trackId, saveOrder, onCancel, onSaved, onConflict }) {
   const translate = useTranslation();
@@ -69,11 +69,16 @@ export default function TrackOrderEditor({ tracks, identify = trackId, saveOrder
   const sourceTop = useSharedValue(0);
   const translation = useSharedValue(0);
   const gestureStart = useSharedValue(0);
-  const viewportWidth = useSharedValue(0);
+  const viewport = useSharedValue({ width: 0, height: 0 });
+  const lastRow = useSharedValue(null);
+  const scrolled = useSharedValue(0);
   const { fontScale } = useWindowDimensions();
   const rowHeight = Math.max(52, Math.ceil(27 * fontScale + 16));
   useEffect(() => () => pendingRequest.current?.abort(), []);
-  const changed = draft.some((track, index) => track !== original[index]);
+  const changed = useMemo(
+    () => draft.some((track, index) => track !== original[index]),
+    [draft, original],
+  );
   const move = useCallback((from, to) => {
     if (pendingRequest.current || from === to) return;
     setDraft((current) => {
@@ -107,6 +112,7 @@ export default function TrackOrderEditor({ tracks, identify = trackId, saveOrder
       const next = Math.max(0, Math.min(max, scroll.current + delta));
       if (next !== scroll.current) {
         scroll.current = next;
+        scrolled.value = next - drag.startScroll;
         list.current?.scrollToOffset({ offset: next, animated: false });
       }
     }
@@ -115,7 +121,7 @@ export default function TrackOrderEditor({ tracks, identify = trackId, saveOrder
       drag.to = to;
       setPreview({ from: drag.from, to });
     }
-  }, [draft.length, rowHeight]);
+  }, [draft.length, rowHeight, scrolled]);
 
   const finishDrag = useCallback((commit, offset) => {
     const drag = activeDrag.current;
@@ -146,7 +152,7 @@ export default function TrackOrderEditor({ tracks, identify = trackId, saveOrder
     .blocksExternalGesture(scrollGesture)
     .onTouchesDown((event, manager) => {
       const touch = event.changedTouches[0];
-      if (!touch || touch.x < viewportWidth.value - HANDLE_WIDTH - LIST_INSET) {
+      if (!touch || touch.x < viewport.value.width - HANDLE_WIDTH - LIST_INSET) {
         manager.fail();
         return;
       }
@@ -154,16 +160,29 @@ export default function TrackOrderEditor({ tracks, identify = trackId, saveOrder
     })
     .onStart(() => {
       translation.value = 0;
+      scrolled.value = 0;
+      lastRow.value = null;
       runOnJS(beginDrag)(gestureStart.value);
     })
     .onUpdate((event) => {
       translation.value = event.translationY;
+      // Send precise coordinates at the edges for the existing auto-scroll timer.
+      // In the interior only the row under the finger affects the preview.
+      const center = sourceTop.value + event.translationY + rowHeight / 2;
+      if (center >= EDGE_ZONE && center <= viewport.value.height - EDGE_ZONE) {
+        const row = Math.round((event.translationY + scrolled.value) / rowHeight);
+        if (row === lastRow.value) return;
+        lastRow.value = row;
+      } else {
+        lastRow.value = null;
+      }
       runOnJS(updateDrag)(event.translationY);
     })
     .onFinalize((event, success) => {
       runOnJS(finishDrag)(success, event.translationY);
     }),
-  [saving, draft.length, scrollGesture, viewportWidth, gestureStart, translation, beginDrag, updateDrag, finishDrag]);
+  [saving, draft.length, scrollGesture, viewport, gestureStart, translation, sourceTop, rowHeight,
+    scrolled, lastRow, beginDrag, updateDrag, finishDrag]);
   const floatingPosition = useAnimatedStyle(() => ({
     transform: [{ translateY: sourceTop.value + translation.value }],
   }));
@@ -205,7 +224,7 @@ export default function TrackOrderEditor({ tracks, identify = trackId, saveOrder
       </View>
       <GestureDetector gesture={dragGesture}>
         <View style={styles.viewport} collapsable={false} onLayout={({ nativeEvent: { layout } }) => {
-          viewportWidth.value = layout.width;
+          viewport.value = { width: layout.width, height: layout.height };
           viewportHeight.current = layout.height;
         }}>
           <GestureDetector gesture={scrollGesture}>
