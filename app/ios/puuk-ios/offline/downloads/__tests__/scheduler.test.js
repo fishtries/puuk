@@ -920,3 +920,52 @@ test.each([100, 1000])('reconciles the queue once after %i sequential collection
     scheduler.stop();
   }
 });
+
+test('after a waiting row changes at admission the scheduler reloads the full queue once', async () => {
+  const f = setup();
+  const id = 'job-changed';
+  const track = { id: 'changed', title: 'new' };
+  const state = { jobId: id, trackId: 'changed', state: 'queued', operationId: null, nextAttemptAt: 0, attempt: 0, reason: 'favorites' };
+  f.rows.set(id, { ...state, track });
+  const mode = [];
+  f.index.listDownloadJobs.mockImplementation(async (_, options) => {
+    if (f.rows.get(id).operationId) return [f.rows.get(id)];
+    mode.push(options.deferWaitingTracks);
+    if (mode.length > 2) throw Error('unexpected reload');
+    return [{ ...state, track: options.deferWaitingTracks ? null : track }];
+  });
+  f.index.readDownloadJob.mockResolvedValue(null);
+  const orderJobs = Object.assign(async (_, jobs) => jobs, { needsTrack: false });
+  const scheduler = createDownloadScheduler({ ...f.dependencies, orderJobs });
+  try {
+    await scheduler.wake({ checkSpace: true });
+    expect(mode).toEqual([true, false]);
+    expect(f.onState).not.toHaveBeenCalledWith({ state: 'unavailable' });
+    expect(f.transport.start).toHaveBeenCalledTimes(1);
+    expect(f.index.reserveTransfer.mock.calls[0][2].track).toBe(track);
+  } finally {
+    scheduler.stop();
+  }
+});
+
+test('a late cancellation cannot start after a metadata-only ordering pass', async () => {
+  const f = setup();
+  const track = { id: 'test', title: 'original' };
+  const job = { jobId: 'job-test', trackId: 'test', track, state: 'queued', operationId: null, nextAttemptAt: 0, attempt: 0 };
+  f.rows.set(job.jobId, job);
+  f.index.readDownloadJob.mockImplementationOnce(async () => {
+    const cancelled = { ...job, state: 'cancelled' };
+    f.rows.set(job.jobId, cancelled);
+    return cancelled;
+  });
+  const orderJobs = Object.assign(async (_, jobs) => jobs, { needsTrack: false });
+  const scheduler = createDownloadScheduler({ ...f.dependencies, orderJobs });
+  try {
+    await scheduler.wake();
+    expect(f.index.listDownloadJobs).toHaveBeenCalledTimes(2);
+    expect(f.resolve).not.toHaveBeenCalled();
+    expect(f.transport.start).not.toHaveBeenCalled();
+  } finally {
+    scheduler.stop();
+  }
+});

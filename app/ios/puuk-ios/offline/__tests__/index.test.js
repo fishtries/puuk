@@ -3282,3 +3282,114 @@ test.each(['blocked', 'Wi-Fi restored', 'cancelled', 'activation changed'])(
     }
   },
 );
+
+test('a Wave restore defers only healthy waiting tracks and reads the newest metadata at admission', async () => {
+  const index = require('..');
+  const { createDownloadScheduler } = require('../downloads/scheduler');
+  const { createWaveJobOrder } = require('../wave');
+  const session = await login('lazy-wave', { ...owner, userId: 'lazy-wave' });
+  const db = await offlineDatabase();
+  const add = async (id, state) => {
+    const { jobId } = await queueDownload(session, id, 'favorites', { id, title: 'Saved ' + id });
+    if (state !== 'queued')
+      await saveDownloadSchedule(session, { jobId, state, attempt: 0, nextAttemptAt: 0 });
+    return jobId;
+  };
+  const first = await add('a', 'queued');
+  const second = await add('b', 'network');
+  await add('c', 'queued');
+  const retry = await add('d', 'retry');
+  const pause = await add('e', 'space');
+  const inactive = await add('f', 'cancelled');
+  const parsed = jest.fn(json => JSON.parse(json));
+  const order = createWaveJobOrder();
+  const all = await listDownloadJobs(session, { skipReady: true, deferIdleTracks: true });
+  const rows = await listDownloadJobs(session, {
+    skipReady: true, deferIdleTracks: true, deferWaitingTracks: true, parseScheduledTrack: parsed,
+  });
+  expect(rows).toEqual(all.map(j => ['queued', 'network'].includes(j.state) ? { ...j, track: null } : j));
+  expect(parsed.mock.calls.map(([, id]) => id).sort()).toEqual([retry, pause].sort());
+  expect(all.filter(j => j.track).map(j => j.track.id).sort()).toEqual(['a', 'b', 'c', 'd', 'e']);
+  expect(await readDownloadJob(session, inactive)).toMatchObject({ track: { title: 'Saved f' } });
+  const starts = [];
+  const active = new Map();
+  const admit = jest.fn(index.reserveTransfer);
+  const read = jest.fn(index.readDownloadJob);
+  const scheduler = createDownloadScheduler({
+    index: { ...index, readDownloadJob: read, reserveTransfer: admit },
+    orderJobs: order,
+    transport: {
+      snapshot: async () => {
+        if (!starts.length)
+          db.runSync('UPDATE job SET track=? WHERE id=?', JSON.stringify({ id: 'a', title: 'Edited 🎧' }), first);
+        return [...active.values()];
+      },
+      start: async request => {
+        starts.push(request.trackId);
+        const ref = { nativeTaskId: starts.length, nativeSessionId: 'wifi' };
+        active.set(request.operationId, { ...request, ...ref, bytesReceived: 0 });
+        return ref;
+      },
+      discard: async op => active.delete(op),
+    },
+    getNetworkPolicy: () => ({ connected: true, type: 'WIFI' }),
+    resolveTicket: async trackId => ({
+      trackId, contentVersion: version, contentLength: 120, delivery: 'direct',
+      downloadBinding: 'if-match', session: { ...session.owner, generation: session.generation },
+      uri: 'https://example.test/audio', usableUntil: Infinity,
+    }),
+  });
+  try {
+    await scheduler.wake({ checkSpace: true });
+    expect(starts).toEqual(['a', 'b']);
+    expect(read.mock.calls.map(([, id]) => id)).toEqual([first, second]);
+    expect(admit.mock.calls.map(([, , info]) => info.track.title)).toEqual(['Edited 🎧', 'Saved b']);
+  } finally {
+    scheduler.stop();
+  }
+});
+
+test('deferring a healthy queue does not mask damaged waiting entries', async () => {
+  const session = await login('broken-wave', { ...owner, userId: 'broken-wave' });
+  const db = await offlineDatabase();
+  const { jobId } = await queueDownload(session, 'bad', 'favorites', { id: 'bad' });
+  for (const state of ['queued', 'network']) {
+    db.runSync('UPDATE job SET track=?, schedule_state=? WHERE id=?', '{"id":', state, jobId);
+    await expect(listDownloadJobs(session, {
+      skipReady: true, deferIdleTracks: true, deferWaitingTracks: true,
+    })).rejects.toThrow(SyntaxError);
+  }
+});
+
+test('the SQLite column reader preserves job fields and finalizes statements on parse errors', async () => {
+  const session = await login('raw-wave', { ...owner, userId: 'raw-wave' });
+  const db = await offlineDatabase();
+  for (const id of ['a', 'b', 'c'])
+    await queueDownload(session, id, 'playlist:1', { id, title: 'Title ' + id });
+  db.runSync(
+    "UPDATE job SET attempt=3, next_attempt_at=52, handled_operation='previous', schedule_state='retry' WHERE owner=? AND track_id='b'",
+    ownerKey(session.owner),
+  );
+  db.runSync(
+    "UPDATE job SET operation_id='active', state='transferring', schedule_state='transferring' WHERE owner=? AND track_id='c'",
+    ownerKey(session.owner),
+  );
+  const options = { skipReady: true, deferIdleTracks: true, deferWaitingTracks: true };
+  const expected = await listDownloadJobs(session, options);
+  const finalizeSync = jest.fn();
+  const prepare = jest.spyOn(db, 'prepareSync').mockImplementation(sql => ({
+    executeForRawResultSync: (...params) => ({
+      getAllSync: () => db.getAllSync(sql, ...params).map(row => Object.values(row)),
+    }),
+    finalizeSync,
+  }));
+  try {
+    expect(await listDownloadJobs(session, options)).toEqual(expected);
+    expect(finalizeSync).toHaveBeenCalledTimes(1);
+    db.runSync("UPDATE job SET track='{' WHERE owner=? AND track_id='a'", ownerKey(session.owner));
+    await expect(listDownloadJobs(session, options)).rejects.toThrow(SyntaxError);
+    expect(finalizeSync).toHaveBeenCalledTimes(2);
+  } finally {
+    prepare.mockRestore();
+  }
+});

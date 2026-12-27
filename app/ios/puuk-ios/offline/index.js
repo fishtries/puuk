@@ -1177,26 +1177,45 @@ export function cancellableDownloadJobId(session, trackId) {
   )?.id ?? null);
 }
 
-export function listDownloadJobs(session, { parseScheduledTrack, skipReady, deferIdleTracks } = {}) {
+export function listDownloadJobs(session, {
+  parseScheduledTrack, skipReady, deferIdleTracks, deferWaitingTracks,
+} = {}) {
   // A missing file requeues its job in SQLite before notifying the scheduler.
   // Keep the journal intact and still pass damaged records to the JS parser:
   // SQLite may accept a JSON blob or ignore text after an embedded NUL.
   const damaged = `(track IS NOT NULL AND
     (typeof(track)<>'text' OR instr(track, char(0))<>0 OR NOT json_valid(track)))`;
   const filter = skipReady ? `AND (schedule_state<>'ready' OR ${damaged})` : '';
-  // Preserve the original queue positions for a manual retry. Its enqueue
-  // reads the current display data before admitting the job again.
+  // Keep queue positions, deadlines and operations even when skipping
+  // display data. Retry and admission fetch the selected track by ID.
+  // Always pass damaged values through to the normal parser.
+  const required = deferWaitingTracks ? `(${scheduledJob}) AND ${needsScheduleRead}` : scheduledJob;
   const display = deferIdleTracks
-    ? `CASE WHEN (${scheduledJob}) OR ${damaged} THEN track END AS track`
+    ? `CASE WHEN (${required}) OR ${damaged} THEN track END AS track`
     : 'track';
-  return withOfflineIndex(session, [], (db, owner) => measureTabTraceSync('downloads.read-jobs', () =>
-    db.getAllSync(
-      `SELECT id, operation_id, track_id, ${display}, schedule_state, attempt, next_attempt_at,
-              handled_operation, reason FROM job
-       WHERE owner=? AND activation_id=? AND transport='background' ${filter}`,
-      owner, session.activationId,
-    ).map(row => downloadJob(row, parseScheduledTrack)),
-  ));
+  const sql = `SELECT id, operation_id, track_id, ${display}, schedule_state, attempt, next_attempt_at,
+                      handled_operation, reason FROM job
+               WHERE owner=? AND activation_id=? AND transport='background' ${filter}`;
+  return withOfflineIndex(session, [], (db, owner) => measureTabTraceSync('downloads.read-jobs', () => {
+    if (skipReady && deferIdleTracks && db.prepareSync) {
+      // Expo can return SQLite columns directly. Avoid building an intermediate
+      // object for each queued track on a full restore or foreground refresh.
+      const statement = db.prepareSync(sql);
+      try {
+        if (statement.executeForRawResultSync) {
+          const rows = statement.executeForRawResultSync(owner, session.activationId).getAllSync();
+          return rows.map(row => downloadJob({
+            id: row[0], operation_id: row[1], track_id: row[2], track: row[3],
+            schedule_state: row[4], attempt: row[5], next_attempt_at: row[6],
+            handled_operation: row[7], reason: row[8],
+          }, parseScheduledTrack));
+        }
+      } finally {
+        statement.finalizeSync();
+      }
+    }
+    return db.getAllSync(sql, owner, session.activationId).map(row => downloadJob(row, parseScheduledTrack));
+  }));
 }
 
 // An attached task advanced in the same scheduler. Check membership and

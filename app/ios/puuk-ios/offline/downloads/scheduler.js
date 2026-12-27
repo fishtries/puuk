@@ -49,6 +49,9 @@ export function createDownloadScheduler({
   promoteCache,
   now = Date.now, ticketNow = () => globalThis.performance.now(), parallelism = 2,
 }) {
+  // Only an ordering policy that never looks at display metadata may opt
+  // in. Always fetch the current row before a waiting track can start.
+  const canDeferTracks = orderJobs.needsTrack === false && typeof index.readDownloadJob === 'function';
   const jobs = new Map();
   let byTrack;
   const monitored = new Set();
@@ -59,6 +62,7 @@ export function createDownloadScheduler({
   let dirty = false;
   let nativeChange = false;
   let reloadQueue = true;
+  let readAllTracks = false;
   let publishingTrack;
   let spaceChanged = false;
   const released = new Set();
@@ -90,13 +94,14 @@ export function createDownloadScheduler({
     return entry.track;
   };
 
-  async function readJobs(session) {
+  async function readJobs(session, deferWaitingTracks) {
     const previous = trackSnapshot?.session === session ? trackSnapshot.tracks : null;
     const next = new Map();
     const revision = index.downloadQueueRevision?.();
     const saved = await index.listDownloadJobs(session, {
       skipReady: true,
       deferIdleTracks: true,
+      deferWaitingTracks,
       parseScheduledTrack: trackParser(previous, next),
     });
     if (!current(session)) return [];
@@ -138,6 +143,16 @@ export function createDownloadScheduler({
     const previous = jobs.get(job.jobId);
     const existing = previous && belongsTo(previous, session) ? previous : null;
     const sameSchedule = existing && existing.state === job.state && existing.nextAttemptAt === job.nextAttemptAt;
+    // Reuse an unchanged waiting entry on a full reload. A null track
+    // would keep the previous metadata below. Monitor it again because the
+    // next deadline and the by-track index are rebuilt on every reload.
+    if (sameSchedule && job.state === 'queued' && job.operationId === null &&
+        existing.operationId === job.operationId && existing.trackId === job.trackId &&
+        (job.track == null || existing.track === job.track) && existing.reason === job.reason &&
+        existing.attempt === job.attempt && existing.handledOperation === job.handledOperation) {
+      monitor(existing);
+      return existing;
+    }
     const stored = {
       ...existing, ...job, track: job.track ?? existing?.track,
       ...session.owner, activationId: session.activationId,
@@ -348,7 +363,15 @@ export function createDownloadScheduler({
   async function run(session, snapshot, incremental) {
     const changes = incremental ? await changedJobs(session, snapshot) : null;
     if (!current(session)) return;
-    const saved = changes ?? await readJobs(session);
+    const deferWaitingTracks = canDeferTracks && !readAllTracks;
+    readAllTracks = false;
+    // Foreground activation also wakes the library and player. Start a
+    // large space recheck on a fresh turn, before taking the SQLite snapshot.
+    if (!changes && spaceChanged && deferWaitingTracks && jobs.size >= 1024) {
+      await new Promise(resolve => setTimeout(resolve, 0));
+      if (!current(session)) return;
+    }
+    const saved = changes ?? await readJobs(session, deferWaitingTracks);
     if (!current(session)) return;
     if (!changes) {
       const known = new Set(saved.map(job => job.jobId));
@@ -550,12 +573,15 @@ export function createDownloadScheduler({
         return;
       }
       attemptsLeft -= 1;
-      if (changes && isWaitingToStart(job)) {
+      if ((changes || deferWaitingTracks) && isWaitingToStart(job)) {
         const latest = await index.readDownloadJob(session, job.jobId);
         if (!current(session)) return;
         if (!latest || latest.trackId !== job.trackId || latest.state !== job.state ||
             latest.operationId !== job.operationId || latest.nextAttemptAt !== job.nextAttemptAt ||
             latest.reason !== job.reason) {
+          // The record changed or cannot be addressed by its stored ID.
+          // Retry with full metadata once instead of looping on the same row.
+          readAllTracks = true;
           reloadQueue = dirty = true;
           return;
         }
@@ -751,6 +777,7 @@ export function createDownloadScheduler({
     wake,
     sessionChanged() {
       trackSnapshot = undefined;
+      readAllTracks = false;
       released.clear();
       spaceChanged = false;
       nextBatchAt = 0;
@@ -763,6 +790,7 @@ export function createDownloadScheduler({
     stop() {
       stopped = true;
       trackSnapshot = undefined;
+      readAllTracks = false;
       clearJobs();
       released.clear();
       activeController?.abort();

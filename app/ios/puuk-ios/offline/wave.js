@@ -661,6 +661,8 @@ export function createWaveJobOrder() {
     waveTurns += 1;
     return [reserve[0], library[0], ...reserve.slice(1), ...library.slice(1)];
   };
+  // Both ordering paths use track IDs and reasons, never display metadata.
+  order.needsTrack = false;
   order.forSlots = (session, byTrack, busy, now, limit) =>
     order(session, byTrack.values(), now, { byTrack, busy, limit });
   return order;
