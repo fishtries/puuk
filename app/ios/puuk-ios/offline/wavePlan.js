@@ -1,3 +1,4 @@
+import { AppState } from 'react-native';
 import { boundedMediaOperation } from '../shared/api/media';
 import { authFetch } from '../shared/api/api';
 import { getCurrentNetworkPolicy, subscribeNetworkPolicy } from '../utils/networkPolicy';
@@ -6,6 +7,7 @@ import { offlineDatabase } from './storage';
 
 const freshness = 6 * 60 * 60 * 1000;
 const batchSize = 512;
+const playbackInterval = () => (AppState.currentState === 'background' ? 10 : 5) * 60_000;
 
 async function database() {
   const db = await offlineDatabase();
@@ -81,6 +83,9 @@ export function startWavePlanSync() {
   let pending = false;
   let stopped = false;
   let earliest = 0;
+  let lastForced = -Infinity;
+  let playbackPending = false;
+  const playbackDelay = () => Math.max(1000, lastForced + playbackInterval() - Date.now());
   function schedule(delay = 1000) {
     if (stopped || !getOfflineSession() || getCurrentNetworkPolicy()?.isConnected === false) {
       clearTimeout(timer);
@@ -103,8 +108,12 @@ export function startWavePlanSync() {
     if (!session || stopped) return;
     const controller = new AbortController();
     active = controller;
-    const refresh = force;
+    const refresh = force || (playbackPending && Date.now() >= lastForced + playbackInterval());
     force = false;
+    if (refresh) {
+      lastForced = Date.now();
+      playbackPending = false;
+    }
     pending = false;
     earliest = Date.now() + 60_000;
     let delay = freshness;
@@ -118,21 +127,39 @@ export function startWavePlanSync() {
       }
     } finally {
       active = null;
-      schedule(pending ? 1000 : delay);
+      schedule(pending ? 1000 : playbackPending ? Math.min(delay, playbackDelay()) : delay);
     }
   }
-  const unsubscribe = subscribeOfflineIndex(({ type }) => {
+  const unsubscribe = subscribeOfflineIndex(({ type, unchangedPlayback }) => {
     if (type === 'closed' || type === 'opened') {
       active?.abort();
       earliest = 0;
+      lastForced = -Infinity;
+      playbackPending = false;
       force = false;
+    }
+    if (type === 'interactions-drained' && unchangedPlayback && !force) {
+      // Use a fixed deadline so later songs can't postpone the last update.
+      playbackPending = true;
+      schedule(playbackDelay());
+      return;
     }
     if (type === 'interactions-drained') force = true;
     if (['closed', 'opened', 'published', 'missing', 'version', 'interactions-drained'].includes(type)) schedule();
   });
+  let connected = getCurrentNetworkPolicy()?.isConnected !== false;
   const network = subscribeNetworkPolicy(policy => {
-    if (policy?.isConnected === false) active?.abort();
+    const online = policy?.isConnected !== false;
+    if (connected === online) return;
+    connected = online;
+    if (!connected && active) {
+      force = true;
+      active.abort();
+    }
     schedule();
+  });
+  const app = AppState.addEventListener('change', state => {
+    if (state === 'active' && playbackPending) schedule(playbackDelay());
   });
   schedule();
   return () => {
@@ -141,5 +168,6 @@ export function startWavePlanSync() {
     active?.abort();
     unsubscribe();
     network();
+    app.remove();
   };
 }

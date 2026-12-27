@@ -1,6 +1,8 @@
 import { createLyricsProvider, parseLyricsResult } from '../provider';
 import wordLyrics from '../../../components/fullplayer/lyrics/__tests__/fixtures/word_lyrics_synthetic.json';
 import { computeActiveLyricIndex } from '../../../components/fullplayer/lyrics/lyricDepth';
+import * as wordParser from '../../../components/fullplayer/lyrics/wordLyricsParser';
+import * as lrcParser from '../../../utils/lrcParser';
 
 const owner = { origin: 'https://library.example', userId: '17' };
 const initialSession = { owner, activationId: 'first-login', generation: 1 };
@@ -47,6 +49,95 @@ function setup() {
 }
 
 describe('versioned lyrics provider', () => {
+  afterEach(() => jest.restoreAllMocks());
+
+  it.each([
+    ['LRC', lrc, lrcParser, 'parseLrc'],
+    ['Contract v1', wordOnly, wordParser, 'validateAndParseWordLyrics'],
+  ])('parses %s once per verified result across publication, local and online reads', async (_, payload, parser, method) => {
+    const parse = jest.spyOn(parser, method);
+    const { provider, fetchLyrics, saved, select } = setup();
+    const { trackId, contentVersion } = mediaKey;
+    fetchLyrics.mockResolvedValue(payload);
+
+    const published = await provider.readSelectedLyrics(initialSession, trackId);
+    const document = parseLyricsResult(published, trackId);
+    expect(parseLyricsResult(published, trackId)).toBe(document);
+    expect(parse).toHaveBeenCalledTimes(1);
+    const stored = {
+      state: 'ready', payload, checkedAt: expect.any(Number),
+      ...(payload.wordLyrics ? { lyricsRevision: wordLyrics.revision } : {}),
+    };
+    expect(saved.get(contentVersion)).toStrictEqual(stored);
+    expect(published).toStrictEqual({ ...stored, contentVersion });
+
+    const local = await provider.readSelectedLyrics(initialSession, trackId);
+    expect(parseLyricsResult(local, trackId)).toEqual(document);
+    expect(parse).toHaveBeenCalledTimes(2);
+    expect(fetchLyrics).toHaveBeenCalledTimes(1);
+
+    select(null);
+    const online = await provider.readSelectedLyrics(initialSession, trackId);
+    expect(parseLyricsResult(online, trackId)).toEqual(document);
+    expect(parse).toHaveBeenCalledTimes(3);
+    expect(fetchLyrics).toHaveBeenCalledTimes(2);
+  });
+
+  it('isolates results across owners even for the same track, audio and revision', async () => {
+    const { provider, saved, changeSession, select } = setup();
+    const { trackId, contentVersion } = mediaKey;
+    const row = { state: 'ready', payload: wordOnly, lyricsRevision: wordLyrics.revision };
+    saved.set(contentVersion, row);
+    const first = await provider.readSelectedLyrics(initialSession, trackId);
+    const next = { ...initialSession, owner: { ...owner, userId: '18' }, activationId: 'next' };
+    changeSession(next);
+    select({ ...mediaKey, owner: next.owner });
+    const second = await provider.readSelectedLyrics(next, trackId);
+    const previous = parseLyricsResult(first, trackId);
+    const current = parseLyricsResult(second, trackId);
+    expect(current.hasWords).toBe(true);
+    expect(current).toEqual(previous);
+    expect(current).not.toBe(previous);
+  });
+
+  it('revalidates changed sources and falls back to LRC for mismatched or malformed words', async () => {
+    const { provider, saved } = setup();
+    const { trackId, contentVersion } = mediaKey;
+    const payload = { ...lrc, wordLyrics: { ...wordLyrics } };
+    saved.set(contentVersion, { state: 'ready', payload, lyricsRevision: wordLyrics.revision });
+    const result = await provider.readSelectedLyrics(initialSession, trackId);
+    const original = parseLyricsResult(result, trackId);
+    expect(original.hasWords).toBe(true);
+    const fallback = { hasWords: false, plainText: 'First\nSecond', isSynced: true };
+    expect(parseLyricsResult(result, 'other')).toMatchObject(fallback);
+    result.contentVersion = nextKey.contentVersion;
+    expect(parseLyricsResult(result, trackId)).toMatchObject(fallback);
+    result.contentVersion = contentVersion;
+    result.lyricsRevision = '3'.repeat(64);
+    expect(parseLyricsResult(result, trackId)).not.toBe(original);
+    result.lyricsRevision = wordLyrics.revision;
+    payload.wordLyrics.revision = 'invalid';
+    expect(parseLyricsResult(result, trackId)).toMatchObject(fallback);
+    payload.wordLyrics = null;
+    payload.syncedLyrics = '[00:02.00]Edited';
+    expect(parseLyricsResult(result, trackId).plainText).toBe('Edited');
+    result.state = 'unknown';
+    expect(parseLyricsResult(result, trackId).lines).toEqual([]);
+  });
+
+  it('never trusts a parse embedded in a serialized record and reflects edited LRC', async () => {
+    const { provider, saved } = setup();
+    const { trackId, contentVersion } = mediaKey;
+    const payload = { ...lrc };
+    saved.set(contentVersion, { state: 'ready', payload });
+    const result = await provider.readSelectedLyrics(initialSession, trackId);
+    const parsed = parseLyricsResult(result, trackId);
+    payload.lyrics = '[00:05.00]Changed';
+    expect(parseLyricsResult(result, trackId).lines).toEqual([{ time: 5, text: 'Changed' }]);
+    const restored = JSON.parse(JSON.stringify({ ...result, parsed }));
+    expect(parseLyricsResult(restored, trackId).plainText).toBe('Changed');
+  });
+
   it.each([
     ['plain', plain, { plainText: plain.lyrics, isSynced: false }],
     ['LRC', lrc, { plainText: 'First\nSecond', isSynced: true }],

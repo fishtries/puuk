@@ -8,6 +8,10 @@ const EMPTY = Object.freeze({ lines: [], plainText: '', isSynced: false, hasWord
 const SHA256 = /^[a-f0-9]{64}$/;
 const hasText = value => typeof value === 'string' && value.trim().length > 0;
 
+// Each owner/session-checked read produces its own result object. Only its
+// consumers can reuse the parse, and nothing extra is serialized to SQLite.
+const prepared = new WeakMap();
+
 function parsePayload(payload, trackId, version) {
   const word = validateAndParseWordLyrics(payload?.wordLyrics, trackId);
   if (word && (!version || payload.wordLyrics.audioSha256.toLowerCase() === version)) {
@@ -33,8 +37,28 @@ function parsePayload(payload, trackId, version) {
   };
 }
 
+function parseInputs({ payload, contentVersion, lyricsRevision }, trackId) {
+  // A Contract v1 revision identifies the entire immutable word document.
+  const word = payload?.wordLyrics;
+  return [
+    String(trackId), contentVersion, lyricsRevision, payload,
+    payload?.lyrics, payload?.syncedLyrics, payload?.plainLyrics, payload?.isSynced,
+    word, word?.schemaVersion, word?.trackId, word?.audioSha256, word?.revision, word?.durationMs, word?.lines,
+  ];
+}
+
+function prepareResult(result, trackId, parsed) {
+  if (parsed !== EMPTY) prepared.set(result, { parsed, inputs: parseInputs(result, trackId) });
+  return result;
+}
+
 export function parseLyricsResult(result, trackId) {
   if (result?.state !== 'ready') return EMPTY;
+  const saved = prepared.get(result);
+  if (saved) {
+    const inputs = parseInputs(result, trackId);
+    if (inputs.every((value, i) => value === saved.inputs[i])) return saved.parsed;
+  }
   return parsePayload(result.payload, trackId, result.contentVersion);
 }
 
@@ -131,8 +155,9 @@ export function createLyricsProvider({
         state, payload, checkedAt,
         ...(parsed.hasWords ? { lyricsRevision: payload.wordLyrics.revision } : {}),
       };
+      const selected = prepareResult({ ...result, contentVersion }, trackId, parsed);
       await saveLyricsResult(session, mediaKey, result).catch(() => false);
-      return current() ? { ...result, contentVersion } : UNKNOWN;
+      return current() ? selected : UNKNOWN;
     });
   }
 
@@ -149,9 +174,11 @@ export function createLyricsProvider({
       if (!current()) return UNKNOWN;
       const selectedKey = await getMediaKey(session, trackId, version);
       if (!current() || selectedKey?.contentVersion !== mediaKey.contentVersion) return UNKNOWN;
-      if (local?.state === 'absent' ||
-          (local?.state === 'ready' && parsePayload(local.payload, trackId, mediaKey.contentVersion) !== EMPTY)) {
-        return { ...local, contentVersion: mediaKey.contentVersion };
+      const { contentVersion } = mediaKey;
+      if (local?.state === 'absent') return { ...local, contentVersion };
+      if (local?.state === 'ready') {
+        const parsed = parsePayload(local.payload, trackId, contentVersion);
+        if (parsed !== EMPTY) return prepareResult({ ...local, contentVersion }, trackId, parsed);
       }
       const result = await refreshLyrics(session, mediaKey, { signal });
       const latestKey = await getMediaKey(session, trackId, version);
@@ -163,8 +190,11 @@ export function createLyricsProvider({
     const result = await shareRequest(key, signal, async requestSignal => {
       if (requestSignal.aborted || !current()) return UNKNOWN;
       const payload = await fetchLyrics(trackId, requestSignal);
-      const state = classifyPayload(payload, parsePayload(payload, trackId, version));
-      return state === 'ready' ? { state, payload, contentVersion: version } : { state };
+      const parsed = parsePayload(payload, trackId, version);
+      const state = classifyPayload(payload, parsed);
+      return state === 'ready'
+        ? prepareResult({ state, payload, contentVersion: version }, trackId, parsed)
+        : { state };
     });
     return current() ? result : UNKNOWN;
   }

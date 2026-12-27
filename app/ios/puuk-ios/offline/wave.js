@@ -481,7 +481,10 @@ export function startOfflineWave() {
       running = false;
     }
   };
-  const contents = subscribeOfflineIndex(({ type }) => {
+  const contents = subscribeOfflineIndex(({ type, unchangedPlayback }) => {
+    // Plain feedback has already been delivered. No rating or queue change
+    // means there is no new reserve to allocate and no storage to reclaim.
+    if (type === 'ratings-refreshed' && unchangedPlayback) return;
     if (type === 'closed' || type === 'opened') {
       activeMode = null;
       suppressed = new Set();
