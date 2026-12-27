@@ -15,6 +15,7 @@ const sameOwner = (a, b) => a?.origin === b?.origin && a?.userId === b?.userId;
 const belongsTo = (transfer, session) => transfer.activationId === session.activationId &&
   sameOwner(transfer, session.owner);
 const isIdle = job => ['ready', 'failed', 'cancelled'].includes(job.state);
+const isDetached = job => !job.operationId && isIdle(job);
 const isWaitingToStart = job => !job.operationId && (job.state === 'queued' || job.state === 'network');
 function waitDeadline(job) {
   if (job.retryNow && job.wait?.state === 'retry') return -1;
@@ -49,6 +50,9 @@ export function createDownloadScheduler({
   now = Date.now, ticketNow = () => globalThis.performance.now(), parallelism = 2,
 }) {
   const jobs = new Map();
+  let byTrack;
+  const monitored = new Set();
+  let latestWaitingTime = 0;
   const attached = new Set();
   let trackSnapshot;
   let timer;
@@ -69,7 +73,10 @@ export function createDownloadScheduler({
   let pendingMutations = 0;
   let mutationBatches = 0;
 
-  const current = session => !stopped && index.isOfflineSessionCurrent(session);
+  const sameSession = session => !stopped && index.isOfflineSessionCurrent(session);
+  // A second restore can reopen the same activation and generation. The old
+  // pass must still stop using the queue cleared by sessionChanged().
+  const current = session => !activeController?.signal.aborted && sameSession(session);
   const networkAllows = policy => policy?.connected === true &&
     (policy.allowCellular === true || policy.type === 'WIFI');
   const compatible = transfer => getNetworkPolicy()?.allowCellular === true || !transfer.allowCellular;
@@ -89,11 +96,42 @@ export function createDownloadScheduler({
     const revision = index.downloadQueueRevision?.();
     const saved = await index.listDownloadJobs(session, {
       skipReady: true,
+      deferIdleTracks: true,
       parseScheduledTrack: trackParser(previous, next),
     });
     if (!current(session)) return [];
     trackSnapshot = { session, tracks: next, revision };
     return saved;
+  }
+
+  // A plain waiting job has no deadline or operation to check after each
+  // receipt. Keep its position and metadata without walking the whole queue.
+  function monitor(job) {
+    if (isDetached(job)) {
+      byTrack?.delete(job.trackId);
+      monitored.delete(job.jobId);
+      return;
+    }
+    byTrack?.set(job.trackId, job);
+    if (isWaitingToStart(job) && !job.verifyAfter && !job.retryNow) {
+      latestWaitingTime = Math.max(latestWaitingTime, job.nextAttemptAt);
+      monitored.delete(job.jobId);
+    } else monitored.add(job.jobId);
+  }
+
+  function forget(id) {
+    byTrack?.delete(jobs.get(id)?.trackId);
+    monitored.delete(id);
+    jobs.delete(id);
+    trackSnapshot?.tracks.delete(id);
+  }
+
+  function clearJobs() {
+    jobs.clear();
+    byTrack = undefined;
+    monitored.clear();
+    latestWaitingTime = 0;
+    attached.clear();
   }
 
   function register(session, job) {
@@ -108,7 +146,9 @@ export function createDownloadScheduler({
       wait: sameSchedule ? existing.wait : undefined,
       retryNow: sameSchedule && existing.retryNow,
     };
+    if (previous && previous.trackId !== job.trackId) byTrack?.delete(previous.trackId);
     jobs.set(job.jobId, stored);
+    monitor(stored);
     return stored;
   }
 
@@ -121,17 +161,44 @@ export function createDownloadScheduler({
       handledOperation: job.handledOperation,
     });
     if (!saved || !current(session)) return false;
+    reportSchedule(job, state, nextAttemptAt, wait);
+    return true;
+  }
+
+  function reportSchedule(job, state, nextAttemptAt, wait) {
     // A successful reservation is not proof that iOS can finish the transfer.
     // Repeated native ENOSPC receipts must back off just like failed admissions.
     if (job.wait?.state === 'space' && state === 'transferring')
       wait = job.wait;
     Object.assign(job, { state, nextAttemptAt, wait, retryNow: false });
-    if (state === 'ready') {
-      jobs.delete(job.jobId);
-      trackSnapshot?.tracks.delete(job.jobId);
-    }
+    if (state === 'ready') forget(job.jobId);
+    else monitor(job);
     onState({ jobId: job.jobId, trackId: job.trackId, state, nextAttemptAt });
-    return true;
+  }
+
+  async function pauseWaiting(session, ordered) {
+    const blocked = () => current(session) && !networkAllows(getNetworkPolicy());
+    const queued = ordered.filter(job => job.state === 'queued');
+    for (let i = 0; i < queued.length; i += 64) {
+      const batch = queued.slice(i, i + 64);
+      const at = now();
+      const paused = await index.pauseQueuedDownloads(session, batch, at, blocked);
+      if (!paused) {
+        reloadQueue = dirty = true;
+        return;
+      }
+      // RETURNING has no guaranteed order. Keep per-track notifications in
+      // scheduling order even if a restore cleared the in-memory queue after
+      // this commit. Never relay a previous owner's changes to a new session.
+      for (const { jobId, trackId } of batch) {
+        if (!sameSession(session)) return;
+        if (!paused.has(jobId)) continue;
+        const job = jobs.get(jobId);
+        if (job) reportSchedule(job, 'network', at);
+        else onState({ jobId, trackId, state: 'network', nextAttemptAt: at });
+      }
+      if (!current(session)) return;
+    }
   }
 
   function defer(session, job, state) {
@@ -225,10 +292,12 @@ export function createDownloadScheduler({
         await transport.discard(reservation.operationId);
         return;
       }
-      if (stopped) return;
+      if (!current(session)) return;
       if (await index.attachNativeTask(session, job.jobId, reservation.operationId, ref)) {
+        if (!current(session)) return;
         attached.add(reservation.operationId);
         job.operationId = reservation.operationId;
+        monitored.add(job.jobId);
         await update(session, job, 'transferring');
         return 'started';
       } else if (current(session)) {
@@ -260,17 +329,18 @@ export function createDownloadScheduler({
   }
 
   async function changedJobs(session, snapshot) {
+    if (!byTrack) return null;
     if ((snapshot.length || attached.size) && !knownTransfers(session, snapshot, true)) return null;
     const { tracks, revision } = trackSnapshot;
     if (revision !== index.downloadQueueRevision?.()) return null;
-    const changed = await index.readDownloadOperations(session, jobs.size, {
+    const changed = await index.readDownloadOperations(session, byTrack.size, {
       parseScheduledTrack: trackParser(tracks, tracks),
     });
     if (!changed || !current(session) || revision !== index.downloadQueueRevision?.()) return null;
     const ids = new Set(changed.map(row => row.jobId));
     for (const row of changed) if (!jobs.has(row.jobId)) return null;
-    for (const job of jobs.values()) {
-      if (!isWaitingToStart(job) && !ids.has(job.jobId)) return null;
+    for (const id of monitored) {
+      if (!isWaitingToStart(jobs.get(id)) && !ids.has(id)) return null;
     }
     return changed;
   }
@@ -282,7 +352,9 @@ export function createDownloadScheduler({
     if (!current(session)) return;
     if (!changes) {
       const known = new Set(saved.map(job => job.jobId));
-      for (const jobId of jobs.keys()) if (!known.has(jobId)) jobs.delete(jobId);
+      for (const jobId of jobs.keys()) if (!known.has(jobId)) forget(jobId);
+      byTrack = undefined;
+      latestWaitingTime = 0;
     }
     // Mark existing waits before handling receipts. A fresh ENOSPC in this
     // snapshot must not consume an earlier resume or space-change signal.
@@ -296,6 +368,12 @@ export function createDownloadScheduler({
         nextBatchAt = 0;
         pressureStep = 0;
       }
+    }
+    if (!byTrack) {
+      // Restore the canonical insertion order, including any reactivated
+      // cancellations, without keeping inactive jobs in the hot path.
+      byTrack = new Map();
+      for (const job of jobs.values()) if (!isDetached(job)) byTrack.set(job.trackId, job);
     }
     spaceChanged = false;
     released.clear();
@@ -420,31 +498,48 @@ export function createDownloadScheduler({
       const entry = await index.readDownloadJob(session, job.jobId);
       if (!current(session)) return;
       if (entry) register(session, entry);
-      else jobs.delete(job.jobId);
+      else forget(job.jobId);
     }
     const allowed = networkAllows(getNetworkPolicy());
     if (allowed && !removedOperations.size && nextBatchAt > now()) return;
     nextBatchAt = 0;
     if (occupied >= parallelism) return;
-    const candidates = [];
-    for (const job of jobs.values()) {
-      if (!belongsTo(job, session) || busy.has(job.jobId) || isIdle(job)) continue;
-      candidates.push(allowed && job.retryNow ? { ...job, nextAttemptAt: 0 } : job);
-    }
-    if (!candidates.length) return;
-    // Repeatedly retrying the first rows can indefinitely starve the tail.
-    // Try a matching release and fresh work before repeat probes. Wave still
-    // applies its own priority last, including the turn for saved collections.
-    if (pressureStep || candidates.some(job => job.retryNow))
-      candidates.sort((a, b) => waitDeadline(a) - waitDeadline(b));
     let attemptsLeft = parallelism - occupied;
+    let ordered;
+    const plain = !pressureStep && latestWaitingTime <= now() &&
+      monitored.size === busy.size && [...busy].every(id => monitored.has(id));
+    const limited = allowed && plain && orderJobs.forSlots;
+    if (limited) {
+      // Only plain waiting jobs remain outside the active transfers. One
+      // extra candidate tells us whether a failed admission needs a timer.
+      if (busy.size === byTrack.size) return;
+      ordered = await orderJobs.forSlots(session, byTrack, busy, now(), attemptsLeft + 1);
+    } else {
+      const candidates = [];
+      for (const job of jobs.values()) {
+        if (!belongsTo(job, session) || busy.has(job.jobId) || isIdle(job)) continue;
+        candidates.push(allowed && job.retryNow ? { ...job, nextAttemptAt: 0 } : job);
+      }
+      if (!candidates.length) return;
+      // Try fresh work before repeat probes to avoid starving the tail.
+      // Wave still applies its own priority and collection turn last.
+      if (pressureStep || candidates.some(job => job.retryNow))
+        candidates.sort((a, b) => waitDeadline(a) - waitDeadline(b));
+      ordered = await orderJobs(session, candidates, now());
+    }
+    if (!allowed && plain && index.pauseQueuedDownloads && ordered.length > 1)
+      return pauseWaiting(session, ordered);
     let allBlocked = true;
-    for (const candidate of await orderJobs(session, candidates, now())) {
+    for (const candidate of ordered) {
       if (!current(session) || occupied >= parallelism) break;
       if (candidate.nextAttemptAt > now()) continue;
       let job = jobs.get(candidate.jobId);
       if (!job) continue;
       if (!networkAllows(getNetworkPolicy())) {
+        if (limited) {
+          reloadQueue = dirty = true;
+          return;
+        }
         if (job.state !== 'network') await update(session, job, 'network');
         continue;
       }
@@ -478,7 +573,10 @@ export function createDownloadScheduler({
     // Wake once for such a deadline, without spinning on already-due jobs.
     const time = now();
     let due = nextBatchAt || Infinity;
-    for (const job of jobs.values()) {
+    // A clock change can put an ordinary queued/network deadline ahead
+    // of us. Otherwise only retries and running operations need a timer.
+    for (const id of latestWaitingTime > time ? jobs.keys() : monitored) {
+      const job = jobs.get(id);
       if (!belongsTo(job, session) || isIdle(job)) continue;
       const retry = job.state === 'retry' || job.state === 'space';
       if (!nextBatchAt && (job.nextAttemptAt > time || (retry && job.nextAttemptAt > startedAt)))
@@ -529,8 +627,7 @@ export function createDownloadScheduler({
             clearOrphans = false;
             await run(session, snapshot, incremental);
           } else if (clearOrphans) {
-            jobs.clear();
-            attached.clear();
+            clearJobs();
             for (const transfer of await transport.snapshot()) {
               if (stopped || index.getOfflineSession()) break;
               await transport.discard(transfer.operationId);
@@ -541,19 +638,25 @@ export function createDownloadScheduler({
             }
             clearOrphans = false;
           }
+          if (activeController.signal.aborted) continue;
           if (!stopped && unavailable) {
             unavailable = false;
             onState({ state: 'available' });
           }
           if (!dirty && !pendingMutations) armTimer(index.getOfflineSession(), startedAt);
         } catch {
-          if (!stopped && (current(session) || clearOrphans)) {
+          // Progress snapshots run before a controller is needed. Discard a
+          // superseded snapshot's error just as we discard its result above.
+          if (activeController?.signal.aborted || (!activeController && dirty)) continue;
+          if (!stopped && (sameSession(session) || clearOrphans)) {
             unavailable = true;
             onState({ state: 'unavailable' });
             clearTimeout(timer);
             timer = setTimeout(() => { void wake(); }, RETRY_DELAY[0]);
             return;
           }
+        } finally {
+          activeController = undefined;
         }
       }
     }).finally(() => { running = null; });
@@ -652,8 +755,7 @@ export function createDownloadScheduler({
       spaceChanged = false;
       nextBatchAt = 0;
       pressureStep = 0;
-      jobs.clear();
-      attached.clear();
+      clearJobs();
       activeController?.abort();
       clearOrphans = !index.getOfflineSession();
       return wake({ checkSpace: !clearOrphans });
@@ -661,8 +763,7 @@ export function createDownloadScheduler({
     stop() {
       stopped = true;
       trackSnapshot = undefined;
-      jobs.clear();
-      attached.clear();
+      clearJobs();
       released.clear();
       activeController?.abort();
       clearTimeout(timer);

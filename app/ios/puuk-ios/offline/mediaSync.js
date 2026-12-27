@@ -9,14 +9,17 @@ const batchSize = 50;
 // Each asset type has its own single request slot. A slow lyrics lookup must
 // not delay cover downloads or audio. New publications jump ahead of repairs.
 export function createMediaSync({ getSession, isCurrent, listUnknown, refresh, subscribeIndex,
-  subscribeNetwork, getNetwork, subscribeAppState }) {
+  subscribeNetwork, getNetwork, subscribeAppState, getAppState }) {
   return function start() {
     let stopped = false;
     let online = getNetwork()?.isConnected !== false;
-    let active = true;
+    const initialState = getAppState?.();
+    // iOS may restore the JS runtime for a background transfer.
+    let active = initialState !== 'inactive' && initialState !== 'background';
     let controller = new AbortController();
     let busy = false;
     let scanning = false;
+    let restartScan = false;
     let cursor = '';
     let timer;
     let retryTimer;
@@ -28,12 +31,17 @@ export function createMediaSync({ getSession, isCurrent, listUnknown, refresh, s
 
     function reset() {
       clearTimeout(timer);
+      timer = null;
       clearTimeout(retryTimer);
+      // Queued publications are newer than the repair cursor. If a priority
+      // request was interrupted it must be discoverable on reconnect.
+      if (restartScan || publications.size || inFlight?.publication) cursor = '';
       controller.abort();
       controller = new AbortController();
       publications.clear();
       inFlight = null;
       scanning = false;
+      restartScan = false;
       retry = retried = false;
     }
 
@@ -55,14 +63,23 @@ export function createMediaSync({ getSession, isCurrent, listUnknown, refresh, s
             publications.delete(id);
             key = publication;
           } else {
+            // Only new publications bypass the gap between repair batches.
+            if (timer != null) break;
+            if (restartScan) {
+              cursor = '';
+              rows = [];
+              scanning = true;
+              restartScan = false;
+            }
             if (!rows.length) {
               if (!scanning) break;
               const limit = Math.min(20, batchSize - seen.size);
               rows = await listUnknown(session, cursor, limit);
               if (!current()) return;
+              if (restartScan) continue;
               if (rows.length < limit) scanning = false;
-              if (!rows.length) { cursor = ''; break; }
               if (publications.size) continue;
+              if (!rows.length) { cursor = ''; break; }
             }
             key = rows.shift();
           }
@@ -72,7 +89,7 @@ export function createMediaSync({ getSession, isCurrent, listUnknown, refresh, s
             continue;
           }
           seen.add(id);
-          inFlight = id;
+          inFlight = { id, publication: !fromScan };
           try {
             const result = await refresh(session, key, { signal });
             if (current() && result?.state === 'unknown') retry = true;
@@ -83,16 +100,19 @@ export function createMediaSync({ getSession, isCurrent, listUnknown, refresh, s
           if (fromScan) cursor = key.cursor ?? key.trackId;
           inFlight = null;
         }
-        if (rows.length) scanning = true;
+        if (rows.length || restartScan) scanning = true;
         if (!scanning) cursor = '';
       } catch {
         if (current()) { scanning = false; retry = true; }
       } finally {
         busy = false;
         if (current()) {
-          clearTimeout(timer);
-          if (publications.size || scanning) timer = setTimeout(run, 1000);
-          else if (retry && !retried) {
+          if (publications.size || scanning) {
+            timer ??= setTimeout(() => {
+              timer = null;
+              void run();
+            }, 1000);
+          } else if (retry && !retried) {
             retried = true;
             retryTimer = setTimeout(scan, 60000);
           }
@@ -110,9 +130,9 @@ export function createMediaSync({ getSession, isCurrent, listUnknown, refresh, s
       if (event.type === 'published' && isCurrent(event.session)) {
         if (!online || !active) { cursor = ''; return; }
         const id = identity(event.mediaKey);
-        if (id === inFlight || publications.has(id)) return;
+        if (id === inFlight?.id || publications.has(id)) return;
         if (publications.size < batchSize) publications.set(id, event.mediaKey);
-        else { scanning = true; cursor = ''; }
+        else restartScan = true;
         void run();
       }
     });
@@ -123,7 +143,9 @@ export function createMediaSync({ getSession, isCurrent, listUnknown, refresh, s
       else if (!wasOnline) scan();
     });
     const unsubscribeApp = subscribeAppState(state => {
+      const wasActive = active;
       active = state === 'active';
+      if (active === wasActive) return;
       if (!active) reset();
       else scan();
     });
@@ -167,6 +189,7 @@ export function startMediaSync(refresh, { lyrics = false } = {}) {
   };
   return createMediaSync({
     getSession: getOfflineSession, isCurrent: isOfflineSessionCurrent,
+    getAppState: () => AppState.currentState,
     listUnknown: (session, after, limit) => listPublished(session, after, limit, lyrics),
     refresh, subscribeIndex: subscribeOfflineIndex, getNetwork: network,
     subscribeNetwork: listener => {

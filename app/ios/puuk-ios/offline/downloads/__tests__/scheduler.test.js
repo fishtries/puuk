@@ -145,6 +145,99 @@ test('discards a late receipt after explicit logout and checks no ticket before 
   scheduler.stop();
 });
 
+test.each([false, true])('reopening the same activation during snapshot keeps native work (started=%s)', async started => {
+  const f = setup();
+  const orderJobs = Object.assign(async (_, jobs) => jobs, {
+    forSlots: async (_, byTrack, busy) => [...byTrack.values()].filter(job => !busy.has(job.jobId)),
+  });
+  const scheduler = createDownloadScheduler({ ...f.dependencies, orderJobs });
+  try {
+    await f.index.queueDownload(activation, 'track');
+    if (started) await scheduler.wake();
+    const snapshot = f.transport.snapshot.getMockImplementation();
+    f.transport.snapshot.mockImplementationOnce(async () => {
+      const transfers = await snapshot();
+      void scheduler.sessionChanged();
+      return transfers;
+    });
+    await scheduler.wake();
+    expect(f.onState).not.toHaveBeenCalledWith({ state: 'unavailable' });
+    expect(f.transport.discard).not.toHaveBeenCalled();
+    expect(f.transport.start).toHaveBeenCalledTimes(1);
+    expect(f.rows.get('job-track')).toMatchObject({ operationId: 'op-1', state: 'transferring' });
+  } finally {
+    scheduler.stop();
+  }
+});
+
+test('a stale native progress error cannot pause a pending restore', async () => {
+  const f = setup();
+  const scheduler = createDownloadScheduler(f.dependencies);
+  try {
+    await enqueue(scheduler);
+    f.transport.snapshot.mockImplementationOnce(async () => {
+      void scheduler.sessionChanged();
+      throw new Error('stale native snapshot');
+    });
+    await f.notify();
+    expect(f.onState).not.toHaveBeenCalledWith({ state: 'unavailable' });
+    expect(f.index.attachNativeTask).toHaveBeenCalledTimes(2);
+    expect(f.transport.start).toHaveBeenCalledTimes(1);
+  } finally {
+    scheduler.stop();
+  }
+});
+
+test('an aborted ticket on same-session reopen does not spend a retry or block the next edit', async () => {
+  const f = setup();
+  const scheduler = createDownloadScheduler(f.dependencies);
+  try {
+    await f.index.queueDownload(activation, 'track');
+    f.resolve.mockImplementationOnce(async () => {
+      void scheduler.sessionChanged();
+      throw new Error('aborted');
+    });
+    await scheduler.wake();
+    expect(f.rows.get('job-track')).toMatchObject({ state: 'transferring', attempt: 0 });
+    await enqueue(scheduler, 'second');
+    expect(f.transport.start).toHaveBeenCalledTimes(2);
+  } finally {
+    scheduler.stop();
+  }
+});
+
+test.each(['after SQL', 'after first notice', 'logout'])(
+  'a reset %s delivers committed network pauses only to their session',
+  async when => {
+    const f = setup({ policy: { ...wifi, connected: false } });
+    const scheduler = createDownloadScheduler(f.dependencies);
+    try {
+      for (const track of ['a', 'b', 'c']) await f.index.queueDownload(activation, track);
+      f.index.pauseQueuedDownloads = jest.fn(async (_, batch, at) => {
+        const paused = new Set();
+        for (const job of batch) {
+          f.rows.set(job.jobId, { ...job, state: 'network', nextAttemptAt: at });
+          paused.add(job.jobId);
+        }
+        if (when === 'after SQL') void scheduler.sessionChanged();
+        return paused;
+      });
+      if (when !== 'after SQL') f.onState.mockImplementationOnce(() => {
+        if (when === 'logout') f.setSession(null);
+        void scheduler.sessionChanged();
+      });
+      await scheduler.wake();
+      expect(f.index.pauseQueuedDownloads).toHaveBeenCalledTimes(1);
+      expect(f.onState.mock.calls.map(([event]) => [event.state, event.trackId])).toEqual(
+        (when === 'logout' ? ['a'] : ['a', 'b', 'c']).map(track => ['network', track]),
+      );
+      expect(f.transport.start).not.toHaveBeenCalled();
+    } finally {
+      scheduler.stop();
+    }
+  },
+);
+
 test('waits on cellular, applies Wi-Fi-only to the system request and restarts after tightening policy', async () => {
   const f = setup({ policy: { ...wifi, type: 'CELLULAR' } });
   const scheduler = createDownloadScheduler(f.dependencies);

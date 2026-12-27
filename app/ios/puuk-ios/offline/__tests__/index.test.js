@@ -67,6 +67,7 @@ import {
 const mockFiles = new Map();
 let mockNextId = 0;
 let mockMediaMismatches;
+let mockDirectoryBytes;
 let mockFailMediaCommit = false;
 let mockReopenDatabase;
 let mockDisposeDatabase;
@@ -75,7 +76,7 @@ jest.mock('expo/fetch', () => ({ fetch: jest.fn() }));
 jest.mock('expo', () => ({
   ...jest.requireActual('expo'),
   requireOptionalNativeModule: name => name === 'PuukBackgroundDownloads'
-    ? { prepareStorage: async () => {}, mediaMismatches: mockMediaMismatches }
+    ? { prepareStorage: async () => {}, mediaMismatches: mockMediaMismatches, offlineDirectoryBytes: mockDirectoryBytes }
     : jest.requireActual('expo').requireOptionalNativeModule(name),
 }));
 
@@ -264,6 +265,7 @@ async function reserve(
 
 afterEach(() => {
   mockMediaMismatches = undefined;
+  mockDirectoryBytes = undefined;
   closeOfflineSession();
 });
 afterAll(() => mockDisposeDatabase?.());
@@ -904,6 +906,39 @@ async function runCollectionSync() {
     stop();
     reconcile.mockRestore();
   }
+}
+
+test.each([true, false])('large SQLite text preserves display JSON on both save paths (encoder %s)', async encoded => {
+  const original = globalThis.TextEncoder;
+  globalThis.TextEncoder = encoded ? process.getBuiltinModule('node:util').TextEncoder : undefined;
+  try {
+    await checkLargeSnapshot(encoded);
+  } finally {
+    globalThis.TextEncoder = original;
+  }
+});
+
+async function checkLargeSnapshot(encoded) {
+  const session = await login('unicode', { ...owner, userId: 'unicode' });
+  const db = await offlineDatabase();
+  const title = 'Й 漢字 👩🏽‍💻 🎵 e\u0301 " test\n\0'.repeat(2800);
+  const items = [{ id: 'unicode', title, url: 'secret' }];
+  const receipt = await saveCollection(session, FAVORITES_COLLECTION, {
+    title: 'One', tracks: items,
+  }, { captureRetention: true });
+  expect(ArrayBuffer.isView(receipt.snapshot)).toBe(encoded);
+  expect(await readCollectionHeader(session, FAVORITES_COLLECTION, receipt)).toMatchObject({ title: 'One' });
+  const playlist = { kind: 'playlist', collectionId: 'unicode' };
+  await saveOfflineCollection(session, playlist, { title: 'Two', tracks: items });
+  const expected = [{ id: 'unicode', title }];
+  for (const key of [FAVORITES_COLLECTION, playlist]) {
+    expect((await readCollection(session, key)).tracks).toEqual(expected);
+    const stored = db.getFirstSync('SELECT typeof(tracks) AS type, tracks FROM collection WHERE owner=? AND kind=?',
+      ownerKey(session.owner), key.kind);
+    expect(stored).toEqual({ type: 'text', tracks: JSON.stringify(expected) });
+  }
+  db.runSync("UPDATE collection SET tracks='[]' WHERE owner=?", ownerKey(session.owner));
+  expect(await readCollectionHeader(session, FAVORITES_COLLECTION, receipt)).toBeFalsy();
 }
 
 test('a shared drain reuses one sanitized projection, including duplicate and legacy IDs', async () => {
@@ -2027,6 +2062,44 @@ test('near Wave songs get the first slot and collection downloads get a bounded 
   expect((await order(session, candidates, 1))[0].trackId).toBe(collection[0].trackId);
 });
 
+test('native totals are read for each decision and do not bypass budget or revision checks', async () => {
+  const { noteOfflineMediaMove, withStorageAdmission } = require('../budget');
+  const session = await login('native-inventory');
+  const before = await readStorageBudget(session);
+  getInfoAsync.mockClear();
+  let moved = false;
+  mockDirectoryBytes = jest.fn(async folder => {
+    if (folder === 'covers') return 700;
+    if (!moved) {
+      moved = true;
+      noteOfflineMediaMove();
+      return 0;
+    }
+    return 1300;
+  });
+  const budget = await readStorageBudget(session, { trackProgress: true });
+  expect(budget.coverBytes).toBe(700);
+  expect(budget.mediaBytes).toBe(1300);
+  expect(mockDirectoryBytes.mock.calls).toEqual([['covers'], ['media'], ['media']]);
+  mockDirectoryBytes.mockResolvedValueOnce(before.limitBytes);
+  const commit = jest.fn(() => true);
+  expect(await withStorageAdmission(session, 1, commit, { allowEviction: false })).toBeNull();
+  expect(commit).not.toHaveBeenCalled();
+  expect(getInfoAsync).not.toHaveBeenCalled();
+});
+
+test('invalid native totals and nested directories use the recursive storage scan', async () => {
+  const session = await login('native-inventory-fallback');
+  const before = await readStorageBudget(session);
+  getInfoAsync.mockClear();
+  mockDirectoryBytes = jest.fn().mockRejectedValueOnce(new Error('nested')).mockResolvedValueOnce(-1)
+    .mockResolvedValueOnce(null).mockResolvedValueOnce(3.2);
+  expect(await readStorageBudget(session)).toEqual(before);
+  expect(await readStorageBudget(session)).toEqual(before);
+  expect(mockDirectoryBytes).toHaveBeenCalledTimes(4);
+  expect(getInfoAsync).toHaveBeenCalledTimes(4);
+});
+
 test('only simultaneous display reads with the same progress option share a storage scan', async () => {
   const session = await login('display-inventory');
   getInfoAsync.mockClear();
@@ -2982,6 +3055,230 @@ test.each(['external wake', 'concurrent insert', 'incomplete rows', 'failed edit
       expect(await listDownloadJobs(session)).toHaveLength(ids.length);
     } finally {
       scheduler.stop();
+    }
+  },
+);
+
+test('the scheduler skips detached cancellations and failures without discarding their journal', async () => {
+  const index = require('..');
+  const session = await login('dormant-jobs', { ...owner, userId: 'dormant-jobs' });
+  const db = await offlineDatabase();
+  const user = ownerKey(session.owner);
+  const add = (id, schedule, operation = null, state = 'queued') =>
+    db.runSync(
+      `INSERT INTO job (id,owner,activation_id,track_id,reason,transport,track,schedule_state,operation_id,state)
+       VALUES (?,?,?,?,'playlist:test','background',?,?,?,?)`,
+      id, user, session.activationId, id, JSON.stringify({ id }), schedule, operation, state,
+    );
+  db.withTransactionSync(() => {
+    for (let i = 0; i < 512; i++) add('idle-' + i, i % 2 ? 'cancelled' : 'failed');
+    add('new', 'queued');
+    add('offline', 'network');
+    add('delay', 'retry');
+    add('blocked', 'space');
+    add('attached', 'transferring', 'op1', 'transferring');
+    add('late', 'cancelled', 'op2', 'transferring');
+    add('unfinished', 'failed', 'op3', 'verifying');
+  });
+  const scheduled = () => listDownloadJobs(session, { skipReady: true, deferIdleTracks: true });
+  const operations = () => index.readDownloadOperations(session, 7);
+  const ids = rows => rows.map(row => row.trackId).sort();
+  expect(await listDownloadJobs(session)).toHaveLength(519);
+  expect(await listDownloadJobs(session, { skipReady: true })).toHaveLength(519);
+  const rows = await scheduled();
+  expect(rows).toHaveLength(519);
+  expect(ids(rows.filter(row => row.track))).toEqual(['attached', 'blocked', 'delay', 'late', 'new', 'offline', 'unfinished']);
+  expect(ids(await operations())).toEqual(['attached', 'blocked', 'delay', 'late', 'unfinished']);
+  expect(await readDownloadJob(session, 'idle-1')).toMatchObject({ state: 'cancelled' });
+  await saveDownloadSchedule(session, {
+    jobId: 'idle-1', state: 'queued', attempt: 0, nextAttemptAt: 0,
+  });
+  expect(await operations()).toBeNull();
+  expect((await scheduled()).filter(row => row.track)).toHaveLength(8);
+  db.runSync("UPDATE job SET track='{' WHERE id='idle-2'");
+  await expect(scheduled()).rejects.toThrow();
+});
+
+test('Wave status reads just the scheduler states for upcoming tracks', async () => {
+  const session = await login('wave-states', { ...owner, userId: 'wave-states' });
+  const upcoming = { id: 'next', duration: 110 };
+  await saveWaveQueue(session, { current: { id: 'current' }, future: [upcoming], history: [] });
+  const other = { id: 'unrelated', title: 'Do not parse' };
+  const background = await queueDownload(session, upcoming.id, 'wave:reserve', upcoming);
+  const unrelated = await queueDownload(session, other.id, 'playlist:test', other);
+  const schedule = (jobId, state) => saveDownloadSchedule(session, {
+    jobId, state, attempt: 0, nextAttemptAt: 0,
+  });
+  await schedule(unrelated.jobId, 'space');
+  const parse = jest.spyOn(JSON, 'parse');
+  try {
+    for (const [state, pauseReason] of [['network', 'network'], ['retry', 'retry'], ['space', 'space'], ['queued', null]]) {
+      await schedule(background.jobId, state);
+      expect(await readOfflineWaveStatus(session, {})).toMatchObject({ pauseReason, upcomingCount: 1 });
+    }
+    expect(parse).not.toHaveBeenCalledWith(JSON.stringify(other));
+  } finally {
+    parse.mockRestore();
+  }
+});
+
+test('the short Wave selection preserves turns and the exact launch prefix even for a reserve at the tail', async () => {
+  const { createWaveJobOrder } = require('../wave');
+  const session = await login('wave-prefix', { ...owner, userId: 'wave-prefix' });
+  const wave = ['next', 'second', 'far', 'later'].map(id => ({ id, duration: 80 }));
+  await saveWaveQueue(session, { current: { id: 'playing' }, future: wave, history: [] });
+  for (const track of wave) await setRetentionReason(session, track, WAVE_REASON, true);
+  const queued = (trackId, reason = 'wave:reserve', nextAttemptAt = 0) =>
+    ({ jobId: 'job-' + trackId, trackId, reason, nextAttemptAt });
+  const shared = { id: 'both' };
+  await setRetentionReason(session, shared, { kind: 'playlist', collectionId: 'both' }, true);
+  const library = Array.from({ length: 512 }, (_, i) => queued('song-' + i, 'favorites'));
+  const all = [
+    queued('stale'), queued('not-due', 'favorites', 999), queued(shared.id),
+    ...library, ...wave.slice().reverse().map(track => queued(track.id)),
+  ];
+  const byTrack = new Map(all.map(job => [job.trackId, job]));
+  const full = createWaveJobOrder();
+  const limited = createWaveJobOrder();
+  let visited = 0;
+  const entries = byTrack.values.bind(byTrack);
+  byTrack.values = function* () {
+    for (const job of entries()) {
+      visited++;
+      yield job;
+    }
+  };
+  for (let turn = 0; turn < 12; turn++) {
+    const limit = turn % 2 ? 2 : 3;
+    const busy = new Set(turn > 5 ? ['job-next', 'job-second'] : ['job-song-1']);
+    const expected = await full(session, all.filter(job => !busy.has(job.jobId)), 1);
+    const actual = await limited.forSlots(session, byTrack, busy, 1, limit);
+    expect(actual.slice(0, limit)).toEqual(expected.slice(0, limit));
+    if (turn === 8)
+      await saveWaveQueue(session, { current: { id: 'playing' }, future: wave.slice().reverse(), history: [] });
+  }
+  expect(visited).toBeLessThan(90);
+});
+
+test('retry restores the original place and metadata of a dormant background download', async () => {
+  const index = require('..');
+  const { createDownloadScheduler } = require('../downloads/scheduler');
+  const { createWaveJobOrder } = require('../wave');
+  const session = await login('same-place', { ...owner, userId: 'same-place' });
+  const initial = ['a', 'b', 'c', 'd'].map(id => ({ id, title: 'Saved ' + id }));
+  const queued = [];
+  for (const track of initial) queued.push(await queueDownload(session, track.id, 'favorites', track));
+  await saveDownloadSchedule(session, { jobId: queued[1].jobId, state: 'cancelled', attempt: 0, nextAttemptAt: 0 });
+  let connected = false;
+  const active = new Map();
+  const starts = [];
+  const scheduler = createDownloadScheduler({
+    index,
+    orderJobs: createWaveJobOrder(),
+    transport: {
+      snapshot: async () => [...active.values()],
+      start: async request => {
+        starts.push(request.trackId);
+        const ref = { nativeTaskId: starts.length, nativeSessionId: 'wifi' };
+        active.set(request.operationId, { ...request, ...ref, bytesReceived: 0 });
+        return ref;
+      },
+      discard: async op => active.delete(op),
+    },
+    getNetworkPolicy: () => ({ connected, type: 'WIFI' }),
+    resolveTicket: async trackId => ({
+      trackId, contentVersion: version, contentLength: 100, delivery: 'direct',
+      downloadBinding: 'if-match', usableUntil: Infinity,
+      session: { ...session.owner, generation: session.generation },
+    }),
+  });
+  try {
+    await scheduler.sessionChanged();
+    expect((await readDownloadJob(session, queued[1].jobId)).state).toBe('cancelled');
+    expect(await scheduler.enqueue(session, 'b', 'favorites')).toEqual(queued[1]);
+    await scheduler.wake();
+    connected = true;
+    await scheduler.wake({ checkSpace: true });
+    expect(starts).toEqual(['a', 'b']);
+    expect((await readDownloadJob(session, queued[1].jobId)).track).toEqual(initial[1]);
+  } finally {
+    scheduler.stop();
+    for (const task of active.values()) await index.resetTransfer(session, task.jobId, task.operationId);
+  }
+});
+
+test.each(['blocked', 'Wi-Fi restored', 'cancelled', 'activation changed'])(
+  'network waiting batches keep per-track notifications and recheck policy (%s)', async situation => {
+    const index = require('..');
+    const { createDownloadScheduler } = require('../downloads/scheduler');
+    const session = await login('wifi-' + situation, { ...owner, userId: 'wifi-' + situation });
+    const db = await offlineDatabase();
+    const ids = Array.from({ length: 130 }, (_, i) => situation + '-wait-' + String(i).padStart(3, '0'));
+    const add = (owner, activation, id, jobId) => db.runSync(
+      `INSERT INTO job(id,owner,activation_id,track_id,transport,reason)
+       VALUES (?,?,?,?,'background','favorites')`,
+      jobId, owner, activation, id,
+    );
+    db.withTransactionSync(() => {
+      for (const id of ids) add(ownerKey(session.owner), session.activationId, id, id);
+      add('foreign', session.activationId, ids[0], 'foreign-' + situation);
+      add(ownerKey(session.owner), 'another', ids[0], 'previous-' + situation);
+    });
+    const resolveTicket = jest.fn(async trackId => ({
+      trackId, contentVersion: version, contentLength: 100, delivery: 'direct',
+      downloadBinding: 'if-match', usableUntil: Infinity,
+      session: { ...session.owner, generation: session.generation },
+    }));
+    let connected = false;
+    const paused = [];
+    const pauseQueuedDownloads = jest.fn(async (...args) => {
+      if (paused.length === 64) {
+        if (situation === 'Wi-Fi restored') connected = true;
+        if (situation === 'activation changed') db.runSync("UPDATE activation SET activation_id='next'");
+        if (situation === 'cancelled')
+          await saveDownloadSchedule(session, { jobId: ids[65], state: 'cancelled', attempt: 0, nextAttemptAt: 0 });
+      }
+      return index.pauseQueuedDownloads(...args);
+    });
+    const active = new Map();
+    const scheduler = createDownloadScheduler({
+      index: { ...index, pauseQueuedDownloads },
+      transport: {
+        snapshot: async () => [...active.values()],
+        start: async request => {
+          const ref = { nativeTaskId: active.size + 1, nativeSessionId: 'wifi' };
+          active.set(request.operationId, { ...request, ...ref, bytesReceived: 0 });
+          return ref;
+        },
+        discard: async op => active.delete(op),
+      },
+      orderJobs: async (_, jobs) => jobs.sort((a, b) => b.trackId.localeCompare(a.trackId)),
+      getNetworkPolicy: () => ({ connected: true, type: connected ? 'WIFI' : 'CELLULAR' }),
+      resolveTicket,
+      onState: ({ trackId, state }) => {
+        if (state === 'network') paused.push(trackId);
+      },
+    });
+    try {
+      await scheduler.sessionChanged();
+      const expected = ids.slice().reverse();
+      if (situation === 'Wi-Fi restored' || situation === 'activation changed') expected.length = 64;
+      if (situation === 'cancelled') {
+        expected.splice(expected.indexOf(ids[65]), 1);
+        expect((await readDownloadJob(session, ids[65])).state).toBe('cancelled');
+      }
+      expect(paused).toEqual(expected);
+      expect(pauseQueuedDownloads).toHaveBeenCalledTimes(situation === 'Wi-Fi restored' ? 2 : 3);
+      expect(active.size).toBe(situation === 'Wi-Fi restored' ? 2 : 0);
+      expect(resolveTicket).toHaveBeenCalledTimes(active.size);
+      expect(db.getFirstSync(
+        "SELECT count(*) AS n FROM job WHERE id IN (?,?) AND schedule_state='queued'",
+        'foreign-' + situation, 'previous-' + situation,
+      ).n).toBe(2);
+    } finally {
+      scheduler.stop();
+      db.runSync('UPDATE activation SET activation_id=?', session.activationId);
+      for (const task of active.values()) await index.resetTransfer(session, task.jobId, task.operationId);
     }
   },
 );

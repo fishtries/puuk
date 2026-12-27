@@ -3,11 +3,11 @@ import {
 } from './budget';
 import { offlineCoverFile } from './artworkFiles';
 import { nextCollectionRevision } from './collectionRevision';
-import { prepareCollection } from './collectionSnapshot';
+import { bindJson, prepareCollection } from './collectionSnapshot';
 import { getTrackId } from '../shared/domain/trackAdapter';
 import { measureTabTraceSync } from '../shared/diagnostics/tabTrace';
 import { getOfflineRootUri, offlineDatabase, offlineFile } from './storage';
-import { retainedCollections, versionRevisions } from './schema';
+import { needsScheduleRead, retainedCollections, scheduledJob, versionRevisions } from './schema';
 import {
   MEDIA_BATCH_SIZE, mediaFileChecker, notePlayableChange, recheckPlayableFiles, watchPlayableFiles,
 } from './playableFiles';
@@ -134,7 +134,7 @@ export function readCollectionHeader(session, { kind, collectionId }, expected) 
       // or damaged value requires the regular validating read.
       return db.getFirstAsync(
         `SELECT title, updated_at AS updatedAt FROM collection
-         WHERE owner=? AND kind=? AND id=? AND updated_at=? AND tracks=?`,
+         WHERE owner=? AND kind=? AND id=? AND updated_at=? AND tracks=CAST(? AS TEXT)`,
         owner, kind, String(collectionId), expected.updatedAt, expected.snapshot,
       );
     }
@@ -164,17 +164,18 @@ export function saveCollection(
       current,
     });
     if (!prepared || !current()) return false;
+    const snapshot = bindJson(prepared.snapshot);
     let updatedAt;
     db.withTransactionSync(() => {
       updatedAt = nextCollectionRevision(db, owner, kind, String(collectionId));
       db.runSync(
-        'INSERT OR REPLACE INTO collection VALUES (?, ?, ?, ?, ?, ?)',
-        owner, kind, String(collectionId), title, prepared.snapshot, updatedAt,
+        'INSERT OR REPLACE INTO collection VALUES (?, ?, ?, ?, CAST(? AS TEXT), ?)',
+        owner, kind, String(collectionId), title, snapshot, updatedAt,
       );
     });
     notifyOfflineIndex({ type: 'collection', session, kind, collectionId });
     // Only the drain serving this refresh holds the pre-serialized reasons.
-    return captureRetention ? { session, key, tracks, updatedAt, ...prepared } : true;
+    return captureRetention ? { session, key, tracks, updatedAt, ...prepared, snapshot } : true;
   });
 }
 
@@ -508,8 +509,26 @@ async function readSelectedIds(session, selected, files, queue = false) {
 
 // A whole library can be thousands of files. Re-read the index and check
 // individual files only for uncertain results or concurrent version changes.
-export async function readCollectionPlayableIds(session, trackIds) {
-  return readProgressIds(session, uniqueTrackIds(trackIds));
+export async function readCollectionPlayableIds(session, trackIds, files) {
+  if (!files) return readProgressIds(session, uniqueTrackIds(trackIds));
+  // A live library keeps only verified file records. Check them all again
+  // even when only a playback event prompted the refresh.
+  const { dirty, rows } = files;
+  if (!files.initialized) {
+    await readPlayableIds(session, trackIds, files);
+    files.initialized = true;
+  } else {
+    await recheckPlayableFiles(files, dirty);
+  }
+  // A native batch can overlap publication, reservation or an undo. Drain
+  // only their IDs, without rescanning all the successfully checked paths.
+  while (files.current() && dirty.size) {
+    const changed = new Set(dirty);
+    dirty.clear();
+    for (const id of changed) rows.delete(id);
+    await readProgressIds(session, changed, files);
+  }
+  return files.current() ? new Set(rows.keys()) : new Set();
 }
 
 async function readProgressIds(session, ids, files) {
@@ -1158,17 +1177,21 @@ export function cancellableDownloadJobId(session, trackId) {
   )?.id ?? null);
 }
 
-export function listDownloadJobs(session, { parseScheduledTrack, skipReady = false } = {}) {
+export function listDownloadJobs(session, { parseScheduledTrack, skipReady, deferIdleTracks } = {}) {
   // A missing file requeues its job in SQLite before notifying the scheduler.
   // Keep the journal intact and still pass damaged records to the JS parser:
   // SQLite may accept a JSON blob or ignore text after an embedded NUL.
-  const filter = skipReady
-    ? `AND (schedule_state<>'ready' OR (track IS NOT NULL AND
-             (typeof(track)<>'text' OR instr(track, char(0))<>0 OR NOT json_valid(track))))`
-    : '';
+  const damaged = `(track IS NOT NULL AND
+    (typeof(track)<>'text' OR instr(track, char(0))<>0 OR NOT json_valid(track)))`;
+  const filter = skipReady ? `AND (schedule_state<>'ready' OR ${damaged})` : '';
+  // Preserve the original queue positions for a manual retry. Its enqueue
+  // reads the current display data before admitting the job again.
+  const display = deferIdleTracks
+    ? `CASE WHEN (${scheduledJob}) OR ${damaged} THEN track END AS track`
+    : 'track';
   return withOfflineIndex(session, [], (db, owner) => measureTabTraceSync('downloads.read-jobs', () =>
     db.getAllSync(
-      `SELECT id, operation_id, track_id, track, schedule_state, attempt, next_attempt_at,
+      `SELECT id, operation_id, track_id, ${display}, schedule_state, attempt, next_attempt_at,
               handled_operation, reason FROM job
        WHERE owner=? AND activation_id=? AND transport='background' ${filter}`,
       owner, session.activationId,
@@ -1185,7 +1208,7 @@ export function readDownloadOperations(
   { parseScheduledTrack } = {},
 ) {
   return withOfflineIndex(session, null, (db, owner) => {
-    const scope = `owner=? AND activation_id=? AND transport='background' AND schedule_state<>'ready'`;
+    const scope = `owner=? AND activation_id=? AND transport='background' AND ${scheduledJob}`;
     const { count } = db.getFirstSync(
       `SELECT count(*) AS count FROM job WHERE ${scope}`, owner, session.activationId,
     );
@@ -1193,9 +1216,30 @@ export function readDownloadOperations(
     return db.getAllSync(
       `SELECT id, operation_id, track_id, track, schedule_state, attempt, next_attempt_at,
               handled_operation, reason FROM job WHERE ${scope}
-       AND (state<>'queued' OR schedule_state NOT IN ('queued','network') OR operation_id IS NOT NULL)`,
+       AND ${needsScheduleRead}=1`,
       owner, session.activationId,
     ).map(row => downloadJob(row, parseScheduledTrack));
+  });
+}
+
+// A blocked network can pause a whole imported collection at once. Match
+// both job and track IDs so SQLite can seek directly into this activation.
+// The typeof check keeps SQLite from walking every owner's NULL operation IDs.
+export function pauseQueuedDownloads(session, jobs, at, blocked) {
+  return withOfflineIndex(session, null, (db, owner) => {
+    if (!blocked()) return null;
+    const params = jobs.map(() => '?').join(',');
+    const rows = db.getAllSync(
+      `UPDATE job SET schedule_state='network', next_attempt_at=?
+       WHERE owner=? AND activation_id=? AND transport='background'
+         AND track_id IN (${params}) AND id IN (${params})
+         AND state='queued' AND schedule_state='queued' AND typeof(operation_id)='null' AND next_attempt_at<=?
+         AND EXISTS (SELECT 1 FROM activation WHERE singleton=1 AND owner=? AND activation_id=?)
+       RETURNING id`,
+      at, owner, session.activationId, ...jobs.map(job => job.trackId), ...jobs.map(job => job.jobId),
+      at, owner, session.activationId,
+    );
+    return new Set(rows.map(row => row.id));
   });
 }
 
@@ -1225,6 +1269,7 @@ export function saveDownloadSchedule(
         state, attempt, nextAttemptAt, handledOperation ?? null, jobId, owner, session.activationId,
       ).changes);
     });
+    if (changed && state === 'queued') queueRevision++;
     return changed;
   });
 }

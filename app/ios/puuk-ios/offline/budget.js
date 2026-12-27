@@ -70,20 +70,25 @@ function transferRows(db) {
   );
 }
 
-async function directoryBytes(uri) {
-  // Expo's native directory size sums file bytes recursively off the JS thread.
-  const info = await getInfoAsync(uri);
+async function directoryBytes(root, folder) {
+  const { requireOptionalNativeModule } = require('expo');
+  const native = requireOptionalNativeModule('PuukBackgroundDownloads');
+  if (native?.offlineDirectoryBytes) {
+    try {
+      const bytes = await native.offlineDirectoryBytes(folder);
+      if (Number.isSafeInteger(bytes) && bytes >= 0) return bytes;
+    } catch { /* A nested directory or a race needs the recursive scan. */ }
+  }
+  const info = await getInfoAsync(new Directory(root, folder).uri);
   return info.exists ? info.size : 0;
 }
 
 async function inventory(db, session, operation, trackProgress = false, stagingPaths) {
   const root = getOfflineRootUri();
-  const mediaUri = new Directory(root, 'media').uri;
-  const coversUri = new Directory(root, 'covers').uri;
-  const coverBytes = await directoryBytes(coversUri);
+  const coverBytes = await directoryBytes(root, 'covers');
   while (isOfflineSessionCurrent(session)) {
     const revision = mediaRevision;
-    const mediaBytes = await directoryBytes(mediaUri);
+    const mediaBytes = await directoryBytes(root, 'media');
     // A file can move to media while native code scans it. Retry before
     // reading the current transfer rows so the published file is still charged.
     if (revision !== mediaRevision) continue;
@@ -105,7 +110,7 @@ function accountStorage(db, root, mediaBytes, coverBytes, trackProgress, staging
     'SELECT coalesce(sum(length(CAST(result AS BLOB))), 0) AS bytes FROM lyrics',
   ).bytes);
   const ordinary = measureTabTraceSync('budget.audio-cache-files', () => cache?.files() || new Map());
-  // Only the downloads screen needs a live byte count between inventories.
+  // The downloads and settings screens show live counts between inventories.
   const live = trackProgress ? [] : null;
   const knownOperations = live && new Set();
   let transferBytes = sum(staging.values()) + nativeBytes;

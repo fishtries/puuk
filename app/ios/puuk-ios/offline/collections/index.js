@@ -1,4 +1,4 @@
-import { prepareCollection } from '../collectionSnapshot';
+import { bindJson, prepareCollection } from '../collectionSnapshot';
 import { nextCollectionRevision } from '../collectionRevision';
 import { notePlayableChange } from '../playableFiles';
 import { measureTabTraceSync } from '../../shared/diagnostics/tabTrace';
@@ -50,11 +50,25 @@ const idOf = (track) => {
   return id == null ? null : String(id);
 };
 
-function reasonTrackIds(db, owner, kind, id) {
-  return db.getAllSync(
-    'SELECT track_id FROM retention_reason WHERE owner=? AND kind=? AND id=? ORDER BY track_id',
-    owner, kind, id,
-  ).map(row => row.track_id);
+// Return one ordered JSON array through the native bridge, including for
+// a repair of the entire library. Thousands of small row objects are slow
+// to construct synchronously inside the collection transaction.
+function readReasonIds(db, query, ...args) {
+  const row = db.getFirstSync(
+    `SELECT json_group_array(track_id) AS ids FROM (${query} ORDER BY track_id)`,
+    ...args,
+  );
+  return JSON.parse(row.ids);
+}
+
+function reasonTrackIds(db, owner, kind, id, trackIds) {
+  if (trackIds?.length === 0) return [];
+  // IN preserves the unique, sorted result even for repeated request IDs.
+  const filter = trackIds ? 'AND track_id IN (SELECT value FROM json_each(CAST(? AS TEXT)))' : '';
+  return readReasonIds(
+    db, `SELECT track_id FROM retention_reason WHERE owner=? AND kind=? AND id=? ${filter}`,
+    owner, kind, id, ...(trackIds ? [bindJson(JSON.stringify(trackIds.map(String)))] : []),
+  );
 }
 
 function reconcile(session, db, owner, ids, files, retained) {
@@ -363,17 +377,18 @@ export function saveOfflineCollection(
       kind,
       id,
     ));
+    const bound = snapshotChanged && bindJson(snapshot);
     let affected;
     measureTabTraceSync('collections.write-snapshot-and-reasons', () => db.withTransactionSync(() => {
       const old = reasonTrackIds(db, owner, kind, id);
       if (snapshotChanged)
         db.runSync(
-          'INSERT OR REPLACE INTO collection VALUES (?, ?, ?, ?, ?, ?)',
+          'INSERT OR REPLACE INTO collection VALUES (?, ?, ?, ?, CAST(? AS TEXT), ?)',
           owner,
           kind,
           id,
           title || '',
-          snapshot,
+          bound,
           nextCollectionRevision(db, owner, kind, id),
         );
       affected = new Set(old);
@@ -491,10 +506,10 @@ export async function releaseRetentionForCleanup(session, trackId, reason) {
   return true;
 }
 
-export async function listReasonTracks(session, reason) {
+export async function listReasonTracks(session, reason, trackIds) {
   const db = await database(session);
   if (!db) return [];
-  return reasonTrackIds(db, ownerKey(session.owner), ...identity(reason));
+  return reasonTrackIds(db, ownerKey(session.owner), ...identity(reason), trackIds);
 }
 
 export async function listRetentionReasons(session, trackId) {
@@ -517,15 +532,19 @@ export async function isCollectionSaved(session, key) {
     ...identity(key),
   );
 }
-export async function collectionProgress(session, tracks) {
+export async function collectionProgress(session, tracks, files) {
   const ids = tracks.map(idOf);
-  const [jobStates, ready] = await Promise.all([
-    readDownloadStates(session, ids), readCollectionPlayableIds(session, ids),
-  ]);
-  const states = ids.map(trackId => ({
-    trackId,
-    state: ready.has(trackId) ? 'ready' : jobStates.get(trackId) || 'queued',
-  }));
+  const ready = await readCollectionPlayableIds(session, ids, files);
+  if (files && !files.current()) return { ready: 0, total: 0, tracks: [] };
+  // Verification can requeue a lost file. Read the current scheduler state
+  // afterwards, and only for rows that did not pass the file check.
+  const jobStates = await readDownloadStates(session, ids.filter(id => !ready.has(id)));
+  const states = ids.map(trackId => {
+    if (ready.has(trackId)) return { trackId, state: 'ready' };
+    // A previously completed job may refer to an older desired version.
+    const state = jobStates.get(trackId);
+    return { trackId, state: state && state !== 'ready' ? state : 'queued' };
+  });
   return {
     total: states.length,
     ready: states.filter((item) => item.state === 'ready').length,
@@ -543,12 +562,7 @@ export function reconcileRetention(session, { files, trackId } = {}) {
     }
     await retryMediaCleanup(session);
     if (!isOfflineSessionCurrent(session)) return false;
-    const ids = db
-      .getAllSync(
-        'SELECT DISTINCT track_id FROM retention_reason WHERE owner=? ORDER BY track_id',
-        owner,
-      )
-      .map((r) => r.track_id);
+    const ids = readReasonIds(db, 'SELECT DISTINCT track_id FROM retention_reason WHERE owner=?', owner);
     // Removed tracks were handled by saveOfflineCollection. Every ID here
     // still has a reason and only needs a readiness/repair check.
     const remaining = usableFiles(session, files)

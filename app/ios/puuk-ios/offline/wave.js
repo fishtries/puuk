@@ -4,8 +4,8 @@ import { getTrackId } from '../shared/domain/trackAdapter';
 import {
   cleanupUnretainedMedia,
   displayTrack,
-  listDownloadJobs,
   listIndexedTracks,
+  readDownloadStates,
   readPlayableIds,
 } from './index';
 import {
@@ -89,6 +89,33 @@ export async function readWaveQueue(session = getOfflineSession()) {
     : null;
 }
 
+// Every completed download can trigger priority selection. Only planning
+// reads share this parsed reserve. The player gets its own mutable snapshot.
+const parsedReserve = new WeakMap();
+async function readWaveReserve(session) {
+  const db = await database(session);
+  if (!db) return null;
+  const row = db.getFirstSync(
+    `SELECT state.current_track, coalesce(reserve.future, state.future) AS reserve_future
+     FROM activation a LEFT JOIN wave_state state ON state.owner=a.owner
+     LEFT JOIN wave_reserve reserve ON reserve.owner=state.owner
+     WHERE a.singleton=1 AND a.owner=? AND a.activation_id=?`,
+    ownerKey(session.owner), session.activationId,
+  );
+  // An empty queue skips the outbox read and its durable activation check.
+  if (!row) throw new Error('Offline Wave activation changed');
+  if (row.reserve_future == null) {
+    parsedReserve.delete(session);
+    return null;
+  }
+  let snapshot = parsedReserve.get(session);
+  if (snapshot?.text !== row.reserve_future) {
+    snapshot = { text: row.reserve_future, tracks: JSON.parse(row.reserve_future) };
+    parsedReserve.set(session, snapshot);
+  }
+  return { current: JSON.parse(row.current_track), reserve: snapshot.tracks };
+}
+
 // Recommendation provenance belongs to this occurrence, not to the catalog entry.
 function waveSnapshotTrack(track) {
   const dto = displayTrack(track);
@@ -153,9 +180,12 @@ export function setWavePlaybackMode(session, mode) {
 }
 
 async function candidates(session, queue) {
+  if (!isOfflineSessionCurrent(session)) throw new Error('Offline Wave session changed');
+  const reserve = queue?.reserve || [];
+  if (Array.isArray(reserve) && !reserve.length) return [];
   const disliked = await getLocalDislikeIds(session);
   const seen = new Set(queue?.current ? [id(queue.current)] : []);
-  return (queue?.reserve || []).filter((track) => {
+  return reserve.filter((track) => {
     const key = id(track);
     if (seen.has(key) || disliked.has(key)) return false;
     seen.add(key);
@@ -368,24 +398,24 @@ export async function selectLocalWaveTracks(
 }
 
 export async function readOfflineWaveStatus(session = getOfflineSession(), storageBudget) {
-  const queue = await readWaveQueue(session);
+  const queue = await readWaveReserve(session);
   if (!isOfflineSessionCurrent(session)) return null;
-  const [future, jobs, budget] = await Promise.all([
+  const [future, budget] = await Promise.all([
     candidates(session, queue),
-    listDownloadJobs(session),
     storageBudget === undefined ? readStorageBudget(session) : storageBudget,
   ]);
-  const readyIds = await readPlayableIds(session, future.map(id));
+  const ids = future.map(id);
+  const [readyIds, jobs] = await Promise.all([
+    readPlayableIds(session, ids),
+    readDownloadStates(session, ids),
+  ]);
   const verified = future.filter((track) => readyIds.has(id(track)));
   if (!isOfflineSessionCurrent(session)) return null;
   const readySeconds = verified.reduce(
     (seconds, track) => seconds + waveTrackDuration(track),
     0,
   );
-  const futureIds = new Set(future.map(id));
-  const state = jobs
-    .filter((job) => futureIds.has(job.trackId))
-    .map((job) => job.state);
+  const state = [...jobs.values()];
   const target = targetMinutes();
   const bridge = getBackgroundDownloadStatus();
   const pauseReason =
@@ -432,7 +462,7 @@ export function subscribeOfflineAvailability(listener) {
 }
 
 async function syncRetention(session) {
-  const queue = await readWaveQueue(session);
+  const queue = await readWaveReserve(session);
   const target = desiredTracks(await candidates(session, queue));
   const existing = await listReasonTracks(session, WAVE_REASON);
   const keep = new Set(target.map(id));
@@ -457,21 +487,28 @@ export function startOfflineWave() {
   const stopPlanSync = startWavePlanSync();
   let stopped = false;
   let queued = false;
+  let reserveChanged = false;
   let running = false;
-  const wake = async () => {
+  const wake = async (eventType) => {
     queued = true;
+    // Lyrics consume storage, but cannot change which tracks Wave should
+    // retain. Preserve a queue or rating change coalesced with those writes.
+    reserveChanged ||= eventType !== 'lyrics';
     if (running) return;
     running = true;
     try {
       while (queued && !stopped) {
         queued = false;
+        const checkReserve = reserveChanged;
+        reserveChanged = false;
         const session = getOfflineSession();
         if (session) {
-          await syncRetention(session);
+          if (checkReserve) await syncRetention(session);
           await enforceStorageBudget(session);
         }
       }
     } catch (error) {
+      reserveChanged = true;
       if (!stopped)
         console.warn(
           '[Offline Wave] Storage reconciliation failed',
@@ -498,7 +535,7 @@ export function startOfflineWave() {
         'lyrics',
       ].includes(type)
     )
-      void wake();
+      void wake(type);
   });
   const settings = addSettingsListener(({ key }) => {
     if (key === 'offlineBudgetBytes' || key === 'waveReserveMinutes') {
@@ -510,7 +547,7 @@ export function startOfflineWave() {
     void wake();
   });
   setWaveBudgetReclaimer(async (session, fits, { background, trackId }) => {
-    const queue = await readWaveQueue(session);
+    const queue = await readWaveReserve(session);
     const ordered = (queue?.reserve || []).map(id);
     const position = ordered.indexOf(String(trackId));
     const tracks = await listReasonTracks(session, WAVE_REASON);
@@ -555,13 +592,14 @@ export function startOfflineWave() {
 }
 
 export async function waveJobPriorities(session) {
-  const queue = await readWaveQueue(session);
-  const planned = desiredTracks(await candidates(session, queue));
-  const retained = new Set(await listReasonTracks(session, WAVE_REASON));
+  const queue = await readWaveReserve(session);
+  const planned = desiredTracks(await candidates(session, queue)).map(id);
+  if (!planned.length) return new Map();
+  const retained = new Set(await listReasonTracks(session, WAVE_REASON, planned));
   return new Map(
     planned
-      .filter((track) => retained.has(id(track)))
-      .map((track, position) => [id(track), position]),
+      .filter((trackId) => retained.has(trackId))
+      .map((trackId, position) => [trackId, position]),
   );
 }
 
@@ -583,7 +621,7 @@ async function hasOtherDownloadReason(session, trackId) {
 export function createWaveJobOrder() {
   let activation;
   let waveTurns = 0;
-  return async (session, jobs, now) => {
+  const order = async (session, jobs, now, { byTrack, busy, limit = Infinity } = {}) => {
     if (activation !== session.activationId) {
       activation = session.activationId;
       waveTurns = 0;
@@ -591,14 +629,25 @@ export function createWaveJobOrder() {
     const positions = await waveJobPriorities(session);
     const reserve = [];
     const library = [];
+    // On the ordinary download path the scheduler only needs a prefix.
+    // Inspect the actual Wave positions even when they are at the queue tail.
+    if (byTrack) {
+      for (const trackId of positions.keys()) {
+        const job = byTrack.get(trackId);
+        if (job && !busy.has(job.jobId) && job.nextAttemptAt <= now) reserve.push(job);
+        if (reserve.length >= limit) break;
+      }
+    }
     for (const job of jobs) {
-      if (job.nextAttemptAt > now) continue;
-      if (positions.has(job.trackId)) reserve.push(job);
-      else if (
+      if (job.nextAttemptAt > now || busy?.has(job.jobId)) continue;
+      if (positions.has(job.trackId)) {
+        if (!byTrack) reserve.push(job);
+      } else if (
         job.reason !== WAVE_JOB_REASON ||
         (await hasOtherDownloadReason(session, job.trackId))
       )
         library.push(job);
+      if (library.length >= limit) break;
     }
     reserve.sort((a, b) => positions.get(a.trackId) - positions.get(b.trackId));
     if (!reserve.length || !library.length) return [...reserve, ...library];
@@ -612,4 +661,7 @@ export function createWaveJobOrder() {
     waveTurns += 1;
     return [reserve[0], library[0], ...reserve.slice(1), ...library.slice(1)];
   };
+  order.forSlots = (session, byTrack, busy, now, limit) =>
+    order(session, byTrack.values(), now, { byTrack, busy, limit });
+  return order;
 }

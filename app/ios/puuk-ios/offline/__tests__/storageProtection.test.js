@@ -129,6 +129,48 @@ test('existing version 1 downloads and saved collections survive opening and reo
   }
 });
 
+test('lyrics byte accounting stays exact during upgrade, replacement, removal and low storage', async () => {
+  const { DatabaseSync } = process.getBuiltinModule('node:sqlite');
+  const raw = new DatabaseSync(':memory:');
+  const open = async () => {
+    jest.isolateModules(() => { storage = require('../storage'); });
+    await storage.offlineDatabase();
+  };
+  openDatabaseAsync.mockResolvedValue({
+    getFirstAsync: async sql => raw.prepare(sql).get(),
+    execAsync: async sql => raw.exec(sql),
+    withTransactionAsync: async work => work(),
+  });
+  const sum = 'SELECT coalesce(sum(length(CAST(result AS BLOB))), 0) AS bytes FROM lyrics';
+  const bytes = () => raw.prepare(sum).get().bytes;
+  try {
+    await open();
+    raw.exec('DROP INDEX IF EXISTS lyrics_size');
+    const row = JSON.stringify({ state: 'ready', payload: { lyrics: 'окно 🌊' } });
+    const insert = raw.prepare('INSERT OR REPLACE INTO lyrics VALUES (?, ?, ?, ?)');
+    insert.run('me', '7', 'v', row);
+    insert.run('other', '7', 'v', new Uint8Array([255, 0, 128]));
+    raw.exec('VACUUM');
+    const pages = raw.prepare('PRAGMA page_count').get().page_count;
+    raw.exec(`PRAGMA max_page_count=${pages}`);
+    await open();
+    expect(bytes()).toBe(Buffer.byteLength(row) + 3);
+    expect(raw.prepare("SELECT 1 FROM sqlite_schema WHERE name='lyrics_size'").get()).toBeUndefined();
+    raw.exec(`PRAGMA max_page_count=${pages + 8}`);
+    await open();
+    expect(raw.prepare('EXPLAIN QUERY PLAN ' + sum).all().some(step => step.detail.includes('lyrics_size'))).toBe(true);
+    expect(bytes()).toBe(Buffer.byteLength(row) + 3);
+    insert.run('me', '7', 'v', '{}');
+    expect(bytes()).toBe(5);
+    raw.exec("DELETE FROM lyrics WHERE owner='other'");
+    expect(bytes()).toBe(2);
+    raw.exec('DELETE FROM lyrics');
+    expect(bytes()).toBe(0);
+  } finally {
+    raw.close();
+  }
+});
+
 test('an old database can still play media when creating previously lazy tables hits SQLITE_FULL', async () => {
   const { DatabaseSync } = process.getBuiltinModule('node:sqlite');
   const raw = new DatabaseSync(':memory:');

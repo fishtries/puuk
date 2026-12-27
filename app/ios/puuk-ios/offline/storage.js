@@ -1,6 +1,6 @@
 import { Directory, File, Paths } from 'expo-file-system';
 import { Platform } from 'react-native';
-import { retainedCollections, versionRevisions } from './schema';
+import { needsScheduleRead, retainedCollections, scheduledJob, versionRevisions } from './schema';
 
 export const getOfflineRootUri = () =>
   new Directory(Paths.document, 'puuk-offline').uri;
@@ -110,9 +110,15 @@ export function offlineDatabase() {
       try {
         await db.execAsync(`CREATE INDEX IF NOT EXISTS reason_collection
           ON retention_reason(owner, kind, id, track_id);
+        CREATE INDEX IF NOT EXISTS job_transfers ON job(owner, activation_id)
+          WHERE state IN ('transferring','verifying');
+        CREATE INDEX IF NOT EXISTS job_schedule ON job(owner, activation_id, ${needsScheduleRead})
+          WHERE transport='background' AND ${scheduledJob};
         CREATE INDEX IF NOT EXISTS media_recent
           ON media(owner, verified_at, track_id)
-          WHERE verified_at < ${Number.MAX_SAFE_INTEGER}`);
+          WHERE verified_at < ${Number.MAX_SAFE_INTEGER};
+        -- Keep budget's byte sum exact without reading every lyrics payload on each admission.
+        CREATE INDEX IF NOT EXISTS lyrics_size ON lyrics(length(CAST(result AS BLOB)))`);
       } catch { /* Retry on the next open. */ }
       return db;
     })().catch((error) => {

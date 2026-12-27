@@ -1,3 +1,12 @@
+// Large strings are expensive to bridge through Swift. Keep the database
+// representation as TEXT with CAST(? AS TEXT) at every call site. Only pass
+// complete JSON documents so embedded NULs and lone surrogates are escaped.
+export function bindJson(text) {
+  if (text.length < 32 * 1024 || typeof globalThis.TextEncoder !== 'function')
+    return text;
+  return new globalThis.TextEncoder().encode(text);
+}
+
 // The favorites overlay can return the same entries in a new array.
 function sameTracks(tracks, snapshot) {
   if (tracks === snapshot) return true;

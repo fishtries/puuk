@@ -681,3 +681,23 @@ test('a malformed duplicate cannot be hidden by a valid final entry in a local o
   expect(await listReasonTracks(session, a)).toEqual(['1']);
   expect(notifyOfflineIndex).toHaveBeenCalledTimes(1);
 });
+
+test('a filtered reason read preserves owner, kind, collection, unique IDs and SQL order', async () => {
+  const owner = ownerKey(session.owner);
+  const add = (key, kind = a.kind, group = a.collectionId, user = owner) =>
+    mockDb.runSync('INSERT INTO retention_reason VALUES (?,?,?,?,NULL)', user, key, kind, group);
+  for (const id of ['2', '10', '1', 'отзыв "x"']) add(id);
+  add('outside', a.kind, a.collectionId, 'another-owner');
+  add('other-group', a.kind, 'other');
+  add('other-kind', 'other');
+  const requested = [2, 'отзыв "x"', 'missing', 'other-kind', 'outside', 'other-group', '10', '2'];
+  expect(await listReasonTracks(session, a)).toEqual(['1', '10', '2', 'отзыв "x"']);
+  expect(await listReasonTracks(session, a, requested)).toEqual(['10', '2', 'отзыв "x"']);
+  expect(await listReasonTracks(session, a, [])).toEqual([]);
+  mockDb.execSync('DROP INDEX reason_collection');
+  const many = Array.from({ length: 4096 }, (_, i) => 'unrelated-' + i);
+  expect(await listReasonTracks(session, a, [...many, ...requested])).toEqual(['10', '2', 'отзыв "x"']);
+  expect(await listReasonTracks({ ...session, activationId: 'expired' }, a, requested)).toEqual([]);
+  mockCurrent = false;
+  expect(await listReasonTracks(session, a, requested)).toEqual([]);
+});

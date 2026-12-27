@@ -28,3 +28,10 @@ CREATE TABLE IF NOT EXISTS saved_collection (
   owner TEXT NOT NULL, kind TEXT NOT NULL, id TEXT NOT NULL,
   PRIMARY KEY(owner, kind, id)
 )`);
+
+// Keep these expressions identical in the optional SQLite index and its queries.
+// A stopped job still owns cleanup work until its operation has been detached.
+export const scheduledJob = `schedule_state<>'ready' AND
+  (state<>'queued' OR operation_id IS NOT NULL OR schedule_state NOT IN ('failed','cancelled'))`;
+export const needsScheduleRead = `(state<>'queued' OR operation_id IS NOT NULL OR
+  schedule_state NOT IN ('queued','network'))`;
