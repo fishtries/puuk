@@ -1,6 +1,6 @@
 import React from 'react';
 import TestRenderer, { act } from 'react-test-renderer';
-import { Alert, DeviceEventEmitter, FlatList } from 'react-native';
+import { Alert, AppState, DeviceEventEmitter, FlatList } from 'react-native';
 import PlaylistScreen from '../PlaylistScreen';
 import PlaylistTrackMenu from '../PlaylistTrackMenu';
 import CollectionActions from '../../../shared/components/CollectionActions';
@@ -51,10 +51,11 @@ const full = (tracks = initial, etag = tag) => ({
 });
 const ready = jest.fn();
 let renderer, listener;
-const screen = playlistId => (
+const screen = (playlistId, props) => (
   <PlaylistScreen
     route={{ params: { playlistId } }}
     navigation={{ isFocused: () => false }}
+    {...props}
   />
 );
 const list = () => renderer.root.findByType(FlatList).props.data;
@@ -126,6 +127,92 @@ test('a playlist downloaded after opening rechecks files on equal 200 and 304 re
   expect(readPlayableIds).toHaveBeenCalledTimes(3);
   expect(list()).toBe(tracks);
   expect(watchPlayableFiles).toHaveBeenCalledTimes(1);
+});
+
+test('slows an unchanged hidden import and immediately revalidates on focus', async () => {
+  const handlers = {};
+  const navigation = {
+    isFocused: () => false,
+    addListener: (event, callback) => {
+      handlers[event] = callback;
+      return () => { delete handlers[event]; };
+    },
+  };
+  await act(async () => { renderer.update(screen(7, { navigation })); });
+  await act(async () => renderer.root.findByType(CollectionActions).props.onDownload());
+  await tick();
+  authFetch.mockResolvedValue({ status: 304, headers: { get: () => tag } });
+  await tick();
+  await tick();
+  readPlayableIds.mockClear();
+  authFetch.mockClear();
+  for (let i = 0; i < 24; i++) await tick();
+  expect(authFetch).toHaveBeenCalledTimes(2);
+  expect(readPlayableIds).not.toHaveBeenCalled();
+  await act(async () => handlers.focus());
+  expect(authFetch).toHaveBeenCalledTimes(3);
+  expect(headers()['If-None-Match']).toBe(tag);
+  expect(readPlayableIds).toHaveBeenCalledTimes(1);
+  for (let i = 0; i < 13; i++) await tick();
+  expect(authFetch).toHaveBeenCalledTimes(16);
+  expect(readPlayableIds).toHaveBeenCalledTimes(3);
+});
+
+test('background polls only for the playing entry and delivers new positions without a file rescan on 304', async () => {
+  const state = AppState.currentState;
+  const show = async (appState, playingEntryId, isCovered = false) => {
+    AppState.currentState = appState;
+    await act(async () => { renderer.update(screen(7, { playingEntryId, isCovered })); });
+  };
+  try {
+    await act(async () => renderer.root.findByType(CollectionActions).props.onDownload());
+    await tick();
+    const { signal } = authFetch.mock.calls.at(-1)[1];
+    await show('background', 999);
+    expect(signal.aborted).toBe(true);
+    authFetch.mockClear().mockResolvedValue({ status: 304, headers: { get: () => tag } });
+    readPlayableIds.mockClear();
+    await tick(600000);
+    expect(authFetch).not.toHaveBeenCalled();
+    await show('background', 11, true);
+    for (let i = 0; i < 12; i++) await tick();
+    expect(authFetch).toHaveBeenCalledTimes(13);
+    expect(readPlayableIds).not.toHaveBeenCalled();
+    authFetch.mockResolvedValueOnce(full([first, inserted, repeat]));
+    await tick();
+    expect(ready).toHaveBeenCalledTimes(1);
+    expect(ready).toHaveBeenCalledWith({ refreshed: list(), added: [list()[1]] });
+    await show('active', 999, true);
+    authFetch.mockClear();
+    await tick(60000);
+    expect(authFetch).not.toHaveBeenCalled();
+    readPlayableIds.mockClear();
+    await show('active', 999);
+    expect(authFetch).toHaveBeenCalledTimes(1);
+    expect(readPlayableIds).toHaveBeenCalledTimes(1);
+  } finally {
+    AppState.currentState = state;
+  }
+});
+
+test('a local snapshot missing the playing entry cannot silence background queue updates', async () => {
+  const state = AppState.currentState;
+  try {
+    AppState.currentState = 'background';
+    await act(async () => { renderer.update(screen(7, { playingEntryId: 11 })); });
+    readCollection.mockResolvedValueOnce({ tracks: [repeat] });
+    await act(async () => {
+      mockListeners.forEach(notify => notify({
+        type: 'collection', session: mockSession, kind: 'playlist', collectionId: '7',
+      }));
+    });
+    expect(list().map(track => track.playlist_entry_id)).toEqual([12]);
+    authFetch.mockResolvedValueOnce(full([first, inserted, repeat]));
+    await tick();
+    expect(ready).toHaveBeenCalledWith({ refreshed: list(), added: [list()[1]] });
+  } finally {
+    AppState.currentState = state;
+  }
 });
 
 test('without validators the full normalized fields, order and repeated positions must match', async () => {

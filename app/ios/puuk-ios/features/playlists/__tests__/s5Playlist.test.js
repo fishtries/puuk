@@ -133,6 +133,45 @@ test('favorites download the entire list and only highlight when all tracks are 
   }
 });
 
+test('playback feedback reuses only the exact favorites shown without pending edits', async () => {
+  mockSnapshot = null;
+  const favorites = [{ id: 1, title: 'One', artists: [{ id: 1, name: 'First' }] }, { id: 2, title: 'Two' }];
+  let renderer;
+  await act(async () => {
+    renderer = TestRenderer.create(
+      <PlaylistScreen route={{ params: { playlistId: 'favorites' } }} navigation={{ goBack() {} }} />,
+    );
+  });
+  const tracks = () => renderer.root.findByType(FlatList).props.data;
+  const send = (data = favorites, overlay = []) => act(async () => {
+    const event = {
+      type: 'ratings-refreshed', session: mockSession, favorites: data,
+      unchangedPlayback: !overlay.length, overlay,
+    };
+    mockListeners.forEach(listener => listener(event));
+  });
+  try {
+    await send();
+    const original = tracks();
+    expect(original.map(t => t.id)).toEqual([1, 2]);
+    readPlayableIds.mockClear();
+    await send(JSON.parse(JSON.stringify(favorites)));
+    expect(tracks()).toBe(original);
+    expect(readPlayableIds).not.toHaveBeenCalled();
+    const revised = { ...favorites[0], artists: [{ id: 1, name: 'Edited' }] };
+    await send([revised, favorites[1]]);
+    expect(tracks()[0].artists[0].name).toBe('Edited');
+    await send(favorites, [{ trackId: '1', rating: 'dislike', state: 'pending' }]);
+    expect(tracks().map(t => t.id)).toEqual([2]);
+    await send();
+    expect(tracks().map(t => t.id)).toEqual([1, 2]);
+    await send([...favorites].reverse());
+    expect(tracks().map(t => t.id)).toEqual([2, 1]);
+  } finally {
+    await act(async () => renderer.unmount());
+  }
+});
+
 test('ordinary playlists expose download removal in the header menu after saving', async () => {
   mockSnapshot = null;
   isCollectionSaved.mockResolvedValue(false);

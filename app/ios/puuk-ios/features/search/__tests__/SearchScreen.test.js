@@ -1101,6 +1101,7 @@ describe('SearchScreen - Stage 8 Slice 4 track normalization & identity', () => 
 
     // AlbumCard
     const albumCard = renderer.root.findByProps({ testID: 'album-card-alb_long' });
+    expect(albumCard.findByType('CoverImage').props.previewWidth).toBe(126);
     expect(albumCard.props.accessibilityRole).toBe('button');
     expect(albumCard.props.accessibilityLabel).toBe('Album A Very Long Album Title That Exceeds Container Width by Album Artist');
 

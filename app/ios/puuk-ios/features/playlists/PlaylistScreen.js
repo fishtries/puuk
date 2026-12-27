@@ -11,7 +11,7 @@ import {
 } from '../../offline/collections';
 import { overlayFavorites } from '../../offline/collections/runtime';
 import { captureFavoritesSnapshotGuard, favoritesAfterRatingEvent, getRatingOverlay, waitForOutboxDrain } from '../../offline/outbox/runtime';
-import React, { useState, useEffect, useRef, useCallback } from 'react';
+import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import {
   View,
   Text,
@@ -51,8 +51,11 @@ import SaveCollectionButton from '../../shared/components/SaveCollectionButton';
 import PlaylistTrackMenu from './PlaylistTrackMenu';
 import { canManagePlaylist, confirmDeletePlaylist, playlistManagementActions } from './playlistManagement';
 import useCollectionProgress from '../downloads/useCollectionProgress';
+import useAppActive from '../../hooks/useAppActive';
 
 const PLAYLIST_INSET = 12;
+const IMPORT_INTERVAL = 5000;
+const IMPORT_IDLE_INTERVAL = 60000;
 const REMOVE_PLAYLIST_DOWNLOAD = {
   id: 'remove_download',
   label: 'removeDownload',
@@ -115,6 +118,8 @@ export default function PlaylistScreen({
   route,
   navigation,
   currentUser,
+  playingEntryId,
+  isCovered = false,
   onPlayTrackList,
   onAddToPlaylist,
   onEditTrack,
@@ -187,7 +192,30 @@ export default function PlaylistScreen({
     isFavorites || savedCollection,
     refreshProgress,
   );
-  const [isImported, setIsImported] = useState(false);
+  const [importSession, setImportSession] = useState(null);
+  const importing = importSession?.playlistId === playlistId &&
+    importSession?.offlineSession === offlineSession && importSession != null;
+  const generation = importSession?.generation;
+  const appActive = useAppActive();
+  const [focused, setFocused] = useState(() => navigation?.isFocused?.() ?? true);
+  useEffect(() => {
+    if (!importing) return;
+    setFocused(navigation?.isFocused?.() ?? true);
+    const focus = navigation?.addListener?.('focus', () => setFocused(true));
+    const blur = navigation?.addListener?.('blur', () => setFocused(false));
+    return () => { focus?.(); blur?.(); };
+  }, [importing, navigation]);
+  const visible = appActive && focused && !isCovered;
+  const feedsQueue = useMemo(() => {
+    if (!importing || playingEntryId == null) return false;
+    // An offline snapshot or a pending local removal may temporarily hide
+    // the playing position. Keep following the last confirmed ordering too.
+    const playing = track => track.playlist_entry_id === playingEntryId;
+    return tracks.some(playing) ||
+      (tracks !== importSession.tracks && importSession.tracks.some(playing));
+  }, [importing, playingEntryId, tracks, importSession]);
+  const paused = !feedsQueue && (!appActive || isCovered);
+  const lastPollMode = useRef(null);
   const lastImport = useRef({ tracks: [] });
   const invalidateImport = useCallback(() => {
     // Keep the queue's known entry IDs even when the displayed list diverges.
@@ -201,9 +229,28 @@ export default function PlaylistScreen({
     const key = isFavorites ? FAVORITES_COLLECTION : { kind: 'playlist', collectionId: playlistId };
     const unsubscribe = subscribeOfflineIndex((event) => {
       if (isFavorites && event.session === offlineSession && ['rating', 'rating-overlay', 'ratings-refreshed'].includes(event.type)) {
-        if (event.type === 'ratings-refreshed') ++snapshotRevision.current;
-        setTracks(previous => favoritesAfterRatingEvent(previous, event)
-          .map(track => normalizeTrack(track, { serverUrl: SERVER_URL })).filter(Boolean));
+        const project = previous => favoritesAfterRatingEvent(previous, event)
+          .map(track => normalizeTrack(track, { serverUrl: SERVER_URL })).filter(Boolean);
+        if (event.type === 'ratings-refreshed') {
+          ++snapshotRevision.current;
+          // The durable snapshot can match even when this screen is new or
+          // has different credits. Only reuse our own unmodified projection.
+          const last = remoteFavorites.current;
+          if (event.unchangedPlayback && !event.overlay.length && last?.displayed &&
+              last.session === offlineSession && last.serverUrl === SERVER_URL &&
+              samePlaylistValue(last.tracks, event.favorites)) {
+            setTracks(last.displayed);
+          } else {
+            const displayed = project([]);
+            remoteFavorites.current = {
+              session: offlineSession, tracks: event.favorites, serverUrl: SERVER_URL,
+              displayed: event.overlay.length ? null : displayed,
+            };
+            setTracks(displayed);
+          }
+        } else {
+          setTracks(project);
+        }
         setIsLoading(false);
         return;
       }
@@ -282,7 +329,8 @@ export default function PlaylistScreen({
   useEffect(() => {
     const controller = new AbortController();
     setHasCompleteSnapshot(false);
-    setIsImported(false);
+    setImportSession(null);
+    lastPollMode.current = null;
     lastImport.current = { tracks: [] };
     if (!hasInitialTracks) {
       fetchPlaylist(controller.signal);
@@ -296,6 +344,7 @@ export default function PlaylistScreen({
         ++snapshotRevision.current;
         const ordered = update.tracks.map((track) => normalizeTrack(track, { serverUrl: SERVER_URL })).filter(Boolean);
         lastImport.current = { tracks: ordered };
+        setImportSession(session => session && { ...session, tracks: ordered });
         setTracks(ordered);
         setIsLoading(false);
         return;
@@ -311,16 +360,30 @@ export default function PlaylistScreen({
   }, [playlistId, hasInitialTracks, offlineSession, invalidateImport]);
 
   useEffect(() => {
-    if (!isImported) return;
+    if (!importing) return;
+    const prior = lastPollMode.current;
+    lastPollMode.current = { visible, feedsQueue, paused };
+    if (paused) return;
+    const resume = prior && (prior.paused || (visible && !prior.visible) || (feedsQueue && !prior.feedsQueue));
     const controller = new AbortController();
-    const generation = getAuthSessionGeneration?.();
     const current = () => !controller.signal.aborted &&
       generation === getAuthSessionGeneration?.() && getOfflineSession() === offlineSession &&
       (!offlineSession || isOfflineSessionCurrent(offlineSession));
-    let loading = false;
-    const timer = setInterval(async () => {
-      if (loading || !current()) return;
-      loading = true;
+    let timer;
+    let unchanged = 0;
+    let lastCheck = 0;
+    const onUnchanged = () => {
+      unchanged++;
+      // File events still update the badge immediately. After the initial
+      // checks, reconcile external deletions only on a visible list.
+      if (appActive && !isCovered && (unchanged <= 2 ||
+          (visible && Date.now() - lastCheck >= IMPORT_IDLE_INTERVAL))) {
+        lastCheck = Date.now();
+        void refreshProgress.current?.();
+      }
+    };
+    const poll = async () => {
+      if (!current()) return;
       const revision = snapshotRevision.current;
       const previous = lastImport.current;
       try {
@@ -329,8 +392,7 @@ export default function PlaylistScreen({
         );
         const fresh = () => current() && revision === snapshotRevision.current && previous === lastImport.current;
         if (notModified) {
-          // A playlist saved after polling started still needs fresh file checks.
-          if (fresh()) void refreshProgress.current?.();
+          if (fresh()) onUnchanged();
           return;
         }
         if (!response.ok) return;
@@ -339,27 +401,35 @@ export default function PlaylistScreen({
         const refreshed = data.tracks.map((track) => normalizeTrack(track, { serverUrl: SERVER_URL })).filter(Boolean);
         if (!previous.local && samePlaylistValue(previous.tracks, refreshed)) {
           lastImport.current = { tracks: previous.tracks, validator };
-          void refreshProgress.current?.();
+          onUnchanged();
           return;
         }
         const known = new Set(previous.tracks.map((track) => track.playlist_entry_id));
         const added = refreshed.filter((track) => !known.has(track.playlist_entry_id));
+        unchanged = 0;
         lastImport.current = { tracks: refreshed, validator };
+        setImportSession(session => session && { ...session, tracks: refreshed });
         setTracks(refreshed);
         if (added.length) DeviceEventEmitter.emit('PUUK_PLAYLIST_POSITIONS_READY', { refreshed, added });
       } catch {
         // The last loaded playlist is still available while the network recovers.
       } finally {
-        loading = false;
+        // A background import can extend the actual queue. Only a dormant
+        // screen without a linked queue can afford slower revalidation.
+        const idle = !visible && !feedsQueue && unchanged >= 3;
+        if (current()) timer = setTimeout(poll, idle ? IMPORT_IDLE_INTERVAL : IMPORT_INTERVAL);
       }
-    }, 5000);
+    };
+    if (resume) void poll();
+    else timer = setTimeout(poll, IMPORT_INTERVAL);
     return () => {
-      clearInterval(timer);
+      clearTimeout(timer);
       controller.abort();
     };
-  }, [isImported, playlistId, offlineSession]);
+  }, [importing, generation, playlistId, offlineSession, appActive, isCovered, visible, feedsQueue, paused]);
 
   const fetchPlaylist = async (signal, showLoading = true) => {
+    const requestedGeneration = getAuthSessionGeneration?.();
     const revision = snapshotRevision.current;
     if (showLoading) setIsLoading(true);
     try {
@@ -468,12 +538,16 @@ export default function PlaylistScreen({
             expectedUpdatedAt: saved?.updatedAt ?? null,
             guard: () => !signal.aborted && revision === snapshotRevision.current,
           });
-        if (signal.aborted || revision !== snapshotRevision.current || (offlineSession && !isOfflineSessionCurrent(offlineSession))) return;
+        if (signal.aborted || revision !== snapshotRevision.current || requestedGeneration !== getAuthSessionGeneration?.() ||
+            (offlineSession && !isOfflineSessionCurrent(offlineSession))) return;
         const tracks = raw.map((t) => normalizeTrack(t, { serverUrl: SERVER_URL })).filter(Boolean);
         if (data.playlist?.is_imported) {
           lastImport.current = { tracks };
-          setIsImported(true);
-        } else invalidateImport();
+          setImportSession({ playlistId, offlineSession, generation: requestedGeneration, tracks });
+        } else {
+          setImportSession(null);
+          invalidateImport();
+        }
         setTracks(tracks);
       }
     } catch (error) {

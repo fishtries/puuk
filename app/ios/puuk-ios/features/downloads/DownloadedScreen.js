@@ -1,8 +1,9 @@
 import { useCollectionCover } from '../../shared/media/collectionCover';
-import React, { useContext, useMemo, useState } from 'react';
+import React, { useContext, useLayoutEffect, useMemo, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
+  AppState,
   Platform,
   SectionList,
   StyleSheet,
@@ -15,8 +16,10 @@ import { SafeAreaInsetsContext } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import TrackCard, { TrackCardContext } from '../../shared/components/TrackCard';
 import EntityPreviewMenu from '../../shared/components/EntityPreviewMenu';
-import CoverImage from '../../shared/media/CoverImage';
+import CoverImage, { DEFAULT_COVER } from '../../shared/media/CoverImage';
+import { useCommittedCallback } from '../../hooks/useCommittedCallback';
 import { getOfflineCoverUri } from '../../offline/artwork';
+import { subscribeOfflineIndex } from '../../offline/session';
 import { removeOfflineCollection } from '../../offline/collections';
 import { isOfflineSessionCurrent, removeDownloadedTrack } from '../../offline';
 import { musicLabel } from '../../shared/localization/musicLabel';
@@ -26,6 +29,7 @@ import useDownloaded from './useDownloaded';
 
 const DESTRUCTIVE_RED = '#FF453A';
 const DIVIDER_COLOR = '#2C2C2E';
+const coverEvents = new Set(['cover', 'missing', 'version', 'cache-cleared']);
 
 export const formatBytes = (bytes, ru = false) => {
   const amount = ((bytes || 0) / 1024 ** 3).toFixed(2);
@@ -73,6 +77,286 @@ function clampRatio(value, total) {
   return Math.max(0, Math.min(1, (value || 0) / total));
 }
 
+// Share a lookup between a collection header and its mounted rows. The source
+// URL includes the track ID and any version. Never retain a scrolled-out file.
+function createMountedCovers(session) {
+  const entries = new Map();
+  let paused = false;
+
+  function update(entry, failed) {
+    const { uri, listeners } = entry;
+    const local = isOfflineSessionCurrent(session) ? getOfflineCoverUri(uri) : null;
+    // A still-present corrupt file would be selected again by CoverImage for
+    // an unversioned URL. Wait for a file event or reactivation before retry.
+    const broken = local && local === failed;
+    const source = broken ? DEFAULT_COVER : local ?? uri;
+    if (entry.value?.source === source) return;
+    const value = { session, uri, source };
+    if (local && !broken) {
+      value.local = local;
+      value.onError = () => {
+        if (entry.value === value && listeners.size) update(entry, local);
+      };
+    }
+    entry.value = value;
+    listeners.forEach(listener => listener(value));
+  }
+
+  function refresh() {
+    entries.forEach(entry => update(entry));
+  }
+
+  return {
+    session,
+    observe(uri, listener) {
+      if (typeof uri !== 'string' || !uri) return;
+      let entry = entries.get(uri);
+      if (!entry) {
+        const trackId = uri.split(/[?#]/, 1)[0].split('/').pop();
+        entry = { uri, trackId, listeners: new Set() };
+        entries.set(uri, entry);
+        update(entry);
+      }
+      entry.listeners.add(listener);
+      listener(entry.value);
+      return () => {
+        entry.listeners.delete(listener);
+        if (!entry.listeners.size) entries.delete(uri);
+      };
+    },
+    listen() {
+      if (paused) refresh();
+      const subscription = AppState.addEventListener('change', state => {
+        if (state === 'active') refresh();
+      });
+      const unsubscribe = subscribeOfflineIndex(event => {
+        if (!coverEvents.has(event.type)) return;
+        if (event.session && !isOfflineSessionCurrent(event.session)) return;
+        if (event.type === 'cache-cleared') return refresh();
+        const id = String(event.mediaKey?.trackId ?? event.trackId);
+        for (const entry of entries.values()) {
+          if (entry.trackId === id) update(entry);
+        }
+      });
+      return () => {
+        paused = true;
+        subscription.remove();
+        unsubscribe();
+      };
+    },
+  };
+}
+
+function useDownloadedCover(covers, uri) {
+  const [value, setValue] = useState(null);
+  useLayoutEffect(() => covers.observe(uri, setValue), [covers, uri]);
+  if (!uri || typeof uri !== 'string') return { source: uri };
+  return value?.session === covers.session && value?.uri === uri
+    ? value
+    : { source: DEFAULT_COVER };
+}
+
+const DownloadedSectionHeader = React.memo(function DownloadedSectionHeader({
+  collection,
+  title,
+  navigation,
+  ru,
+  accentColor,
+  favoritesCover,
+  covers,
+}) {
+  const text = (en, russian) => (ru ? russian : en);
+  const { key, progress } = collection;
+  const isAlbum = key.kind === 'album';
+  const isFavorites = key.kind === 'favorites';
+  const cover = useDownloadedCover(covers, isFavorites ? null : collection.tracks[0]?.coverArt);
+  const artwork = isFavorites ? favoritesCover : cover.source;
+  const isIncomplete = progress.total > progress.ready;
+  const collectionRatio = clampRatio(progress.ready, progress.total);
+  const hasFooterAction = !isFavorites;
+  const closesCard = collection.tracks.length === 0 && !hasFooterAction;
+  const open = () =>
+    isAlbum
+      ? navigation.navigate('Album', {
+          albumId: key.collectionId,
+          albumTitle: title,
+        })
+      : navigation.navigate('Playlist', {
+          playlistId: isFavorites ? 'favorites' : key.collectionId,
+          playlistName: title,
+        });
+
+  return (
+    <View
+      style={[
+        s.card,
+        s.cardHeader,
+        closesCard && s.cardBottom,
+      ]}
+    >
+      <EntityPreviewMenu
+        shareType={isAlbum ? 'album' : undefined}
+        shareEntity={isAlbum ? { id: key.collectionId } : undefined}
+        accessibilityRole="button"
+        style={s.sectionHeaderButton}
+        accessibilityLabel={`${title}, ${progress.ready} / ${progress.total}`}
+        onPress={open}
+        preview={{
+          title,
+          subtitle: `${progress.ready} / ${progress.total} ${text('ready', 'готово')}`,
+          symbol: isAlbum
+            ? 'opticaldisc'
+            : isFavorites
+              ? 'heart.fill'
+              : 'music.note.list',
+        }}
+        previewArtwork={artwork}
+      >
+        <View style={s.sectionHeaderRow}>
+          {artwork ? (
+            <CoverImage
+              source={artwork}
+              onError={cover.onError}
+              style={s.sectionCover}
+              accessible={false}
+            />
+          ) : (
+            <View style={[s.sectionCover, s.sectionCoverFallback]}>
+              <Ionicons
+                name={
+                  isAlbum
+                    ? 'disc-outline'
+                    : isFavorites
+                      ? 'heart'
+                      : 'musical-notes-outline'
+                }
+                size={18}
+                color={libraryColors.secondaryText}
+              />
+            </View>
+          )}
+          <View style={s.sectionHeaderCopy}>
+            <Text style={s.title} numberOfLines={1}>
+              {title}
+            </Text>
+            <Text style={s.sectionMeta}>
+              {progress.ready} / {progress.total} {text('ready', 'готово')}
+            </Text>
+          </View>
+          <Ionicons
+            name="chevron-forward"
+            size={18}
+            color={libraryColors.secondaryText}
+          />
+        </View>
+      </EntityPreviewMenu>
+
+      {progress.total === 0 && (
+        <Text style={s.sectionNotice}>
+          {text(
+            'No tracks in this collection.',
+            'В этой коллекции пока нет треков.',
+          )}
+        </Text>
+      )}
+
+      {isIncomplete && (
+        <View style={s.sectionProgressBlock}>
+          <View style={s.sectionProgressTrack}>
+            <View
+              style={[
+                s.sectionProgressFill,
+                {
+                  width: `${Math.round(collectionRatio * 100)}%`,
+                  backgroundColor: accentColor,
+                },
+              ]}
+            />
+          </View>
+          <Text style={s.sectionNotice}>
+            {text(
+              'Some tracks are not ready yet.',
+              'Некоторые треки ещё не готовы.',
+            )}
+          </Text>
+        </View>
+      )}
+    </View>
+  );
+});
+
+const DownloadedTrack = React.memo(function DownloadedTrack({
+  track,
+  state,
+  closesCard,
+  ru,
+  accentColor,
+  covers,
+  sectionIndex,
+  index,
+  playTracks,
+  showUndo,
+}) {
+  const translate = useTranslation();
+  const text = (en, russian) => (ru ? russian : en);
+  const { session } = covers;
+  const cover = useDownloadedCover(covers, track.coverArt);
+  const menuProps = useMemo(() => ({ previewArtwork: cover.local }), [cover.local]);
+  const trackId = track.id ?? track.track_id;
+  const swipeRemove = useMemo(() => ({
+    icon: 'trash',
+    color: '#b10620',
+    label: translate('removeDownload'),
+    caption: translate('remove'),
+    onPress: async () => {
+      try {
+        const undo = await removeDownloadedTrack(session, trackId);
+        if (undo && isOfflineSessionCurrent(session)) showUndo?.('downloadRemoved', undo);
+      } catch {
+        if (isOfflineSessionCurrent(session)) Alert.alert(translate('removeFailed'));
+      }
+    },
+  }), [session, trackId, translate, showUndo]);
+  const isReady = state === 'ready';
+  const status =
+    reasonText(state, ru) ||
+    text('Status unavailable', 'Статус недоступен');
+  const badge = !isReady ? stateBadgeProps(state, accentColor) : null;
+
+  return (
+    <View
+      style={[
+        s.cardBody,
+        closesCard && s.cardBottom,
+      ]}
+    >
+      <TrackCard
+        track={track}
+        coverSource={cover.source}
+        onCoverError={cover.onError}
+        meta={isReady ? undefined : status}
+        disabled={!isReady}
+        style={!isReady ? s.pendingTrack : s.readyTrack}
+        accessory={
+          badge ? (
+            <View style={s.stateBadge} accessible={false}>
+              <Ionicons name={badge.name} size={18} color={badge.color} />
+            </View>
+          ) : null
+        }
+        swipeRemove={swipeRemove}
+        menuProps={menuProps}
+        accessibilityLabel={
+          isReady
+            ? `${text('Play', 'Воспроизвести')} ${musicLabel(track.title, translate)}, ${musicLabel(track.artist, translate) || ''}`
+            : `${musicLabel(track.title, translate)}, ${musicLabel(track.artist, translate) || ''}, ${status}`
+        }
+        onPress={() => playTracks(sectionIndex, index)}
+      />
+    </View>
+  );
+});
+
 export default function DownloadedScreen({
   navigation,
   onPlayTrackList,
@@ -84,7 +368,14 @@ export default function DownloadedScreen({
   const favoritesCover = useCollectionCover('favorites');
   const downloadsCover = useCollectionCover('downloads');
   const focused = useIsFocused();
-  const data = useDownloaded(focused && !isCovered);
+  const active = focused && !isCovered;
+  const data = useDownloaded(active);
+  const session = data?.session;
+  const covers = useMemo(() => createMountedCovers(session), [session]);
+  useLayoutEffect(() => {
+    if (active && session) return covers.listen();
+  }, [active, covers, session]);
+  const showUndo = useCommittedCallback(player?.showUndo);
   const [busy, setBusy] = useState(null);
   const ru = useLanguage() === 'ru';
   const translate = useTranslation();
@@ -106,7 +397,7 @@ export default function DownloadedScreen({
 
   const sections = useMemo(
     () =>
-      (data?.collections || []).map((collection) => {
+      (data?.collections || []).map((collection, sectionIndex) => {
         const ready = [];
         const readyIndexes = collection.tracks.map((track, index) => {
           if (collection.progress.tracks[index]?.state !== 'ready') return -1;
@@ -115,6 +406,7 @@ export default function DownloadedScreen({
         });
         return {
           key: `${collection.key.kind}:${collection.key.collectionId}`,
+          sectionIndex,
           collection,
           data: collection.tracks,
           ready,
@@ -123,6 +415,13 @@ export default function DownloadedScreen({
       }),
     [data?.collections],
   );
+
+  // A sibling may finish downloading while the row remains mounted.
+  const playTracks = useCommittedCallback((sectionIndex, index) => {
+    const section = sections[sectionIndex];
+    const readyIndex = section?.readyIndexes[index];
+    if (readyIndex >= 0) onPlayTrackList?.(section.ready, readyIndex);
+  });
 
   const uniqueReadyCount = useMemo(() => {
     const ids = new Set();
@@ -358,189 +657,31 @@ export default function DownloadedScreen({
           { paddingBottom: bottomPadding },
         ]}
         ListHeaderComponent={header}
-        renderSectionHeader={({ section: { collection } }) => {
-          const { key, progress } = collection;
-          const title = collectionTitle(collection);
-          const isAlbum = key.kind === 'album';
-          const isFavorites = key.kind === 'favorites';
-          const firstCover = collection.tracks[0]?.coverArt;
-          const artwork = isFavorites
-            ? favoritesCover
-            : getOfflineCoverUri(firstCover) ?? firstCover;
-          const isIncomplete = progress.total > progress.ready;
-          const collectionRatio = clampRatio(progress.ready, progress.total);
-          const hasFooterAction = !isFavorites;
-          const closesCard = collection.tracks.length === 0 && !hasFooterAction;
-          const open = () =>
-            isAlbum
-              ? navigation.navigate('Album', {
-                  albumId: key.collectionId,
-                  albumTitle: title,
-                })
-              : navigation.navigate('Playlist', {
-                  playlistId: isFavorites ? 'favorites' : key.collectionId,
-                  playlistName: title,
-                });
-
-          return (
-            <View
-              style={[
-                s.card,
-                s.cardHeader,
-                closesCard && s.cardBottom,
-              ]}
-            >
-              <EntityPreviewMenu
-                shareType={isAlbum ? 'album' : undefined}
-                shareEntity={isAlbum ? { id: key.collectionId } : undefined}
-                accessibilityRole="button"
-                style={s.sectionHeaderButton}
-                accessibilityLabel={`${title}, ${progress.ready} / ${progress.total}`}
-                onPress={open}
-                preview={{
-                  title,
-                  subtitle: `${progress.ready} / ${progress.total} ${text('ready', 'готово')}`,
-                  symbol: isAlbum
-                    ? 'opticaldisc'
-                    : isFavorites
-                      ? 'heart.fill'
-                      : 'music.note.list',
-                }}
-                previewArtwork={artwork}
-              >
-                <View style={s.sectionHeaderRow}>
-                  {artwork ? (
-                    <CoverImage
-                      source={artwork}
-                      style={s.sectionCover}
-                      accessible={false}
-                    />
-                  ) : (
-                    <View style={[s.sectionCover, s.sectionCoverFallback]}>
-                      <Ionicons
-                        name={
-                          isAlbum
-                            ? 'disc-outline'
-                            : isFavorites
-                              ? 'heart'
-                              : 'musical-notes-outline'
-                        }
-                        size={18}
-                        color={libraryColors.secondaryText}
-                      />
-                    </View>
-                  )}
-                  <View style={s.sectionHeaderCopy}>
-                    <Text style={s.title} numberOfLines={1}>
-                      {title}
-                    </Text>
-                    <Text style={s.sectionMeta}>
-                      {progress.ready} / {progress.total} {text('ready', 'готово')}
-                    </Text>
-                  </View>
-                  <Ionicons
-                    name="chevron-forward"
-                    size={18}
-                    color={libraryColors.secondaryText}
-                  />
-                </View>
-              </EntityPreviewMenu>
-
-              {progress.total === 0 && (
-                <Text style={s.sectionNotice}>
-                  {text(
-                    'No tracks in this collection.',
-                    'В этой коллекции пока нет треков.',
-                  )}
-                </Text>
-              )}
-
-              {isIncomplete && (
-                <View style={s.sectionProgressBlock}>
-                  <View style={s.sectionProgressTrack}>
-                    <View
-                      style={[
-                        s.sectionProgressFill,
-                        {
-                          width: `${Math.round(collectionRatio * 100)}%`,
-                          backgroundColor: accentColor,
-                        },
-                      ]}
-                    />
-                  </View>
-                  <Text style={s.sectionNotice}>
-                    {text(
-                      'Some tracks are not ready yet.',
-                      'Некоторые треки ещё не готовы.',
-                    )}
-                  </Text>
-                </View>
-              )}
-            </View>
-          );
-        }}
-        renderItem={({ item: track, index, section }) => {
-          const state =
-            section.collection.progress.tracks[index]?.state || 'queued';
-          const isReady = state === 'ready';
-          const status =
-            reasonText(state, ru) ||
-            text('Status unavailable', 'Статус недоступен');
-          const hasFooterAction = section.collection.key.kind !== 'favorites';
-          const isLastTrack = index === section.data.length - 1;
-          const localCover = getOfflineCoverUri(track.coverArt);
-          const badge = !isReady ? stateBadgeProps(state, accentColor) : null;
-
-          return (
-            <View
-              style={[
-                s.cardBody,
-                isLastTrack && !hasFooterAction && s.cardBottom,
-              ]}
-            >
-              <TrackCard
-                track={track}
-                coverSource={localCover}
-                meta={isReady ? undefined : status}
-                disabled={!isReady}
-                style={!isReady ? s.pendingTrack : s.readyTrack}
-                accessory={
-                  badge ? (
-                    <View style={s.stateBadge} accessible={false}>
-                      <Ionicons name={badge.name} size={18} color={badge.color} />
-                    </View>
-                  ) : null
-                }
-                swipeRemove={{
-                  icon: 'trash',
-                  color: '#b10620',
-                  label: translate('removeDownload'),
-                  caption: translate('remove'),
-                  onPress: async () => {
-                    try {
-                      const undo = await removeDownloadedTrack(
-                        data.session,
-                        track.id ?? track.track_id,
-                      );
-                      if (undo) player?.showUndo('downloadRemoved', undo);
-                    } catch {
-                      Alert.alert(translate('removeFailed'));
-                    }
-                  },
-                }}
-                menuProps={{ previewArtwork: localCover }}
-                accessibilityLabel={
-                  isReady
-                    ? `${text('Play', 'Воспроизвести')} ${musicLabel(track.title, translate)}, ${musicLabel(track.artist, translate) || ''}`
-                    : `${musicLabel(track.title, translate)}, ${musicLabel(track.artist, translate) || ''}, ${status}`
-                }
-                onPress={() =>
-                  onPlayTrackList(section.ready, section.readyIndexes[index])
-                }
-              />
-            </View>
-          );
-        }}
+        renderSectionHeader={({ section: { collection } }) => (
+          <DownloadedSectionHeader
+            collection={collection}
+            title={collectionTitle(collection)}
+            navigation={navigation}
+            ru={ru}
+            accentColor={accentColor}
+            favoritesCover={favoritesCover}
+            covers={covers}
+          />
+        )}
+        renderItem={({ item: track, index, section }) => (
+          <DownloadedTrack
+            track={track}
+            state={section.collection.progress.tracks[index]?.state || 'queued'}
+            closesCard={index === section.data.length - 1 && section.collection.key.kind === 'favorites'}
+            ru={ru}
+            accentColor={accentColor}
+            covers={covers}
+            sectionIndex={section.sectionIndex}
+            index={index}
+            playTracks={playTracks}
+            showUndo={showUndo}
+          />
+        )}
         renderSectionFooter={({ section: { collection } }) => {
           if (collection.key.kind === 'favorites') return null;
           const isRemoving = busy === collection.key.collectionId;

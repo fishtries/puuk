@@ -30,6 +30,7 @@ const topInset = 8;
 export const pinnedCardHeight = 72;
 export const gridGap = 12;
 const holdMs = 160;
+const edgeZone = 48;
 
 // Dynamic Type can change the height of each row. For a new pin reserve
 // one extra slot, including when all the previous cards were unpinned.
@@ -46,6 +47,7 @@ function nextSlot(slots, width) {
 }
 
 function destination(slots, x, y) {
+  'worklet';
   const last = slots.at(-1);
   if (y < -44 || y > last.y + last.height + 12) return null;
   let row = 0;
@@ -65,11 +67,14 @@ function useCardPan(
   scrollGesture,
   source,
   finger,
+  dragArea,
+  dragScroll,
   start,
   update,
   finish,
 ) {
   const touch = useSharedValue(null);
+  const lastSlot = useSharedValue(undefined);
   return useMemo(
     () =>
       Gesture.Pan()
@@ -101,10 +106,25 @@ function useCardPan(
           touch.value = null;
           if (!initial || !source.value) return;
           finger.value = { x, y };
+          lastSlot.value = undefined;
           runOnJS(start)(source.value, initial.x, initial.y);
         })
         .onUpdate(({ x, y }) => {
           finger.value = { x, y };
+          const area = dragArea.value;
+          // Outside the scroll zones only a new drop slot needs a JS preview.
+          // null represents a valid move outside the pinned section.
+          if (area && y >= edgeZone && y <= area.height - edgeZone) {
+            const slot = destination(
+              area.slots,
+              x - area.left,
+              y + dragScroll.value - topInset,
+            );
+            if (slot === lastSlot.value) return;
+            lastSlot.value = slot;
+          } else {
+            lastSlot.value = undefined;
+          }
           runOnJS(update)(x, y);
         })
         .onFinalize(({ x, y }, success) => {
@@ -112,7 +132,19 @@ function useCardPan(
           source.value = null;
           runOnJS(finish)(success, x, y);
         }),
-    [active, scrollGesture, source, finger, touch, start, update, finish],
+    [
+      active,
+      scrollGesture,
+      source,
+      finger,
+      dragArea,
+      dragScroll,
+      lastSlot,
+      touch,
+      start,
+      update,
+      finish,
+    ],
   );
 }
 
@@ -249,6 +281,8 @@ export default function LibraryGrid({
   const drag = useRef(null);
   const source = useSharedValue(null);
   const finger = useSharedValue({ x: 0, y: 0 });
+  const dragArea = useSharedValue(null);
+  const dragScroll = useSharedValue(0);
   const scrollGesture = useMemo(() => Gesture.Native(), []);
   const [pendingPreview, setPreview] = useState(null);
   const signature = JSON.stringify(featured.map((item) => item.key));
@@ -261,6 +295,17 @@ export default function LibraryGrid({
     [featured, renderCollection],
   );
   const left = inset - gridGap / 2;
+  const updateDragArea = useCallback(() => {
+    const current = drag.current;
+    dragArea.value = current
+      ? {
+          slots: current.slots,
+          left,
+          height: viewport.current.height - bottomInset,
+        }
+      : null;
+  }, [bottomInset, left, dragArea]);
+  useLayoutEffect(updateDragArea, [updateDragArea, preview?.slots]);
 
   useLayoutEffect(() => {
     setPreview(null);
@@ -307,12 +352,13 @@ export default function LibraryGrid({
           : y + offset - topInset - slots[from].y,
       };
       drag.current = { ...initial, adding, scroll: offset, x, y };
+      dragScroll.value = offset;
       setPreview(initial);
       if (getSettings().hapticsEnabled ?? true) {
         Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
       }
     },
-    [active, data, featured, signature, inset, left],
+    [active, data, featured, signature, inset, left, dragScroll],
   );
 
   const update = useCallback(
@@ -353,6 +399,8 @@ export default function LibraryGrid({
     scrollGesture,
     source,
     finger,
+    dragArea,
+    dragScroll,
     start,
     update,
     finish,
@@ -368,17 +416,22 @@ export default function LibraryGrid({
       const last = slots.at(-1);
       const max = Math.max(0, last.y + last.height + topInset * 2 - height);
       const step =
-        y < 48 ? -Math.max(10, (scroll - max) / 12) : y > height - 48 ? 10 : 0;
+        y < edgeZone
+          ? -Math.max(10, (scroll - max) / 12)
+          : y > height - edgeZone
+            ? 10
+            : 0;
       if (!step || (step > 0 && scroll >= max)) return;
       const next =
         step < 0 ? Math.max(0, scroll + step) : Math.min(max, scroll + step);
       if (next === scroll) return;
       current.scroll = next;
+      dragScroll.value = next;
       listRef.current?.scrollToOffset({ offset: next, animated: false });
       update(x, y);
     }, 28);
     return () => clearInterval(timer);
-  }, [dragging, bottomInset, listRef, update]);
+  }, [dragging, bottomInset, listRef, update, dragScroll]);
 
   const renderItem = useCallback(
     ({ item }) => (
@@ -404,6 +457,7 @@ export default function LibraryGrid({
         onLayout={({ nativeEvent: { layout } }) => {
           viewport.current.height = layout.height;
           viewport.current.width = layout.width;
+          if (drag.current) updateDragArea();
         }}
       >
         <GestureDetector gesture={scrollGesture}>

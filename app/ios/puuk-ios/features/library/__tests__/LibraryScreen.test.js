@@ -16,7 +16,7 @@ import {
 } from 'react-native';
 import TabContentPlaceholder from '../../../shared/components/TabContentPlaceholder';
 import LibraryTab from '../LibraryScreen';
-import { LibraryListeningProvider } from '../LibraryListeningContext';
+import { LibraryListeningProvider, useLibraryListening } from '../LibraryListeningContext';
 import ListeningHistoryScreen from '../ListeningHistoryScreen';
 import useDownloaded from '../../downloads/useDownloaded';
 import TrackRowMenu from '../../../shared/components/TrackRowMenu';
@@ -29,6 +29,7 @@ import {
 import { authFetch } from '../../../shared/api/api';
 import { MenuView } from '@react-native-menu/menu';
 import { GestureDetector } from 'react-native-gesture-handler';
+import { runOnJS } from 'react-native-reanimated';
 
 import Constants from 'expo-constants';
 import * as Haptics from 'expo-haptics';
@@ -109,7 +110,7 @@ jest.mock('react-native-reanimated', () => {
   return {
     __esModule: true,
     ReduceMotion: { System: 'system' },
-    runOnJS: fn => fn,
+    runOnJS: jest.fn(fn => fn),
     useSharedValue: value => require('react').useRef({ value }).current,
     useAnimatedStyle: fn => fn(),
     withSpring: value => value,
@@ -414,6 +415,26 @@ describe('LibraryScreen', () => {
       act(() => next.onFinalize({ x: 104, y: 44 }, true));
       expect(shortcutTitles()).toEqual(['Favorites', 'Downloaded', 'A list']);
       expect(movePinnedCollection).not.toHaveBeenCalled();
+    });
+
+    it('sends only slot changes while a card moves in the interior, then uses the exact drop', async () => {
+      await act(async () => { renderer = renderLibrary(screen(1)); });
+      const pan = startDrag(0);
+      runOnJS.mockClear();
+      act(() => {
+        for (let i = 0; i < 120; i++) pan.onUpdate({ x: 104 + i / 10, y: 55 });
+      });
+      expect(runOnJS).toHaveBeenCalledTimes(1);
+      act(() => pan.onUpdate({ x: 280, y: 55 }));
+      expect(runOnJS).toHaveBeenCalledTimes(2);
+      // Ignore repeated motion outside the grid, but still allow re-entry on release.
+      act(() => {
+        pan.onUpdate({ x: 280, y: 220 });
+        pan.onUpdate({ x: 280, y: 230 });
+      });
+      expect(runOnJS).toHaveBeenCalledTimes(3);
+      await act(async () => pan.onFinalize({ x: 280, y: 55 }, true));
+      expect(shortcutTitles()).toEqual(['Downloaded', 'Favorites']);
     });
 
     it('scrolls near the visible edge above the player and stops on cancellation', async () => {
@@ -1135,6 +1156,60 @@ describe('LibraryScreen', () => {
     expect(
       renderer.root.findAll((n) => n.props.children === 'Favorites').length,
     ).toBeGreaterThan(0);
+  });
+
+  it('refreshes only shared history on hide and undo while the library is covered', async () => {
+    const currentUser = { id: 17 };
+    const pending = [];
+    fetchCatalogWithCache.mockImplementation((endpoint, options) => {
+      if (endpoint === '/api/history') return new Promise(resolve => {
+        pending.push({ ...options, resolve });
+      });
+      options.onData([]);
+      return Promise.resolve();
+    });
+    authFetch.mockImplementation(async () => ({ ok: true, json: async () => [] }));
+    function HistoryProbe() {
+      return <Text testID="history-fallback">{useLibraryListening().history.map(track => track.id).join(',')}</Text>;
+    }
+    const screen = active => (
+      <LibraryListeningProvider userId={17}>
+        <LibraryTab navigation={mockNavigation} currentUser={currentUser} isActive={active} />
+        <HistoryProbe />
+      </LibraryListeningProvider>
+    );
+    let renderer;
+    await act(async () => { renderer = renderLibrary(screen(true)); });
+    await act(async () => renderer.update(screen(false)));
+    const playlists = fetchCatalogWithCache.mock.calls.find(([url]) => url === '/api/playlists')[1];
+    fetchCatalogWithCache.mockClear();
+    authFetch.mockClear();
+    const visibility = (userId, visible) =>
+      DeviceEventEmitter.emit('PUUK_HISTORY_CHANGED', { userId, item: { history_id: 8 }, visible });
+    await act(async () => visibility(99, false));
+    expect(fetchCatalogWithCache).not.toHaveBeenCalled();
+    await act(async () => visibility(17, false));
+    await act(async () => visibility(17, true));
+    expect(fetchCatalogWithCache.mock.calls.map(([url]) => url)).toEqual(['/api/history', '/api/history']);
+    expect(authFetch).not.toHaveBeenCalled();
+    expect(playlists.signal.aborted).toBe(false);
+    const [initial, hide, undo] = pending;
+    expect(initial.signal.aborted).toBe(true);
+    expect(hide.signal.aborted).toBe(true);
+    expect(undo).toMatchObject({ forceRefresh: true, userId: 17, key: 'history' });
+    // Reopening the tab while the undo is in flight should share its fresh result.
+    await act(async () => renderer.update(screen(true)));
+    expect(pending).toHaveLength(3);
+    expect(undo.signal.aborted).toBe(false);
+    await act(async () => {
+      undo.onData(sampleHistory);
+      undo.resolve();
+      hide.onData([]);
+      hide.resolve();
+      initial.onData([]);
+      initial.resolve();
+    });
+    expect(renderer.root.findByProps({ testID: 'history-fallback' }).props.children).toBe('hist-1');
   });
 
   it('pull-to-refresh передаёт forceRefresh=true во все 3 вызова fetchCatalogWithCache', async () => {

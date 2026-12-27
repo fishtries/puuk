@@ -41,6 +41,7 @@ import { searchGenreStyles } from '../../shared/api/genreMixes';
 
 const emptyResults = { tracks: [], albums: [], artists: [], bestMatch: null };
 const previewTrackCount = 3;
+const albumCoverSize = 126;
 const artistId = (artist) => artist.artist_id ?? artist.id;
 const AnimatedTouchable = Animated.createAnimatedComponent(TouchableOpacity);
 const historyEntering = FadeIn.duration(180);
@@ -91,7 +92,7 @@ const AlbumCard = ({ album, onPress, index, translate }) => (
     testID={`album-card-${album.id}`}
   >
     <View style={styles.albumCoverContainer}>
-      <CoverImage source={album.coverArt} style={styles.albumImage} />
+      <CoverImage source={album.coverArt} style={styles.albumImage} previewWidth={albumCoverSize} />
     </View>
     <Text style={styles.albumTitle} numberOfLines={1} ellipsizeMode="tail">
       {musicLabel(album.title, translate)}
@@ -731,11 +732,11 @@ const styles = StyleSheet.create({
 
   // ── Album Card ──
   albumCard: {
-    width: 126,
+    width: albumCoverSize,
   },
   albumCoverContainer: {
-    width: 126,
-    height: 126,
+    width: albumCoverSize,
+    height: albumCoverSize,
     borderRadius: 14,
     backgroundColor: '#1c1c22',
     overflow: 'hidden',

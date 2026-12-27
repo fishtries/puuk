@@ -2,6 +2,7 @@ import React from 'react';
 import TestRenderer, { act } from 'react-test-renderer';
 import { FlatList, Alert, TextInput, TouchableOpacity } from 'react-native';
 import { GestureDetector } from 'react-native-gesture-handler';
+import { runOnJS } from 'react-native-reanimated';
 import { Ionicons } from '@expo/vector-icons';
 import { MenuView } from '@react-native-menu/menu';
 import PlaylistScreen from '../PlaylistScreen';
@@ -31,7 +32,7 @@ jest.mock('react-native-reanimated', () => {
     useSharedValue: (value) => React.useRef({ value }).current,
     useAnimatedStyle: (style) => style(),
     withSpring: (value) => value,
-    runOnJS: (callback) => callback,
+    runOnJS: jest.fn(callback => callback),
   };
 });
 jest.mock('react-native-gesture-handler', () => ({
@@ -143,10 +144,14 @@ describe('PlaylistScreen - Stage 8 Slice 5 track normalization & removal', () =>
         .map(({ props }) => props.gesture.handlers).find((handlers) => handlers.onUpdate);
       const { length: rowHeight } = editor.root.findByType(FlatList).props.getItemLayout(null, 0);
       const offset = rowHeight * 2;
+      const viewport = editor.root.find(node => node.props.collapsable === false && typeof node.props.onLayout === 'function');
+      viewport.props.onLayout({ nativeEvent: { layout: { width: 320, height: 640 } } });
       await act(async () => {
         gesture.onTouchesDown({ changedTouches: [{ x: 300, y: rowHeight / 2 }] }, { fail: jest.fn() });
         gesture.onStart();
-        gesture.onUpdate({ translationY: offset });
+        runOnJS.mockClear();
+        for (let i = 0; i < 120; i++) gesture.onUpdate({ translationY: offset + i / 10 });
+        expect(runOnJS).toHaveBeenCalledTimes(1);
         gesture.onFinalize({ translationY: offset }, false);
       });
       expect(editor.root.findByType(FlatList).props.data.map(({ playlist_entry_id }) => playlist_entry_id)).toEqual([17, 18, 19]);

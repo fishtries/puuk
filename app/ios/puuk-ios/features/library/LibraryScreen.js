@@ -247,6 +247,7 @@ export default function LibraryScreen({
   }, [isLoading]);
   const listRef = useRef(null);
   const libraryAbortRef = useRef(null);
+  const historyRequestRef = useRef(null);
   const userGenerationRef = useRef(0);
   const wasActiveRef = useRef(isActive);
   const downloads = useDownloaded(canLoad && isActive && !!currentUser, { includeStorageStatus: false });
@@ -381,6 +382,40 @@ export default function LibraryScreen({
     return () => sub.remove();
   }, []);
 
+  // History is also read by the screen above this tab. A hide or undo must
+  // supersede older history responses without cancelling the rest of the grid.
+  const fetchHistory = useCallback(async (forceRefresh = false) => {
+    const session = getOfflineSession();
+    const previous = historyRequestRef.current;
+    if (!forceRefresh && previous?.pending && previous.session === session) {
+      return previous.pending;
+    }
+    previous?.controller.abort();
+    const controller = new AbortController();
+    const request = { controller, session };
+    historyRequestRef.current = request;
+    try {
+      request.pending = fetchCatalogWithCache('/api/history', {
+        key: 'history',
+        userId,
+        serverUrl,
+        ttlMs: DEFAULT_TTL_MS.history,
+        forceRefresh,
+        signal: controller.signal,
+        transform: normalizeTracks,
+        onData: (data) => {
+          if (controller.signal.aborted || activeAccount.current !== account ||
+              getOfflineSession() !== session || (session && !isOfflineSessionCurrent(session))) return;
+          setHistory(Array.isArray(data) ? data : []);
+          setIsLoading(false);
+        },
+      });
+      await request.pending;
+    } finally {
+      request.pending = null;
+    }
+  }, [account, serverUrl, userId, setHistory]);
+
   // Загрузка данных библиотеки (избранное, плейлисты, история) со Stale-While-Revalidate кэшированием
 
   const fetchLibraryData = useCallback(
@@ -484,21 +519,7 @@ export default function LibraryScreen({
             () => { if (canUpdate()) setCollectionStatus('ready'); },
             () => { if (canUpdate()) setCollectionStatus('error'); },
           ),
-          fetchCatalogWithCache('/api/history', {
-            key: 'history',
-            userId,
-            serverUrl: SERVER_URL,
-            ttlMs: DEFAULT_TTL_MS.history,
-            forceRefresh,
-            signal: controller.signal,
-            transform: normalizeTracks,
-            onData: (data) => {
-              if (canUpdate()) {
-                setHistory(Array.isArray(data) ? data : []);
-                setIsLoading(false);
-              }
-            },
-          }),
+          fetchHistory(forceRefresh),
         ]);
       } catch (err) {
         if (
@@ -517,7 +538,7 @@ export default function LibraryScreen({
         }
       }
     },
-    [userId, setFavorites, setHistory],
+    [userId, setFavorites, setHistory, fetchHistory],
   );
 
   useEffect(() => {
@@ -541,6 +562,8 @@ export default function LibraryScreen({
     setIsLoading(true);
     fetchLibraryData(false);
     return () => {
+      historyRequestRef.current?.controller.abort();
+      historyRequestRef.current = null;
       if (libraryAbortRef.current) {
         libraryAbortRef.current.abort();
       }
@@ -560,11 +583,12 @@ export default function LibraryScreen({
   }, [fetchLibraryData]);
 
   useEffect(() => {
+    if (!canLoad || userId == null) return;
     const sub = DeviceEventEmitter.addListener('PUUK_HISTORY_CHANGED', change => {
-      if (change.userId === userId) fetchLibraryData(true);
+      if (change.userId === userId) void fetchHistory(true).catch(() => {});
     });
     return () => sub.remove();
-  }, [fetchLibraryData, userId]);
+  }, [canLoad, fetchHistory, userId]);
 
   useEffect(() => {
     const refresh = () => {
