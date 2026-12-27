@@ -219,6 +219,9 @@ describe('FullPlayerModal - Native Pop-up button & swapped order', () => {
       });
       const controls = () => renderer.root.findByType('PlayerControls').props;
       const lyrics = () => renderer.root.findByType('AppleLyricsView').props;
+      const headerOpacity = () => require('react-native').StyleSheet.flatten(
+        renderer.root.findByType(PlayerHeader).parent.props.style,
+      ).opacity;
       const open = async () => {
         withTiming.mockClear();
         await act(async () => {
@@ -228,16 +231,19 @@ describe('FullPlayerModal - Native Pop-up button & swapped order', () => {
         });
         expect(controls().isQueueVisible).toBe(false);
         expect(lyrics().isLyricsView).toBe(true);
+        expect(headerOpacity()).toBe(0);
       };
       const hiddenQueue = renderer.root.findByType('QueuePanel').props;
       await open();
       expect(renderer.root.findByType('QueuePanel').props).toBe(hiddenQueue);
       await act(async () => lyrics().onCloseLyrics());
       expect(lyrics().isLyricsView).toBe(false);
+      expect(headerOpacity()).toBe(1);
       await open();
       await act(async () => controls().onToggleQueue());
       expect(controls().isQueueVisible).toBe(true);
       expect(lyrics().isLyricsView).toBe(false);
+      expect(headerOpacity()).toBe(0);
       await open();
       await act(async () => controls().onToggleLyrics());
       expect(lyrics().isLyricsView).toBe(false);

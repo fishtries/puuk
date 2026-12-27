@@ -8,6 +8,7 @@ import { getOfflineSession, readMediaKey, readLyrics } from '../../../../offline
 import AnimatedLyricLine from '../AnimatedLyricLine';
 import { updateSetting } from '../../../../shared/storage/settings';
 import { authFetch } from '../../../../shared/api/api';
+import * as lrcParser from '../../../../utils/lrcParser';
 
 jest.mock('@expo/vector-icons', () => ({
   Ionicons: 'Ionicons',
@@ -128,6 +129,7 @@ describe('AppleLyricsView', () => {
   });
 
   afterEach(() => {
+    jest.restoreAllMocks();
     getOfflineSession.mockReturnValue(null);
     jest.useRealTimers();
   });
@@ -176,6 +178,7 @@ describe('AppleLyricsView', () => {
   });
 
   it('reads lyrics on expansion and keeps them when the same song is reopened', async () => {
+    const parse = jest.spyOn(lrcParser, 'parseLrc');
     getOfflineSession.mockReturnValue(null);
     readMediaKey.mockResolvedValue(null);
     authFetch.mockResolvedValueOnce({ ok: true, json: async () => ({ plainLyrics: 'Fixture lyrics' }) });
@@ -189,10 +192,12 @@ describe('AppleLyricsView', () => {
     await act(async () => { renderer.update(view(false)); });
     await act(async () => { renderer.update(view(true)); });
     expect(authFetch).toHaveBeenCalledTimes(1);
+    expect(parse).toHaveBeenCalledTimes(1);
     act(() => renderer.unmount());
   });
 
   it('highlights the stored LRC line after forward and backward seeks', async () => {
+    const parse = jest.spyOn(lrcParser, 'parseLrc');
     const owner = { origin: 'https://library.example', userId: '42' };
     getOfflineSession.mockReturnValue({ owner, activationId: 'offline', generation: 1 });
     readMediaKey.mockResolvedValue({ owner, trackId: '42', contentVersion: 'a'.repeat(64) });
@@ -218,6 +223,7 @@ describe('AppleLyricsView', () => {
     expect(renderer.root.findAllByType(AnimatedLyricLine).every(row => !row.props.smoothScroll)).toBe(true);
     act(() => renderer.update(<AppleLyricsView {...defaultProps} currentTime={2} />));
     expect(activeLine()).toBe('First line');
+    expect(parse).toHaveBeenCalledTimes(1);
     expect(authFetch).not.toHaveBeenCalled();
     act(() => renderer.unmount());
   });

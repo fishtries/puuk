@@ -15,7 +15,7 @@ import {
   TouchableOpacity,
   useWindowDimensions,
 } from 'react-native';
-import Animated, { useReducedMotion, useSharedValue } from 'react-native-reanimated';
+import Animated, { runOnJS, useAnimatedReaction, useReducedMotion, useSharedValue } from 'react-native-reanimated';
 import { GestureDetector, FlatList } from 'react-native-gesture-handler';
 import MaskedView from '@react-native-masked-view/masked-view';
 import { LinearGradient } from 'expo-linear-gradient';
@@ -31,6 +31,12 @@ import { getTrackId } from '../../shared/domain/trackAdapter';
 import { queueKey } from '../../utils/queueIdentity';
 
 const DraggedCell = createContext(null);
+
+function dragTarget(from, distance, rowHeight, count) {
+  'worklet';
+  return Math.max(0, Math.min(count - 1, from + Math.round(distance / rowHeight)));
+}
+
 const REPEAT_MODE_KEYS = { off: 'repeatOff', all: 'repeatAll', one: 'repeatOne' };
 const QUEUE_ICON_PATHS = {
   repeat:
@@ -89,6 +95,7 @@ const QueueRow = React.memo(function QueueRow({
     <QueueItem
       {...presentation}
       item={item}
+      queueIndex={index}
       onPress={() => playTrack(item, { source: 'queue', queueIndex: index })}
       onRemove={() => removeTrack?.(queueKey(item))}
       onMove={move}
@@ -152,6 +159,7 @@ function QueuePanel({
   const viewport = useRef(0);
   const drag = useRef(null);
   const dragScroll = useSharedValue(0);
+  const dragTranslation = useSharedValue(0);
   const [preview, setPreview] = useState(null);
   const [hasOpenedQueue, setHasOpenedQueue] = useState(isQueueVisible);
   const showQueueContent = isQueueVisible || hasOpenedQueue;
@@ -171,7 +179,7 @@ function QueuePanel({
   }, [dragScroll]);
   useEffect(() => {
     cancelDrag();
-  }, [upNextQueue, isQueueVisible, cancelDrag]);
+  }, [upNextQueue, isQueueVisible, rowHeight, cancelDrag]);
   useEffect(
     () => () => {
       drag.current = null;
@@ -180,78 +188,80 @@ function QueuePanel({
   );
 
   const startDrag = useCallback(
-    (item) => {
-      const from = latest.current.indexOf(item);
-      if (from < 0) return;
-      drag.current = {
-        item,
-        from,
-        to: from,
-        scroll: scroll.current,
-        translation: 0,
-      };
+    (key, from) => {
+      const track = latest.current[from];
+      if (!track || queueKey(track) !== key) return;
+      drag.current = { key, from, scroll: scroll.current, queue: latest.current };
       dragScroll.value = 0;
-      setPreview({ from, to: from });
+      setPreview({
+        key, from, to: from, edge: 0, height: viewport.current,
+        top: from * rowHeight - scroll.current,
+      });
     },
-    [dragScroll],
+    [dragScroll, rowHeight],
   );
-  const updateDrag = useCallback(
-    (item, translation) => {
-      const active = drag.current;
-      if (!active || active.item !== item) return;
-      active.translation = translation;
-      const relativeY = active.from * rowHeight + translation - active.scroll;
-      const maxOffset = Math.max(
-        0,
-        latest.current.length * rowHeight - viewport.current,
-      );
-      let offset = scroll.current;
-      if (relativeY < 50) offset = Math.max(0, offset - 10);
-      else if (relativeY > viewport.current - rowHeight - 50)
-        offset = Math.min(maxOffset, offset + 10);
-      if (offset !== scroll.current) {
-        scroll.current = offset;
-        dragScroll.value = offset - active.scroll;
-        list.current?.scrollToOffset({ offset, animated: false });
-      }
-      const to = Math.max(
-        0,
-        Math.min(
-          latest.current.length - 1,
-          active.from +
-            Math.round((translation + offset - active.scroll) / rowHeight),
-        ),
-      );
-      if (to !== active.to) {
-        active.to = to;
-        setPreview({ from: active.from, to });
+  const updateDrag = useCallback((key, to, edge) => {
+    setPreview(current => current?.key === key && (current.to !== to || current.edge !== edge)
+      ? { ...current, to, edge }
+      : current);
+  }, []);
+  const { key: dragKey, from, top, height, edge } = preview ?? {};
+  const count = upNextQueue.length;
+  // Follow every touch on UI. Only crossing a row or an edge requires JS.
+  useAnimatedReaction(
+    () => {
+      if (!dragKey) return null;
+      const y = dragTranslation.value;
+      const relativeY = top + y;
+      let direction = 0;
+      if (height && relativeY < 50) direction = -1;
+      else if (height && relativeY > height - rowHeight - 50) direction = 1;
+      return {
+        key: dragKey,
+        to: dragTarget(from, y + dragScroll.value, rowHeight, count),
+        edge: direction,
+      };
+    },
+    (next, previous) => {
+      if (!next) return;
+      const initial = next.key !== previous?.key;
+      if (next.to !== (initial ? from : previous.to) || next.edge !== (initial ? 0 : previous.edge)) {
+        runOnJS(updateDrag)(next.key, next.to, next.edge);
       }
     },
-    [rowHeight, dragScroll],
   );
-  const isDragging = !!preview;
   useEffect(() => {
-    if (!isDragging) return;
+    if (!edge) return;
+    // Preserve the held-finger speed. Extra pan events must not accelerate it.
     const timer = setInterval(() => {
       const active = drag.current;
-      if (active) updateDrag(active.item, active.translation);
+      if (active?.key !== dragKey) return;
+      const max = Math.max(0, count * rowHeight - viewport.current);
+      const next = Math.max(0, Math.min(max, scroll.current + edge * 10));
+      if (next === scroll.current) return;
+      scroll.current = next;
+      dragScroll.value = next - active.scroll;
+      list.current?.scrollToOffset({ offset: next, animated: false });
     }, 32);
     return () => clearInterval(timer);
-  }, [isDragging, updateDrag]);
+  }, [edge, dragKey, count, rowHeight, dragScroll]);
   const endDrag = useCallback(
-    (item, commit) => {
+    (key, commit, translation) => {
       const active = drag.current;
-      if (active?.item === item && commit) {
-        const target = latest.current[active.to];
-        if (target) latestControls.current.move?.(queueKey(item), queueKey(target));
-      }
+      if (active?.key !== key) return;
       cancelDrag();
+      if (!commit || !Number.isFinite(translation) || active.queue !== latest.current) return;
+      // A fast release may precede the last preview reaction.
+      const distance = translation + scroll.current - active.scroll;
+      const to = dragTarget(active.from, distance, rowHeight, active.queue.length);
+      if (to !== active.from) latestControls.current.move?.(key, queueKey(active.queue[to]));
     },
-    [cancelDrag],
+    [cancelDrag, rowHeight],
   );
 
   const handleListLayout = useCallback((event) => {
     viewport.current = event.nativeEvent.layout.height;
+    if (drag.current) setPreview(current => current && { ...current, height: viewport.current });
   }, []);
   const handleListScroll = useCallback((event) => {
     scroll.current = event.nativeEvent.contentOffset.y;
@@ -330,14 +340,14 @@ function QueuePanel({
         rowHeight={rowHeight}
         dragging={from === index}
         dragScroll={dragScroll}
+        dragTranslation={dragTranslation}
         shift={shift}
         onDragStart={startDrag}
-        onDragUpdate={updateDrag}
         onDragEnd={endDrag}
       />
     );
   }, [preview, rowHeight, upNextQueue, exits, finishExit, playTrack, move, removeRow, onArtistPress,
-    onAlbumPress, dragScroll, startDrag, updateDrag, endDrag]);
+    onAlbumPress, dragScroll, dragTranslation, startDrag, endDrag]);
 
   return (
     <Animated.View

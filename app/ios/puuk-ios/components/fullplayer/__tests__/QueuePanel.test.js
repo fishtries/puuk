@@ -1,19 +1,26 @@
 import React from 'react';
 import TestRenderer, { act } from 'react-test-renderer';
-import { StyleSheet, Text, TouchableOpacity } from 'react-native';
-import { useReducedMotion } from 'react-native-reanimated';
+import { FlatList, StyleSheet, Text, TouchableOpacity } from 'react-native';
+import { runOnJS, useAnimatedReaction, useReducedMotion } from 'react-native-reanimated';
+import { GestureDetector } from 'react-native-gesture-handler';
+import 'react-native-gesture-handler/jestSetup';
 import MaskedView from '@react-native-masked-view/masked-view';
 import QueuePanel from '../QueuePanel';
+import QueueItem from '../../QueueItem';
 import { queueKey } from '../../../utils/queueIdentity';
 
 jest.mock('@expo/vector-icons', () => ({ Ionicons: 'Ionicons' }));
 jest.mock('../../../shared/media/CoverImage', () => 'CoverImage');
 jest.mock('../../../shared/components/ArtistSelector', () => 'ArtistSelector');
 jest.mock('../PlayerHeader', () => 'PlayerHeader');
-jest.mock('../../QueueItem', () => 'QueueItem');
+jest.mock('../../../shared/components/TrackCard', () => ({ menuControl }) => menuControl);
+jest.mock('../../../shared/components/TrackRowMenu', () => ({
+  TrackMenuContext: require('react').createContext(null),
+}));
 jest.mock('react-native-gesture-handler', () => {
   const { View, FlatList } = require('react-native');
   return {
+    Gesture: jest.requireActual('react-native-gesture-handler').Gesture,
     GestureDetector: ({ children }) => <View>{children}</View>,
     FlatList,
   };
@@ -23,9 +30,17 @@ jest.mock('react-native-reanimated', () => {
   const { View } = require('react-native');
   return {
     __esModule: true,
-    default: { View },
+    default: { View, createAnimatedComponent: component => component },
     useReducedMotion: jest.fn(() => false),
     useSharedValue: (value) => React.useRef({ value }).current,
+    useAnimatedStyle: style => style(),
+    useAnimatedReaction: jest.fn(),
+    ReduceMotion: { System: 'system', Never: 'never' },
+    withSpring: target => target,
+    withTiming: target => target,
+    cancelAnimation: jest.fn(),
+    // Plain objects cannot retain reference equality across the worklet boundary.
+    runOnJS: jest.fn(callback => (...args) => callback(...JSON.parse(JSON.stringify(args)))),
   };
 });
 
@@ -59,8 +74,28 @@ describe('QueuePanel interactions', () => {
     renderer.root
       .findAllByType(TouchableOpacity)
       .find((node) => node.props.accessibilityLabel === label);
-  const rows = () => renderer.root.findAllByType('QueueItem');
+  const rows = () => renderer.root.findAllByType(QueueItem);
+  const pan = (index = 0) => rows()[index].findByType(GestureDetector).props.gesture.handlers;
+  let previous;
+  const frame = () => {
+    const [prepare, react] = useAnimatedReaction.mock.calls.at(-1);
+    const next = prepare();
+    react(next, previous);
+    previous = next;
+  };
+  const drag = async (gesture, translationY) => {
+    await act(async () => gesture.onStart({ translationY: 0 }));
+    await act(async () => {
+      gesture.onUpdate({ translationY });
+      frame();
+    });
+  };
+  const release = (gesture, translationY, success) => {
+    gesture.onEnd({ translationY }, success);
+    gesture.onFinalize?.({ translationY }, success);
+  };
   beforeEach(async () => {
+    previous = null;
     jest.clearAllMocks();
     await act(async () => {
       renderer = TestRenderer.create(<QueuePanel {...props} />);
@@ -184,19 +219,65 @@ describe('QueuePanel interactions', () => {
     expect(rateBadge()).toBeUndefined();
   });
 
-  test('dragging commits occurrence identities, cancellation leaves order unchanged', async () => {
-    await act(async () => rows()[0].props.onDragStart(tracks[0]));
-    await act(async () => rows()[0].props.onDragUpdate(tracks[0], 72));
-    await act(async () => rows()[0].props.onDragEnd(tracks[0], true));
-    expect(controls.move).toHaveBeenCalledWith(
-      queueKey(tracks[0]),
-      queueKey(tracks[1]),
-    );
+  test('dragging addresses a duplicate by occurrence even after serialization, cancellation never commits', async () => {
+    const duplicate = { ...tracks[0] };
+    await act(async () => renderer.update(<QueuePanel {...props} upNextQueue={[tracks[0], duplicate]} />));
+    const gesture = pan(1);
+    await drag(gesture, -72);
+    await act(async () => release(gesture, -72, true));
+    expect(controls.move).toHaveBeenCalledTimes(1);
+    expect(controls.move).toHaveBeenCalledWith(queueKey(duplicate), queueKey(tracks[0]));
     controls.move.mockClear();
-    await act(async () => rows()[0].props.onDragStart(tracks[0]));
-    await act(async () => rows()[0].props.onDragUpdate(tracks[0], 72));
-    await act(async () => rows()[0].props.onDragEnd(tracks[0], false));
+    await drag(gesture, -72);
+    await act(async () => release(gesture, -72, false));
     expect(controls.move).not.toHaveBeenCalled();
+    expect(rows()[1].props.dragging).toBe(false);
+  });
+
+  test('a quick release uses the last translation even before the next preview frame', async () => {
+    const gesture = pan();
+    const { rowHeight } = rows()[0].props;
+    await act(async () => {
+      gesture.onStart({ translationY: 0 });
+      release(gesture, 2 * rowHeight, true);
+    });
+    expect(controls.move).toHaveBeenCalledWith(queueKey(tracks[0]), queueKey(tracks[2]));
+  });
+
+  test('touches within the same target stay on UI and edge scrolling has only one clock', async () => {
+    jest.useFakeTimers();
+    const list = renderer.root.findByType(FlatList);
+    const scroll = jest.spyOn(list.instance, 'scrollToOffset').mockImplementation(() => {});
+    try {
+      const { rowHeight } = rows()[0].props;
+      const ticks = Math.floor(rowHeight / 20) + 1;
+      list.props.onLayout({ nativeEvent: { layout: { height: 2 * rowHeight } } });
+      const gesture = pan();
+      await drag(gesture, rowHeight);
+      runOnJS.mockClear();
+      await act(async () => {
+        for (let i = 0; i < 120; i++) {
+          gesture.onUpdate({ translationY: rowHeight + i / 120 });
+          frame();
+        }
+      });
+      expect(runOnJS).not.toHaveBeenCalled();
+      expect(scroll).not.toHaveBeenCalled();
+      await act(async () => {
+        jest.advanceTimersByTime(ticks * 32);
+        frame();
+      });
+      expect(scroll).toHaveBeenCalledTimes(ticks);
+      expect(scroll).toHaveBeenLastCalledWith({ offset: ticks * 10, animated: false });
+      expect(rows()[2].props.shift).toBeLessThan(0);
+      await act(async () => release(gesture, rowHeight, true));
+      expect(controls.move).toHaveBeenCalledWith(queueKey(tracks[0]), queueKey(tracks[2]));
+      await act(async () => jest.advanceTimersByTime(128));
+      expect(scroll).toHaveBeenCalledTimes(ticks);
+    } finally {
+      scroll.mockRestore();
+      jest.useRealTimers();
+    }
   });
 
   test('keeps track rows stable when opening the queue and only updates rows displaced by drag', async () => {
@@ -205,25 +286,25 @@ describe('QueuePanel interactions', () => {
     await act(async () => renderer.update(<QueuePanel {...props} />));
     rows().forEach((row, index) => expect(row.props).toBe(initialRows[index]));
 
-    await act(async () => rows()[0].props.onDragStart(tracks[0]));
-    await act(async () => rows()[0].props.onDragUpdate(tracks[0], 72));
+    const gesture = pan();
+    await drag(gesture, 72);
     expect(rows()[0].props.dragging).toBe(true);
     expect(rows()[1].props.shift).toBeLessThan(0);
     expect(rows()[2].props).toBe(initialRows[2]);
 
-    await act(async () => rows()[0].props.onDragEnd(tracks[0], false));
+    await act(async () => release(gesture, 72, false));
     expect(rows()[1].props.shift).toBe(0);
     expect(rows()[2].props).toBe(initialRows[2]);
     expect(controls.move).not.toHaveBeenCalled();
   });
 
   test('an audio transition cancels an active drag before it can reorder another track', async () => {
-    await act(async () => rows()[0].props.onDragStart(tracks[0]));
-    await act(async () => rows()[0].props.onDragUpdate(tracks[0], 72));
+    const gesture = pan();
+    await drag(gesture, 72);
     await act(async () =>
       renderer.update(<QueuePanel {...props} upNextQueue={tracks.slice(1)} />),
     );
-    await act(async () => rows()[0].props.onDragEnd(tracks[0], true));
+    await act(async () => release(gesture, 72, true));
     expect(controls.move).not.toHaveBeenCalled();
   });
 

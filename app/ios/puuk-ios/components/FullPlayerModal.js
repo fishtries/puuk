@@ -601,6 +601,8 @@ const FullPlayerModal = ({
   });
 
   const topGrabberAnimatedStyle = useAnimatedStyle(() => {
+    // One opacity writer for the header. A queued fade finishing while
+    // lyrics open must not reveal the player menu behind the lyrics heart.
     const opacity =
       interpolate(
         expandProgress.value,
@@ -608,7 +610,8 @@ const FullPlayerModal = ({
         [0, 1],
         Extrapolation.CLAMP,
       ) *
-      (1 - lyricsTransition.value);
+      (1 - lyricsTransition.value) *
+      (1 - Math.max(0, Math.min(1, queueTransition.value)));
     return {
       opacity,
     };
@@ -666,10 +669,6 @@ const FullPlayerModal = ({
       zIndex: queueTransition.value > 0.001 ? 11 : 0,
     };
   });
-
-  const playerHeaderQueueStyle = useAnimatedStyle(() => ({
-    opacity: 1 - Math.max(0, Math.min(1, queueTransition.value)),
-  }));
 
   const queueAnimatedStyle = useAnimatedStyle(() => {
     const isHidden = queueTransition.value <= 0.001 || isLyricsView;
@@ -1242,7 +1241,7 @@ const FullPlayerModal = ({
                   >
                     {/* Top Grabber / Pull Trigger & Sub-header */}
                     <Animated.View
-                      style={[{ width: '100%' }, topGrabberAnimatedStyle, playerHeaderQueueStyle]}
+                      style={[{ width: '100%' }, topGrabberAnimatedStyle]}
                     >
                       <PlayerHeader
                         styles={styles}

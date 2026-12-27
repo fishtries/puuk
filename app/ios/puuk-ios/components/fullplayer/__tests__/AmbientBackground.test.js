@@ -1,6 +1,6 @@
 import React from 'react';
 import TestRenderer, { act } from 'react-test-renderer';
-import { StyleSheet } from 'react-native';
+import { AppState, StyleSheet } from 'react-native';
 import AmbientBackground from '../AmbientBackground';
 import playerStyles from '../playerStyles';
 
@@ -70,6 +70,40 @@ const photos = renderer => renderer.root.findAllByType('CoverImage');
 
 describe('distorted cover background', () => {
   beforeEach(() => { jest.clearAllMocks(); });
+
+  it('stops the drift offscreen and resumes with both endpoints after each interruption', async () => {
+    const initial = AppState.currentState;
+    const listeners = new Set();
+    const subscribe = AppState.addEventListener;
+    AppState.addEventListener = (_, listener) => {
+      listeners.add(listener);
+      return { remove: () => listeners.delete(listener) };
+    };
+    const change = state => act(() => {
+      AppState.currentState = state;
+      for (const listener of listeners) listener(state);
+    });
+    let renderer;
+    try {
+      AppState.currentState = 'active';
+      await act(async () => { renderer = TestRenderer.create(screen(a)); });
+      for (let i = 0; i < 3; i++) {
+        expect(mockWithSequence).toHaveBeenLastCalledWith(1, 0);
+        expect(mockWithRepeat).toHaveBeenLastCalledWith(0, -1, true);
+        jest.clearAllMocks();
+        await change('inactive');
+        await change('background');
+        expect(mockCancelAnimation).toHaveBeenCalledTimes(1);
+        expect(mockWithRepeat).not.toHaveBeenCalled();
+        await change('active');
+      }
+      expect(mockWithSequence).toHaveBeenCalledTimes(1);
+    } finally {
+      await act(async () => renderer?.unmount());
+      AppState.addEventListener = subscribe;
+      AppState.currentState = initial;
+    }
+  });
 
   it('uses one thumbnail per track and keeps the rotated crop over the whole player throughout the drift', async () => {
     let renderer;

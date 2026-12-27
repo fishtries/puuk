@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { AccessibilityInfo, StyleSheet, View } from 'react-native';
+import useAppActive from '../../hooks/useAppActive';
 import Animated, {
   cancelAnimation,
   Easing,
@@ -93,8 +94,9 @@ const ReverbVisualizer = React.memo(function ReverbVisualizer({
     };
   }, []);
   const angle = useSharedValue(0);
+  const active = useAppActive();
   useEffect(() => {
-    if (disabled || reducedMotion) return;
+    if (disabled || reducedMotion || !active) return;
     angle.value = 0;
     angle.value = withRepeat(
       withTiming(TAU, { duration: 18000, easing: Easing.linear }),
@@ -105,7 +107,7 @@ const ReverbVisualizer = React.memo(function ReverbVisualizer({
       ReduceMotion.Never,
     );
     return () => cancelAnimation(angle);
-  }, [angle, disabled, reducedMotion]);
+  }, [active, angle, disabled, reducedMotion]);
 
   const spread = Math.sqrt(mix / 100);
   const radius = (32 + 0.34 * settings.roomSize) * (0.7 + 0.3 * spread);

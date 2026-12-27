@@ -1,4 +1,4 @@
-import React, { useState, useCallback, useMemo, useEffect } from 'react';
+import React, { useState, useCallback, useMemo, useEffect, useLayoutEffect, useRef } from 'react';
 import { View, Text } from 'react-native';
 import { useTranslation } from '../../shared/localization/useLanguage';
 import Animated, {
@@ -6,21 +6,32 @@ import Animated, {
   useSharedValue, withRepeat, withTiming,
 } from 'react-native-reanimated';
 import { usePlaybackPosition, usePlaybackSecond } from '../../hooks/playbackStatus';
+import useAppActive from '../../hooks/useAppActive';
 import { Gesture, GestureDetector } from 'react-native-gesture-handler';
 
 export const PlaybackProgressClock = React.memo(function PlaybackProgressClock({
   player, currentTime = 0, duration = 0, isPlayerVisible,
   isSlidingShared, slideProgressShared,
 }) {
+  const active = useAppActive();
+  const resuming = useRef(!active);
   const position = usePlaybackPosition(player, isPlayerVisible);
   const time = player ? position.currentTime : currentTime;
   const total = player ? position.duration : duration;
-  useEffect(() => {
-    if (isPlayerVisible && !isSlidingShared.value && total > 0) {
-      slideProgressShared.value = withTiming(Math.max(0, Math.min(1, time / total)),
-        { duration: 100, easing: Easing.linear });
+  useLayoutEffect(() => {
+    if (!active) {
+      resuming.current = true;
+      cancelAnimation(slideProgressShared);
     }
-  }, [time, total, isPlayerVisible, isSlidingShared, slideProgressShared]);
+  }, [active, slideProgressShared]);
+  useLayoutEffect(() => {
+    if (!active || !isPlayerVisible || !(total > 0) || isSlidingShared.value) return;
+    const ratio = Math.max(0, Math.min(1, time / total));
+    slideProgressShared.value = resuming.current
+      ? ratio
+      : withTiming(ratio, { duration: 100, easing: Easing.linear });
+    resuming.current = false;
+  }, [active, time, total, isPlayerVisible, isSlidingShared, slideProgressShared]);
   return null;
 });
 
@@ -43,11 +54,12 @@ const ProgressBar = ({
 }) => {
   const translate = useTranslation();
   const [scrubSeconds, setScrubSeconds] = useState(null);
+  const active = useAppActive();
   const reduceMotion = useReducedMotion();
   const trackOpacity = useSharedValue(1);
 
   useEffect(() => {
-    if (reduceMotion) {
+    if (!active || reduceMotion) {
       trackOpacity.value = 1;
     } else if (isLoading) {
       // Use a slow pulse so the loading state stays readable beside the timestamp.
@@ -60,7 +72,7 @@ const ProgressBar = ({
       trackOpacity.value = withTiming(1, { duration: 150 });
     }
     return () => cancelAnimation(trackOpacity);
-  }, [isLoading, reduceMotion, trackOpacity]);
+  }, [active, isLoading, reduceMotion, trackOpacity]);
 
   const handleSeekEnd = useCallback(
     (targetTime) => {

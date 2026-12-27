@@ -5,6 +5,7 @@ import Animated, { useSharedValue, useDerivedValue, useReducedMotion, useAnimate
 import { GestureDetector, Gesture } from 'react-native-gesture-handler';
 import { useTranslation } from '../../../shared/localization/useLanguage';
 import { subscribePlaybackSnapshot } from '../../../hooks/playbackStatus';
+import useAppActive from '../../../hooks/useAppActive';
 import AnimatedLyricLine from './AnimatedLyricLine';
 import { computeActiveLyricIndex } from './lyricDepth';
 import { parsePlainLyrics } from './plainLyrics';
@@ -164,7 +165,8 @@ export default function ReactLyricsBody({ parsed, stops, smoothScroll, lyricsRes
     return computeActiveLyricIndex(lyrics, currentTime);
   }, [hasSyncedLyrics, hasWordLyrics, lyrics]);
   const [playbackWindow, setPlaybackWindow] = useState({ index: -1, second: 0 });
-  const followsAudio = isPlayerVisible && !isQueueVisible && hasSyncedLyrics;
+  const active = useAppActive();
+  const followsAudio = active && isPlayerVisible && !isQueueVisible && hasSyncedLyrics;
   const animatesWords = followsAudio && isLyricsView && hasWordLyrics;
   const usesClock = animatesWords || (smoothScroll && followsAudio && isLyricsView && !reducedMotion);
   const activeIndex = player ? playbackWindow.index : findActiveIndex(fallbackTime || 0);

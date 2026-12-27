@@ -3,15 +3,17 @@ import { StyleSheet, useWindowDimensions } from 'react-native';
 import { LinearGradient } from 'expo-linear-gradient';
 import Animated, {
   cancelAnimation, Easing, Extrapolation, interpolate, ReduceMotion, runOnJS,
-  useAnimatedStyle, useSharedValue, withRepeat, withTiming,
+  useAnimatedStyle, useSharedValue, withRepeat, withSequence, withTiming,
 } from 'react-native-reanimated';
 import convert from 'color-convert';
 import CoverImage from '../../shared/media/CoverImage';
 import { getTrackId } from '../../shared/domain/trackAdapter';
+import useAppActive from '../../hooks/useAppActive';
 
 const easing = Easing.bezier(0.42, 0, 0.58, 1);
 const fade = { duration: 650, easing, reduceMotion: ReduceMotion.System };
 const reveal = { duration: 300, easing, reduceMotion: ReduceMotion.System };
+const drift = { duration: 11500, easing, reduceMotion: ReduceMotion.System };
 const vignette = ['rgba(0,0,0,0.22)', 'rgba(0,0,0,0.04)', 'rgba(0,0,0,0.55)'];
 const previewPixels = 128;
 
@@ -130,15 +132,18 @@ function AmbientBackground({ currentTrack, nextTrack, color, nextColor, colorPen
   }, [width, height, scale]);
 
   const phase = useSharedValue(0);
+  const active = useAppActive();
   useEffect(() => {
-    if (isPlayerVisible) {
+    if (active && isPlayerVisible) {
+      // Finish the interrupted leg first. Reversing a repeat from a paused
+      // midpoint would otherwise make that midpoint the new lower bound.
       phase.value = isPlaying
-        ? withRepeat(withTiming(1, { duration: 11500, easing, reduceMotion: ReduceMotion.System }),
-            -1, true, undefined, ReduceMotion.System)
+        ? withSequence(withTiming(1, drift),
+            withRepeat(withTiming(0, drift), -1, true, undefined, ReduceMotion.System))
         : withTiming(0, { duration: 1200, easing, reduceMotion: ReduceMotion.System });
     }
     return () => cancelAnimation(phase);
-  }, [isPlaying, isPlayerVisible, phase]);
+  }, [active, isPlaying, isPlayerVisible, phase]);
   const motionStyle = useAnimatedStyle(() => ({
     transform: [{ translateX: width * 0.035 * phase.value }, { translateY: -height * 0.025 * phase.value }],
   }));

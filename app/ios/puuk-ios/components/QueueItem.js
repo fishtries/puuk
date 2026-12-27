@@ -20,6 +20,7 @@ import { Gesture, GestureDetector } from 'react-native-gesture-handler';
 import TrackCard from '../shared/components/TrackCard';
 import { TrackMenuContext } from '../shared/components/TrackRowMenu';
 import { describeWaveTrace } from '../shared/domain/waveTrace';
+import { queueKey } from '../utils/queueIdentity';
 import {
   getSelectableArtists,
   normalizeCredits,
@@ -27,6 +28,7 @@ import {
 
 export default function QueueItem({
   item,
+  queueIndex,
   rowHeight,
   exit,
   onExitEnd,
@@ -34,10 +36,10 @@ export default function QueueItem({
   onRemove,
   onMove,
   onDragStart,
-  onDragUpdate,
   onDragEnd,
   dragging,
   dragScroll,
+  dragTranslation,
   shift = 0,
   canMoveUp,
   canMoveDown,
@@ -46,7 +48,9 @@ export default function QueueItem({
 }) {
   const translate = useTranslation();
   const menus = useContext(TrackMenuContext);
-  const translation = useSharedValue(0);
+  // A track passed through a worklet becomes a copy. Resolve the occurrence
+  // here on the React Native runtime, where the queue owns its identity.
+  const key = queueKey(item);
   const lift = useSharedValue(0);
   const exitProgress = useSharedValue(0);
   const fadeOnly = Boolean(exit?.fadeOnly);
@@ -77,32 +81,33 @@ export default function QueueItem({
       Gesture.Pan()
         .activeOffsetY([-4, 4])
         .onStart(() => {
+          dragTranslation.value = 0;
           lift.value = withSpring(1, { reduceMotion: ReduceMotion.System });
-          runOnJS(onDragStart)(item);
+          runOnJS(onDragStart)(key, queueIndex);
         })
         .onUpdate((event) => {
-          translation.value = event.translationY;
-          runOnJS(onDragUpdate)(item, event.translationY);
+          dragTranslation.value = event.translationY;
         })
-        .onEnd(() => {
-          runOnJS(onDragEnd)(item, true);
-        })
-        .onFinalize((_event, success) => {
-          translation.value = withSpring(0, {
+        .onEnd((event, success) => {
+          // RNGH also sends onEnd(false) when an active pan is cancelled.
+          runOnJS(onDragEnd)(key, success, event.translationY);
+          dragTranslation.value = withSpring(0, {
             reduceMotion: ReduceMotion.System,
           });
           lift.value = withSpring(0, { reduceMotion: ReduceMotion.System });
-          if (!success) runOnJS(onDragEnd)(item, false);
         }),
-    [item, lift, translation, onDragStart, onDragUpdate, onDragEnd],
+    [key, queueIndex, lift, dragTranslation, onDragStart, onDragEnd],
   );
+  // Subscribe only the lifted row to changes in the two drag coordinates.
+  const movingY = dragging ? dragTranslation : null;
+  const movingScroll = dragging ? dragScroll : null;
   const animatedStyle = useAnimatedStyle(() => ({
     height: fadeOnly ? rowHeight : rowHeight * (1 - Math.max(0, (exitProgress.value - 0.18) / 0.82)),
     opacity: 1 - Math.min(1, exitProgress.value / (fadeOnly ? 1 : 0.8)),
     transform: [
       {
-        translateY: dragging
-          ? translation.value + dragScroll.value
+        translateY: movingY
+          ? movingY.value + movingScroll.value
           : withSpring(shift, {
               damping: 25,
               stiffness: 260,
