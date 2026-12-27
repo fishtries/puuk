@@ -12,6 +12,7 @@ import {
 import {
   cancelBackgroundDownload,
   enqueueBackgroundDownload,
+  enqueueBackgroundDownloads,
   finishBackgroundDownloadRestore,
   getBackgroundDownloadStatus,
   startBackgroundDownloads,
@@ -42,6 +43,7 @@ test('reports unsupported builds without accepting background jobs', async () =>
   expect(await enqueueBackgroundDownload({}, 'track', 'playlist')).toEqual({
     status: 'unsupported',
   });
+  expect(await enqueueBackgroundDownloads({}, [], () => true)).toBe(false);
   expect(createDownloadScheduler).not.toHaveBeenCalled();
 });
 
@@ -93,6 +95,7 @@ test('gates startup on auth restore and wires the singleton to session, network 
     wake: jest.fn(),
     sessionChanged: jest.fn().mockResolvedValue(),
     enqueue: jest.fn().mockResolvedValue({ jobId: 'job' }),
+    enqueueMissing: jest.fn().mockResolvedValue(true),
     cancel: jest.fn().mockResolvedValue(true),
     stop: jest.fn(),
   };
@@ -152,6 +155,14 @@ test('gates startup on auth restore and wires the singleton to session, network 
       await enqueueBackgroundDownload(session, 'track', 'playlist'),
     ).toEqual({ status: 'queued', jobId: 'job' });
     expect(await cancelBackgroundDownload(session, 'job')).toBe(true);
+    const entries = [{ track: 'one', reason: 'playlist' }, { track: 'two', reason: 'playlist' }];
+    const eligible = () => true;
+    expect(await enqueueBackgroundDownloads({}, entries, eligible)).toBe(false);
+    expect(scheduler.enqueueMissing).not.toHaveBeenCalled();
+    expect(await enqueueBackgroundDownloads(session, entries, eligible)).toBe(true);
+    expect(scheduler.enqueueMissing).toHaveBeenCalledWith(session, entries, eligible);
+    scheduler.enqueueMissing.mockRejectedValueOnce(new Error('bulk insert failed'));
+    expect(await enqueueBackgroundDownloads(session, entries, eligible)).toBe(false);
     expect(await enqueueBackgroundDownload({}, 'track', 'playlist')).toEqual({
       status: 'session-unavailable',
     });

@@ -15,6 +15,7 @@ const sameOwner = (a, b) => a?.origin === b?.origin && a?.userId === b?.userId;
 const belongsTo = (transfer, session) => transfer.activationId === session.activationId &&
   sameOwner(transfer, session.owner);
 const isIdle = job => ['ready', 'failed', 'cancelled'].includes(job.state);
+const isWaitingToStart = job => !job.operationId && (job.state === 'queued' || job.state === 'network');
 function waitDeadline(job) {
   if (job.retryNow && job.wait?.state === 'retry') return -1;
   if (job.state === 'space' || job.wait) return job.nextAttemptAt || 1;
@@ -53,6 +54,8 @@ export function createDownloadScheduler({
   let timer;
   let dirty = false;
   let nativeChange = false;
+  let reloadQueue = true;
+  let publishingTrack;
   let spaceChanged = false;
   const released = new Set();
   let nextBatchAt = 0;
@@ -71,21 +74,25 @@ export function createDownloadScheduler({
     (policy.allowCellular === true || policy.type === 'WIFI');
   const compatible = transfer => getNetworkPolicy()?.allowCellular === true || !transfer.allowCellular;
 
-  // Keep the decoded display data only for this session's last successful read.
-  // The same job can be requeued with different metadata, even for the same ID.
+  // A complete pass prunes obsolete entries. A native progress event only
+  // touches the entries it read, even when the queue holds thousands more.
+  const trackParser = (previous, next) => (json, jobId) => {
+    const cached = previous?.get(jobId);
+    const entry = cached?.json === json ? cached : { json, track: JSON.parse(json) };
+    if (next !== previous || entry !== cached) next.set(jobId, entry);
+    return entry.track;
+  };
+
   async function readJobs(session) {
     const previous = trackSnapshot?.session === session ? trackSnapshot.tracks : null;
     const next = new Map();
+    const revision = index.downloadQueueRevision?.();
     const saved = await index.listDownloadJobs(session, {
       skipReady: true,
-      parseScheduledTrack(json) {
-        const track = previous?.has(json) ? previous.get(json) : JSON.parse(json);
-        next.set(json, track);
-        return track;
-      },
+      parseScheduledTrack: trackParser(previous, next),
     });
     if (!current(session)) return [];
-    trackSnapshot = { session, tracks: next };
+    trackSnapshot = { session, tracks: next, revision };
     return saved;
   }
 
@@ -119,6 +126,10 @@ export function createDownloadScheduler({
     if (job.wait?.state === 'space' && state === 'transferring')
       wait = job.wait;
     Object.assign(job, { state, nextAttemptAt, wait, retryNow: false });
+    if (state === 'ready') {
+      jobs.delete(job.jobId);
+      trackSnapshot?.tracks.delete(job.jobId);
+    }
     onState({ jobId: job.jobId, trackId: job.trackId, state, nextAttemptAt });
     return true;
   }
@@ -140,6 +151,15 @@ export function createDownloadScheduler({
   async function freshTicket(session, trackId) {
     const ticket = await resolveTicket(trackId, { signal: activeController.signal });
     return validTicket(ticket, trackId, session) ? ticket : null;
+  }
+
+  async function publish(session, job, completion) {
+    publishingTrack = job.trackId;
+    try {
+      return await index.publishVerifiedDownload(session, completion);
+    } finally {
+      publishingTrack = undefined;
+    }
   }
 
   async function start(session, job) {
@@ -169,7 +189,7 @@ export function createDownloadScheduler({
                 await index.resetTransfer(session, job.jobId, reservation.operationId);
                 return failed(session, job, 'version');
               }
-              const published = await index.publishVerifiedDownload(session, { ...reservation, receipt });
+              const published = await publish(session, job, { ...reservation, receipt });
               if (published) {
                 promotion.commit?.();
                 await update(session, job, 'ready');
@@ -208,6 +228,7 @@ export function createDownloadScheduler({
       if (stopped) return;
       if (await index.attachNativeTask(session, job.jobId, reservation.operationId, ref)) {
         attached.add(reservation.operationId);
+        job.operationId = reservation.operationId;
         await update(session, job, 'transferring');
         return 'started';
       } else if (current(session)) {
@@ -223,25 +244,46 @@ export function createDownloadScheduler({
 
   // iOS uses the same notification for byte progress and completed transfers.
   // Only a known set of attached, unchanged tasks can bypass journal recovery.
-  function progressOnly(session, transfers) {
+  function knownTransfers(session, transfers, allowReceipt = false) {
     if (trackSnapshot?.session !== session || !transfers.length || transfers.length !== attached.size)
       return false;
     const expected = networkAllows(getNetworkPolicy()) ? 'transferring' : 'network';
     const remaining = new Set(attached);
     return transfers.every(transfer => {
       const job = jobs.get(transfer.jobId);
-      return !transfer.receipt && Number.isFinite(transfer.bytesReceived) && transfer.bytesReceived >= 0 &&
+      const progress = !transfer.receipt && Number.isFinite(transfer.bytesReceived) && transfer.bytesReceived >= 0;
+      return (progress || (allowReceipt && transfer.receipt)) &&
         belongsTo(transfer, session) && compatible(transfer) &&
         remaining.delete(transfer.operationId) && job?.operationId === transfer.operationId &&
         job.trackId === transfer.trackId && job.state === expected;
     });
   }
 
-  async function run(session, snapshot) {
-    const saved = await readJobs(session);
+  async function changedJobs(session, snapshot) {
+    if ((snapshot.length || attached.size) && !knownTransfers(session, snapshot, true)) return null;
+    const { tracks, revision } = trackSnapshot;
+    if (revision !== index.downloadQueueRevision?.()) return null;
+    const changed = await index.readDownloadOperations(session, jobs.size, {
+      parseScheduledTrack: trackParser(tracks, tracks),
+    });
+    if (!changed || !current(session) || revision !== index.downloadQueueRevision?.()) return null;
+    const ids = new Set(changed.map(row => row.jobId));
+    for (const row of changed) if (!jobs.has(row.jobId)) return null;
+    for (const job of jobs.values()) {
+      if (!isWaitingToStart(job) && !ids.has(job.jobId)) return null;
+    }
+    return changed;
+  }
+
+  async function run(session, snapshot, incremental) {
+    const changes = incremental ? await changedJobs(session, snapshot) : null;
     if (!current(session)) return;
-    const known = new Set(saved.map(job => job.jobId));
-    for (const jobId of jobs.keys()) if (!known.has(jobId)) jobs.delete(jobId);
+    const saved = changes ?? await readJobs(session);
+    if (!current(session)) return;
+    if (!changes) {
+      const known = new Set(saved.map(job => job.jobId));
+      for (const jobId of jobs.keys()) if (!known.has(jobId)) jobs.delete(jobId);
+    }
     // Mark existing waits before handling receipts. A fresh ENOSPC in this
     // snapshot must not consume an earlier resume or space-change signal.
     // Keep the hint across offline passes, occupied slots and transient errors
@@ -321,7 +363,7 @@ export function createDownloadScheduler({
           if (!current(session)) return;
           if (ticket && ticket.contentVersion === transfer.contentVersion &&
               ticket.contentLength === transfer.contentLength) {
-            const published = await index.publishVerifiedDownload(session, { ...identity, receipt });
+            const published = await publish(session, job, { ...identity, receipt });
             if (!current(session)) return;
             if (published) {
               await update(session, job, 'ready');
@@ -400,7 +442,7 @@ export function createDownloadScheduler({
     for (const candidate of await orderJobs(session, candidates, now())) {
       if (!current(session) || occupied >= parallelism) break;
       if (candidate.nextAttemptAt > now()) continue;
-      const job = jobs.get(candidate.jobId);
+      let job = jobs.get(candidate.jobId);
       if (!job) continue;
       if (!networkAllows(getNetworkPolicy())) {
         if (job.state !== 'network') await update(session, job, 'network');
@@ -413,6 +455,17 @@ export function createDownloadScheduler({
         return;
       }
       attemptsLeft -= 1;
+      if (changes && isWaitingToStart(job)) {
+        const latest = await index.readDownloadJob(session, job.jobId);
+        if (!current(session)) return;
+        if (!latest || latest.trackId !== job.trackId || latest.state !== job.state ||
+            latest.operationId !== job.operationId || latest.nextAttemptAt !== job.nextAttemptAt ||
+            latest.reason !== job.reason) {
+          reloadQueue = dirty = true;
+          return;
+        }
+        job = register(session, latest);
+      }
       if (await start(session, job) === 'started') occupied += 1;
       if (job.state !== 'space' && job.wait?.state !== 'retry') allBlocked = false;
     }
@@ -435,10 +488,15 @@ export function createDownloadScheduler({
     if (Number.isFinite(due)) timer = setTimeout(() => { void wake(); }, Math.max(0, due - time));
   }
 
-  function wake({ native = false, checkSpace = false, releasedTrackId } = {}) {
+  function wake({ native = false, checkSpace = false, releasedTrackId, batchEnd = false } = {}) {
     if (stopped) return Promise.resolve();
     if (native) nativeChange = true;
-    else dirty = true;
+    else {
+      dirty = true;
+      // Only our own synchronous publication and completed local edits can
+      // reuse a snapshot. Never mask a pending external request to reload.
+      if (!batchEnd && (!publishingTrack || releasedTrackId !== publishingTrack || checkSpace)) reloadQueue = true;
+    }
     spaceChanged ||= checkSpace;
     if (releasedTrackId != null) released.add(String(releasedTrackId));
     if (running) return running;
@@ -449,13 +507,17 @@ export function createDownloadScheduler({
         dirty = false;
         nativeChange = false;
         const session = index.getOfflineSession();
+        const incremental = !reloadQueue && !unavailable && session && trackSnapshot?.session === session &&
+          index.readDownloadOperations && (attached.size > 0 || (batchEnd && jobs.size > 0)) && !spaceChanged;
+        batchEnd = false;
+        reloadQueue = false;
         const startedAt = now();
         try {
           let snapshot;
-          if (checkProgress && session) {
+          if ((checkProgress && session) || incremental) {
             snapshot = await transport.snapshot();
             if (!current(session) || dirty || pendingMutations) continue;
-            if (progressOnly(session, snapshot)) {
+            if (checkProgress && knownTransfers(session, snapshot)) {
               // Leave outstanding retry timers in place while bytes advance.
               onTransferSnapshot(snapshot);
               continue;
@@ -465,7 +527,7 @@ export function createDownloadScheduler({
           activeController = new AbortController();
           if (session) {
             clearOrphans = false;
-            await run(session, snapshot);
+            await run(session, snapshot, incremental);
           } else if (clearOrphans) {
             jobs.clear();
             attached.clear();
@@ -504,6 +566,9 @@ export function createDownloadScheduler({
     const result = mutations.then(async () => {
       await inFlight;
       return action();
+    }).catch(error => {
+      reloadQueue = true;
+      throw error;
     }).finally(() => {
       pendingMutations -= 1;
       dirty = true;
@@ -520,22 +585,45 @@ export function createDownloadScheduler({
       mutationBatches += 1;
       try {
         return await work();
+      } catch (error) {
+        reloadQueue = true;
+        throw error;
       } finally {
         mutationBatches -= 1;
-        if (!mutationBatches && dirty) void wake();
+        if (!mutationBatches && dirty) void wake({ batchEnd: true });
       }
     },
+    enqueueMissing: (session, entries, eligible) => mutate(async () => {
+      if (!current(session)) return false;
+      const fresh = () => current(session) && eligible();
+      const revision = index.downloadQueueRevision?.();
+      const saved = await index.queueMissingDownloads(session, entries, fresh, { includeSchedule: true });
+      if (!saved || !current(session)) return false;
+      // Only account for our own atomic insert into a known queue. A mixed
+      // batch or concurrent change leaves the revision stale for a full read.
+      if (trackSnapshot?.session === session && trackSnapshot.revision === revision &&
+          index.downloadQueueRevision?.() === revision + 1 && saved.every(job => job.state === 'queued')) {
+        trackSnapshot.revision = revision + 1;
+      }
+      for (const job of saved) {
+        if (jobs.has(job.jobId)) continue;
+        if (!job.state) reloadQueue = true;
+        nextBatchAt = 0;
+        register(session, job);
+      }
+      return true;
+    }),
     enqueue: (session, track, reason) => mutate(async () => {
       const id = getTrackId(track);
       if (!current(session) || id === null || reason === 'foreground-favorites') return null;
       const trackId = String(id);
-      const queued = await index.queueDownload(session, trackId, reason, track);
+      const queued = await index.queueDownload(session, trackId, reason, track, { includeSchedule: true });
       if (!queued || !current(session)) return null;
-      const saved = await index.readDownloadJob(session, queued.jobId);
+      const saved = queued.schedule ?? await index.readDownloadJob(session, queued.jobId);
       if (!saved || !current(session)) return null;
       if (saved.state === 'queued' && !jobs.has(saved.jobId)) nextBatchAt = 0;
       const job = register(session, saved);
-      if (typeof track === 'object' && track) job.track = track;
+      if (!queued.schedule && typeof track === 'object' && track) job.track = track;
       if (job.state === 'cancelled' && job.operationId) {
         await transport.discard(job.operationId);
         await index.resetTransfer(session, job.jobId, job.operationId);
@@ -544,9 +632,10 @@ export function createDownloadScheduler({
         job.attempt = 0;
         if (!await update(session, job, 'queued')) return null;
       }
-      return current(session) ? queued : null;
+      return current(session) ? { jobId: queued.jobId } : null;
     }),
     cancel: (session, jobId) => mutate(async () => {
+      reloadQueue = true;
       if (!current(session)) return false;
       const saved = await index.readDownloadJob(session, jobId);
       if (!current(session) || !saved || saved.state === 'ready') return false;
@@ -572,6 +661,9 @@ export function createDownloadScheduler({
     stop() {
       stopped = true;
       trackSnapshot = undefined;
+      jobs.clear();
+      attached.clear();
+      released.clear();
       activeController?.abort();
       clearTimeout(timer);
       subscription?.remove();

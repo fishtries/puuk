@@ -48,6 +48,16 @@ export async function enqueueBackgroundDownload(session, track, reason) {
   return queued ? { status: 'queued', ...queued } : { status: 'rejected' };
 }
 
+// False requests the caller's normal per-track checks and error handling.
+export async function enqueueBackgroundDownloads(session, entries, eligible) {
+  if (!runtime?.restored || !index.isOfflineSessionCurrent(session)) return false;
+  try {
+    return await runtime.scheduler.enqueueMissing(session, entries, eligible);
+  } catch {
+    return false;
+  }
+}
+
 export async function cancelBackgroundDownload(session, jobId) {
   return runtime?.restored ? runtime.scheduler.cancel(session, jobId) : false;
 }

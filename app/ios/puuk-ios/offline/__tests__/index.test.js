@@ -722,9 +722,13 @@ test('one file lookup reads the revision and fences a delayed response across A 
     const next = await captureDesiredVersion(session, track.id);
     expect(await confirmDesiredVersion(session, track.id, next, version)).toBe(true);
     expect(await confirmDesiredVersion(session, track.id, first.expected, b)).toBe(false);
+    expect(await markMissing(session, media, 'recording_mismatch', first.expected)).toBe(false);
     expect(await reader.capture(session, track.id)).toEqual({
       media, expected: { version, revision: first.expected.revision + 2 },
     });
+    const current = await captureDesiredVersion(session, track.id);
+    expect(await markMissing(session, media, 'recording_mismatch', current)).toBe(true);
+    expect(await readMediaKey(session, track.id)).toBeNull();
     closeOfflineSession();
     expect(await reader.capture(session, track.id)).toBeNull();
     expect(prepare).toHaveBeenCalledTimes(1);
@@ -901,6 +905,96 @@ async function runCollectionSync() {
     reconcile.mockRestore();
   }
 }
+
+test('a shared drain reuses one sanitized projection, including duplicate and legacy IDs', async () => {
+  const session = await login('first-save', { ...owner, userId: 'first-save' });
+  const favorites = [
+    { ...track, title: 'Первая 🎧', content_version: version },
+    { track_id: 0, title: 'Ноль' },
+    { ...track, title: 'Последняя "копия"\n' },
+  ];
+  const savedSnapshot = await saveCollection(session, FAVORITES_COLLECTION, {
+    title: 'Favorites', tracks: favorites,
+  }, { captureRetention: true });
+  const wait = jest.spyOn(require('../outbox/runtime'), 'waitForOutboxDrain')
+    .mockResolvedValue({ favorites, savedSnapshot, isCurrent: () => true });
+  const fullRead = jest.spyOn(require('..'), 'readCollection');
+  const normalize = jest.spyOn(require('..'), 'displayTrack');
+  try {
+    await runCollectionSync();
+    expect(fullRead).not.toHaveBeenCalled();
+    expect(normalize).not.toHaveBeenCalled();
+  } finally {
+    normalize.mockRestore();
+    fullRead.mockRestore();
+    wait.mockRestore();
+  }
+  const snapshot = await readCollection(session, FAVORITES_COLLECTION);
+  expect(snapshot.tracks.map(item => item.id)).toEqual([track.id, 0, track.id]);
+  expect(snapshot.tracks.map(item => item.title)).toEqual(favorites.map(item => item.title));
+  const db = await offlineDatabase();
+  const reasons = db.getAllSync(
+    'SELECT track FROM retention_reason WHERE owner=? ORDER BY track_id',
+    ownerKey(session.owner),
+  );
+  expect(reasons.map(row => JSON.parse(row.track))).toEqual(snapshot.tracks.slice(1));
+  expect(JSON.stringify([snapshot, reasons])).not.toMatch(/secret|content_version/);
+});
+
+test.each(['overlay', 'newer', 'replaced', 'damaged'])(
+  'a shared drain reads the authoritative favorites on %s',
+  async scenario => {
+    const userId = 'shared-' + scenario;
+    const session = await login(userId, { ...owner, userId });
+    const other = { id: 'other', title: 'Later' };
+    const favorites = [track];
+    if (scenario === 'damaged')
+      await saveOfflineCollection(session, FAVORITES_COLLECTION, { title: '', tracks: [other] });
+    const savedSnapshot = await saveCollection(session, FAVORITES_COLLECTION, {
+      title: 'Favorites', tracks: favorites,
+    }, { captureRetention: true });
+    if (scenario === 'newer')
+      await saveCollection(session, FAVORITES_COLLECTION, { title: '', tracks: [other] });
+    if (scenario === 'replaced' || scenario === 'damaged') {
+      const db = await offlineDatabase();
+      db.runSync(
+        'UPDATE collection SET tracks=? WHERE owner=? AND kind=?',
+        scenario === 'damaged' ? 'null' : JSON.stringify([other]),
+        ownerKey(session.owner), FAVORITES_COLLECTION.kind,
+      );
+    }
+    const runtime = require('../outbox/runtime');
+    const wait = jest.spyOn(runtime, 'waitForOutboxDrain')
+      .mockResolvedValue({ favorites, savedSnapshot, isCurrent: () => true });
+    const ratings = jest.spyOn(runtime, 'getRatingOverlay').mockResolvedValue(scenario === 'overlay'
+      ? [
+          { trackId: track.id, rating: 'dislike', state: 'pending' },
+          { trackId: other.id, track: other, rating: 'like', state: 'pending' },
+        ]
+      : []);
+    try {
+      await runCollectionSync();
+      expect(await listRetentionReasons(session, other.id)).toEqual([FAVORITES_COLLECTION]);
+      expect(await listRetentionReasons(session, track.id)).toEqual([]);
+    } finally {
+      wait.mockRestore();
+      ratings.mockRestore();
+    }
+  },
+);
+
+test('a cancelled outbox save yields and leaves the previous snapshot unchanged', async () => {
+  const session = await login('cancel-save', { ...owner, userId: 'cancel-save' });
+  await saveCollection(session, FAVORITES_COLLECTION, { title: 'Old', tracks: [track] });
+  const old = await readCollection(session, FAVORITES_COLLECTION);
+  let current = true;
+  const saving = saveCollection(session, FAVORITES_COLLECTION, {
+    title: 'New', tracks: Array(2100).fill(track),
+  }, { captureRetention: true, guard: () => current });
+  setTimeout(() => { current = false; }, 0);
+  await expect(saving).resolves.toBe(false);
+  expect(await readCollection(session, FAVORITES_COLLECTION)).toEqual(old);
+});
 
 test.each([
   [FAVORITES_COLLECTION, 'CAST(tracks AS BLOB)'],
@@ -2580,3 +2674,314 @@ test('resetting a failed native transfer cannot wake its own ENOSPC retry immedi
     stop();
   }
 });
+
+test('repeated enqueue avoids duplicate job writes and returns only display data to the scheduler', async () => {
+  const session = await login('enqueue-dedup', { ...owner, userId: 'enqueue-dedup' });
+  const db = await offlineDatabase();
+  const write = jest.spyOn(db, 'runSync');
+  try {
+    const enqueue = dto => queueDownload(session, dto.id, 'playlist:test', dto, { includeSchedule: true });
+    const first = await enqueue(track);
+    expect(first.schedule).toEqual(await readDownloadJob(session, first.jobId));
+    expect(first.schedule.track).not.toHaveProperty('stream_url');
+    expect(write).toHaveBeenCalledTimes(1);
+    write.mockClear();
+    expect(await enqueue({ ...track, stream_url: 'https://private.test/secret' })).toEqual(first);
+    expect(await queueDownload(session, track.id, 'playlist:extra', track)).toEqual({ jobId: first.jobId });
+    expect(write).not.toHaveBeenCalled();
+    const changed = await enqueue({ ...track, title: 'New title' });
+    expect(changed.jobId).toBe(first.jobId);
+    expect(changed.schedule.track.title).toBe('New title');
+    expect(changed.schedule).toEqual(await readDownloadJob(session, first.jobId));
+    expect(write).toHaveBeenCalledTimes(1);
+  } finally {
+    write.mockRestore();
+  }
+});
+
+test('a clean batch inserts once, skips unchanged jobs and rejects ineligible groups atomically', async () => {
+  const { queueMissingDownloads } = require('..');
+  const session = await login('batch-queue', { ...owner, userId: 'batch-queue' });
+  const db = await offlineDatabase();
+  const entry = id => ({ track: { ...track, id }, reason: 'playlist:test' });
+  const entries = Array.from({ length: 64 }, (_, i) => entry('entry-' + i));
+  const queue = (rows, eligible = () => true) => queueMissingDownloads(session, rows, eligible);
+  const write = jest.spyOn(db, 'runSync');
+  try {
+    expect(await queue([...entries, entry('too-many')])).toBeNull();
+    expect(await queue([entry('dup'), entry('dup')])).toBeNull();
+    expect(await queue([entry('new'), { ...entry('bad'), reason: 'foreground-favorites' }])).toBeNull();
+    let valid = true;
+    const pending = queue(entries, () => valid);
+    valid = false;
+    expect(await pending).toBeNull();
+    expect(write).not.toHaveBeenCalled();
+    valid = true;
+    const jobs = await queue(entries, () => valid);
+    expect(jobs.map(job => job.trackId)).toEqual(entries.map(row => row.track.id));
+    expect(write).toHaveBeenCalledTimes(1);
+    write.mockClear();
+    expect(await queue(entries)).toEqual(jobs);
+    expect(write).not.toHaveBeenCalled();
+    const saved = await readDownloadJob(session, jobs[0].jobId);
+    expect(saved.track).not.toHaveProperty('stream_url');
+    expect(saved.reason).toBe('playlist:test');
+    const next = entry('new');
+    expect(await queue([next, { ...entries[0], track: { id: 'entry-0', title: 'changed' } }])).toBeNull();
+    for (const state of ['failed', 'cancelled', 'ready']) {
+      db.runSync('UPDATE job SET schedule_state=? WHERE id=?', state, jobs[0].jobId);
+      expect(await queue([next, entries[0]])).toBeNull();
+    }
+    db.runSync('INSERT INTO download_exclusion VALUES (?,?,0)', ownerKey(session.owner), 'excluded');
+    expect(await queue([next, entry('excluded')])).toBeNull();
+    db.runSync('UPDATE activation SET activation_id=?', 'other-activation');
+    expect(await queue([next, entry('other')])).toBeNull();
+    expect(await queueDownload(session, 'new', 'playlist:test', next.track)).toBeNull();
+    db.runSync('UPDATE activation SET activation_id=?', session.activationId);
+    expect(await listDownloadJobs(session)).toHaveLength(64);
+
+    db.execSync(`CREATE TEMP TRIGGER block_batch BEFORE INSERT ON job WHEN new.track_id='reject'
+       BEGIN SELECT RAISE(ABORT, 'blocked for test'); END`);
+    await expect(queue([next, entry('reject')])).rejects.toThrow('blocked for test');
+    expect(await listDownloadJobs(session)).toHaveLength(64);
+    expect(await queue([next, entries[1]])).toHaveLength(2);
+    expect(await listDownloadJobs(session)).toHaveLength(65);
+  } finally {
+    write.mockRestore();
+    db.execSync('DROP TRIGGER IF EXISTS block_batch');
+    db.runSync('UPDATE activation SET activation_id=?', session.activationId);
+  }
+});
+
+test('interrupted batches restore only committed jobs and honor exclusions created while waiting', async () => {
+  const { createDownloadScheduler } = require('../downloads/scheduler');
+  const index = require('..');
+  const session = await login('batch-resume', { ...owner, userId: 'batch-resume' });
+  const db = await offlineDatabase();
+  const entries = Array.from({ length: 128 }, (_, i) => ({
+    track: { id: 'batch-' + i }, reason: 'playlist:test',
+  }));
+  const group1 = entries.slice(0, 64);
+  const group2 = entries.slice(64);
+  const dependencies = {
+    index, transport: { snapshot: async () => [] },
+    getNetworkPolicy: () => ({ connected: false }),
+  };
+  const first = createDownloadScheduler(dependencies);
+  await first.batchMutations(async () => {
+    expect(await first.enqueueMissing(session, group1, () => true)).toBe(true);
+    const queued = first.enqueueMissing(session, group2, () => true);
+    first.stop();
+    expect(await queued).toBe(false);
+  });
+  closeOfflineSession();
+  mockReopenDatabase();
+  const restored = await login(session.activationId, session.owner, 2);
+  const second = createDownloadScheduler(dependencies);
+  try {
+    await second.sessionChanged();
+    const committed = await listDownloadJobs(restored);
+    expect(committed).toHaveLength(64);
+    expect(committed.every(job => job.state === 'network')).toBe(true);
+    await second.batchMutations(async () => {
+      expect(await second.enqueueMissing(session, group2, () => true)).toBe(false);
+      const enqueue = second.enqueueMissing(restored, group2, () => true);
+      db.runSync('INSERT INTO download_exclusion VALUES (?,?,0)', ownerKey(restored.owner), 'batch-77');
+      expect(await enqueue).toBe(false);
+      expect(await listDownloadJobs(restored)).toEqual(committed);
+      expect(await second.enqueue(restored, 'batch-77', 'playlist:test')).toBeNull();
+      expect(await second.enqueueMissing(restored, group1, () => true)).toBe(true);
+      expect(await second.enqueueMissing(restored, group2.filter(item => item.track.id !== 'batch-77'),
+        () => true)).toBe(true);
+    });
+    await second.wake();
+    const all = await listDownloadJobs(restored);
+    expect(all).toHaveLength(127);
+    expect(all.map(job => job.trackId)).not.toContain('batch-77');
+    expect(new Set(all.map(job => job.jobId)).size).toBe(127);
+    expect(all.every(job => job.state === 'network')).toBe(true);
+  } finally {
+    second.stop();
+  }
+});
+
+test.each([true, false])('first sync reuses waiting jobs, rechecks priority and handles external changes (online=%s)', async online => {
+  const { createDownloadScheduler } = require('../downloads/scheduler');
+  const session = await login('sync-' + online, { ...owner, userId: 'sync-' + online });
+  const db = await offlineDatabase();
+  const index = require('..');
+  const full = jest.fn(index.listDownloadJobs);
+  const changes = jest.fn(index.readDownloadOperations);
+  const active = new Map();
+  const started = [];
+  let priority;
+  let connected = online;
+  const transport = {
+    snapshot: async () => [...active.values()],
+    start: async request => {
+      expect(active.size).toBeLessThan(2);
+      expect(started).not.toContain(request.trackId);
+      started.push(request.trackId);
+      const ref = { nativeTaskId: started.length, nativeSessionId: 'wifi' };
+      active.set(request.operationId, { ...request, ...ref, bytesReceived: 0 });
+      return ref;
+    },
+    discard: async operationId => { active.delete(operationId); },
+  };
+  const scheduler = createDownloadScheduler({
+    index: { ...index, listDownloadJobs: full, readDownloadOperations: changes },
+    transport,
+    getNetworkPolicy: () => ({ connected, type: 'WIFI' }),
+    orderJobs: async (_, jobs) => jobs.sort((a, b) => Number(b.trackId === priority) - Number(a.trackId === priority)),
+    resolveTicket: async trackId => ({
+      trackId, contentVersion: version, contentLength: 100, delivery: 'direct',
+      downloadBinding: 'if-match', usableUntil: Infinity,
+      session: { ...session.owner, generation: session.generation },
+    }),
+  });
+  const stop = subscribeOfflineIndex(({ type, mediaKey }) => {
+    if (type === 'published') void scheduler.wake({ releasedTrackId: mediaKey.trackId });
+  });
+  const complete = async () => {
+    const [task] = active.values();
+    mockFiles.set(task.stagingUri, 100);
+    task.receipt = { status: 200, bytes: 100, sha256: version, stagingPath: task.stagingPath };
+    await scheduler.wake({ native: true });
+    expect(await readMediaKey(session, task.trackId)).toMatchObject({ contentVersion: version });
+    expect(active.size).toBe(2);
+  };
+  try {
+    await scheduler.sessionChanged();
+    full.mockClear();
+    await scheduler.batchMutations(async () => {
+      const entries = Array.from({ length: 100 }, (_, i) => ({ track: { id: 'id-' + i }, reason: 'playlist:test' }));
+      expect(await scheduler.enqueueMissing(session, entries.slice(0, 64), () => true)).toBe(true);
+      expect(await scheduler.enqueueMissing(session, entries.slice(64), () => true)).toBe(true);
+    });
+    await new Promise(resolve => setImmediate(resolve));
+    expect(full).not.toHaveBeenCalled();
+    expect(await changes.mock.results[0].value).toEqual([]);
+    if (!online) {
+      expect(active.size).toBe(0);
+      connected = true;
+      await scheduler.wake({ checkSpace: true });
+      expect(full).toHaveBeenCalledTimes(1);
+    }
+    expect(started).toEqual(['id-0', 'id-1']);
+    full.mockClear();
+    changes.mockClear();
+    priority = 'id-93';
+    await queueDownload(session, priority, 'playlist:test', { id: priority, title: 'Edited' });
+    await complete();
+    expect(started.at(-1)).toBe(priority);
+    const current = [...active.values()].find(task => task.trackId === priority);
+    expect((await readDownloadJob(session, current.jobId)).track.title).toBe('Edited');
+    await complete();
+    expect(started.at(-1)).toBe('id-2');
+    expect(full).not.toHaveBeenCalled();
+    expect(changes).toHaveBeenCalledTimes(4);
+    for (const { value } of changes.mock.results) expect(await value).toHaveLength(2);
+
+    db.runSync('DELETE FROM job WHERE owner=? AND activation_id=? AND track_id=?',
+      ownerKey(session.owner), session.activationId, 'id-3');
+    await complete();
+    expect(full).toHaveBeenCalledTimes(1);
+    expect(started.at(-1)).toBe('id-4');
+    priority = 'external';
+    await queueDownload(session, priority, 'playlist:external', { id: priority });
+    await complete();
+    expect(full).toHaveBeenCalledTimes(2);
+    expect(started.at(-1)).toBe(priority);
+    // Replace a different, non-selected job. A count-only check would miss
+    // this new high-priority candidate.
+    db.runSync('DELETE FROM job WHERE owner=? AND activation_id=? AND track_id=?',
+      ownerKey(session.owner), session.activationId, 'id-88');
+    priority = 'external-same-count';
+    await queueDownload(session, priority, 'playlist:external', { id: priority });
+    await complete();
+    expect(full).toHaveBeenCalledTimes(3);
+    expect(started.at(-1)).toBe(priority);
+    expect(await listDownloadJobs(session)).toHaveLength(100);
+    expect(await listDownloadJobs(session, { skipReady: true })).toHaveLength(95);
+
+    // A native completion may be durable even if this scheduler never
+    // attached it. The full recovery path must process it exactly once.
+    const orphan = await reserveSized(session, { id: 'id-89' }, 100, 'playlist:test');
+    mockFiles.set(orphan.stagingUri, 100);
+    active.set(orphan.operationId, {
+      ...orphan, ...session.owner, activationId: session.activationId, trackId: 'id-89',
+      contentLength: 100, contentVersion: version, allowCellular: false,
+      receipt: { status: 200, bytes: 100, stagingPath: orphan.stagingPath, sha256: version },
+    });
+    await scheduler.wake({ native: true });
+    expect(full).toHaveBeenCalledTimes(4);
+    expect(await readMediaKey(session, 'id-89')).toMatchObject({ contentVersion: version });
+    expect(active.size).toBe(2);
+    expect(started).not.toContain('id-89');
+    const cancelled = [...active.values()][0];
+    await saveDownloadSchedule(session, {
+      jobId: cancelled.jobId, state: 'cancelled', attempt: 0, nextAttemptAt: 0,
+    });
+    mockFiles.set(cancelled.stagingUri, 100);
+    cancelled.receipt = { status: 200, bytes: 100, stagingPath: cancelled.stagingPath, sha256: version };
+    await scheduler.wake({ native: true });
+    expect(await readMediaKey(session, cancelled.trackId)).toBeNull();
+    expect((await readDownloadJob(session, cancelled.jobId)).state).toBe('cancelled');
+    expect(active.has(cancelled.operationId)).toBe(false);
+    expect(active.size).toBe(2);
+  } finally {
+    stop();
+    scheduler.stop();
+    for (const task of active.values()) await index.resetTransfer(session, task.jobId, task.operationId);
+  }
+});
+
+test.each(['external wake', 'concurrent insert', 'incomplete rows', 'failed edit'])(
+  'local batch keeps the authoritative queue after %s', async situation => {
+    const index = require('..');
+    const { createDownloadScheduler } = require('../downloads/scheduler');
+    const session = await login('batch-check', { ...owner, userId: 'batch-check-' + situation });
+    const full = jest.fn(index.listDownloadJobs);
+    const orderJobs = jest.fn(async (_, jobs) => jobs);
+    const scheduler = createDownloadScheduler({
+      index: {
+        ...index,
+        listDownloadJobs: full,
+        queueMissingDownloads: async (...args) => {
+          const saved = await index.queueMissingDownloads(...args);
+          if (situation === 'external wake') void scheduler.wake();
+          if (situation === 'concurrent insert')
+            await queueDownload(session, 'outside', 'playlist:other', { id: 'outside' });
+          if (situation === 'incomplete rows')
+            return saved.map(({ jobId, trackId }) => ({ jobId, trackId }));
+          return saved;
+        },
+      },
+      transport: { snapshot: async () => [] },
+      getNetworkPolicy: () => ({ connected: false }),
+      orderJobs,
+    });
+    try {
+      await scheduler.sessionChanged();
+      full.mockClear();
+      const work = scheduler.batchMutations(async () => {
+        const entries = ['z', 'a'].map(id => ({ track: { ...track, id }, reason: 'playlist:test' }));
+        expect(await scheduler.enqueueMissing(session, entries, () => true)).toBe(true);
+        if (situation === 'failed edit') throw new Error('interrupted after insert');
+      });
+      if (situation === 'failed edit') await expect(work).rejects.toThrow('interrupted after insert');
+      else await work;
+      await new Promise(resolve => setImmediate(resolve));
+      expect(full).toHaveBeenCalledTimes(1);
+      const ids = situation === 'concurrent insert' ? ['z', 'a', 'outside'] : ['z', 'a'];
+      expect(orderJobs.mock.lastCall[1].map(job => job.trackId)).toEqual(ids);
+      for (const job of orderJobs.mock.lastCall[1]) {
+        expect(job.track).not.toHaveProperty('stream_url');
+        expect(job.state).toBe('network');
+      }
+      expect(await listDownloadJobs(session)).toHaveLength(ids.length);
+    } finally {
+      scheduler.stop();
+    }
+  },
+);

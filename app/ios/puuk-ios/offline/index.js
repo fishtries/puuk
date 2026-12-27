@@ -3,6 +3,7 @@ import {
 } from './budget';
 import { offlineCoverFile } from './artworkFiles';
 import { nextCollectionRevision } from './collectionRevision';
+import { prepareCollection } from './collectionSnapshot';
 import { getTrackId } from '../shared/domain/trackAdapter';
 import { measureTabTraceSync } from '../shared/diagnostics/tabTrace';
 import { getOfflineRootUri, offlineDatabase, offlineFile } from './storage';
@@ -126,8 +127,17 @@ export function readCollection(session, { kind, collectionId }) {
 
 // A refresh only needs the title and revision. Validate the snapshot without
 // copying every track into JS or treating a damaged collection as missing.
-export function readCollectionHeader(session, { kind, collectionId }) {
+export function readCollectionHeader(session, { kind, collectionId }, expected) {
   return withOfflineIndex(session, null, (db, owner) => {
+    if (expected) {
+      // This exact JSON was serialized before the write. A different, missing
+      // or damaged value requires the regular validating read.
+      return db.getFirstAsync(
+        `SELECT title, updated_at AS updatedAt FROM collection
+         WHERE owner=? AND kind=? AND id=? AND updated_at=? AND tracks=?`,
+        owner, kind, String(collectionId), expected.updatedAt, expected.snapshot,
+      );
+    }
     const row = db.getFirstSync(
       `SELECT title, updated_at, CASE WHEN ${collectionText} AND json_valid(tracks)
          THEN json_type(tracks)='array' ELSE 0 END AS valid
@@ -141,23 +151,30 @@ export function readCollectionHeader(session, { kind, collectionId }) {
 
 export function saveCollection(
   session,
-  { kind, collectionId },
+  key,
   { title, tracks },
+  { captureRetention = false, guard = () => true } = {},
 ) {
-  return withOfflineIndex(session, false, (db, owner) => {
-    const snapshot = tracks.map(displayTrack);
-    if (snapshot.some((track) => track === null)) return false;
-    db.withTransactionSync(() => db.runSync(
-      'INSERT OR REPLACE INTO collection VALUES (?, ?, ?, ?, ?, ?)',
-      owner,
-      kind,
-      String(collectionId),
-      title,
-      JSON.stringify(snapshot),
-      nextCollectionRevision(db, owner, kind, String(collectionId)),
-    ));
+  return withOfflineIndex(session, false, async (db, owner) => {
+    const { kind, collectionId } = key;
+    const current = () => isOfflineSessionCurrent(session) && guard();
+    if (!current()) return false;
+    const prepared = await prepareCollection(tracks, tracks, {
+      normalize: displayTrack,
+      current,
+    });
+    if (!prepared || !current()) return false;
+    let updatedAt;
+    db.withTransactionSync(() => {
+      updatedAt = nextCollectionRevision(db, owner, kind, String(collectionId));
+      db.runSync(
+        'INSERT OR REPLACE INTO collection VALUES (?, ?, ?, ?, ?, ?)',
+        owner, kind, String(collectionId), title, prepared.snapshot, updatedAt,
+      );
+    });
     notifyOfflineIndex({ type: 'collection', session, kind, collectionId });
-    return true;
+    // Only the drain serving this refresh holds the pre-serialized reasons.
+    return captureRetention ? { session, key, tracks, updatedAt, ...prepared } : true;
   });
 }
 
@@ -326,8 +343,15 @@ export function createReadyVersionReader() {
   return { capture, close };
 }
 
-function removeMissing(db, session, row) {
+function removeMissing(db, session, row, expected) {
+  let removed = false;
   db.withTransactionSync(() => {
+    // A delayed recording review must not remove a replacement with the same SHA.
+    if (expected) {
+      const current = readDesiredVersion(db, row.owner, row.track_id);
+      if (current?.version !== row.version || current.version !== expected.version ||
+          current.revision !== expected.revision) return;
+    }
     db.runSync('CREATE TABLE IF NOT EXISTS media_cleanup (path TEXT PRIMARY KEY, owner TEXT NOT NULL)');
     db.runSync('INSERT OR IGNORE INTO media_cleanup VALUES (?,?)', row.path, row.owner);
     db.runSync('DELETE FROM media WHERE path=?', row.path);
@@ -339,26 +363,29 @@ function removeMissing(db, session, row) {
       row.track_id,
       row.version,
     );
+    removed = true;
   });
+  if (!removed) return false;
   notifyTrackChange({
     type: 'missing',
     session,
     mediaKey: mediaKey(session, row.track_id, row.version),
   });
   void retryMediaCleanupFiles(session).catch(() => {});
+  return true;
 }
 
 function matchesFile(file, bytes) {
   return file.exists && file.size === bytes;
 }
 
-export function markMissing(session, key, _reason) {
+export function markMissing(session, key, _reason, expected) {
   if (!keyMatches(session, key)) return Promise.resolve(false);
   return withOfflineIndex(session, false, (db, owner) => {
     const row = findMedia(db, owner, String(key.trackId), key.contentVersion);
     if (!row) return false;
-    removeMissing(db, session, row);
-    return true;
+    if (expected) versionRevisions.ensure(db);
+    return removeMissing(db, session, row, expected);
   });
 }
 
@@ -445,7 +472,10 @@ export async function readPlayableIds(session, trackIds, files, { queue = false 
 }
 
 function rememberFile(files, row) {
-  files?.rows.set(row.track_id, { track_id: row.track_id, path: row.path, bytes: row.bytes });
+  if (!files) return;
+  const entry = { track_id: row.track_id, path: row.path, bytes: row.bytes };
+  if (files.includeVersion) entry.version = row.version;
+  files.rows.set(row.track_id, entry);
 }
 
 const queueTime = () => globalThis.performance?.now?.() ?? Date.now();
@@ -653,7 +683,78 @@ const findJob = (db, session, owner, jobId) =>
     session.activationId,
   );
 
-export function queueDownload(session, trackId, reason, track) {
+const downloadTrackJson = track =>
+  track && typeof track === 'object' ? JSON.stringify(displayTrack(track)) : null;
+
+// The same defaults and sanitized display data as a freshly inserted job.
+function initialDownloadSchedule(jobId, trackId, reason, json) {
+  return {
+    jobId, trackId, reason, track: json ? JSON.parse(json) : null,
+    state: 'queued', attempt: 0, nextAttemptAt: 0, operationId: null, handledOperation: null,
+  };
+}
+// A new background job can replace a removed row without changing the count.
+// Only an insertion or requeue invalidates the scheduler's membership snapshot.
+let queueRevision = 0;
+export const downloadQueueRevision = () => queueRevision;
+
+// Collection reconciliation can prove that a short run of files is missing.
+// Only unchanged queued rows and new jobs qualify. An ambiguous or mixed
+// batch falls back to the existing per-track path, including cancellation,
+// version changes and reactivation of completed jobs.
+export function queueMissingDownloads(session, entries, eligible, { includeSchedule = false } = {}) {
+  if (!Array.isArray(entries) || entries.length < 2 || entries.length > 64 ||
+      typeof eligible !== 'function') return Promise.resolve(null);
+  return withOfflineIndex(session, null, (db, owner) => {
+    const ids = [];
+    for (const { track, reason } of entries) {
+      const id = getTrackId(track);
+      if (id == null || typeof reason !== 'string' || reason === 'foreground-favorites') return null;
+      ids.push(String(id));
+    }
+    if (new Set(ids).size !== ids.length) return null;
+    const args = ids.map(() => '?').join(',');
+    const active = db.getFirstSync('SELECT owner, activation_id FROM activation WHERE singleton=1');
+    if (active?.owner !== owner || active.activation_id !== session.activationId ||
+        db.getFirstSync(`SELECT 1 FROM download_exclusion WHERE owner=? AND track_id IN (${args}) LIMIT 1`,
+          owner, ...ids)) return null;
+    const existing = new Map(db.getAllSync(
+      `SELECT id, track_id, track, state, schedule_state, operation_id FROM job
+       WHERE owner=? AND activation_id=? AND transport='background' AND track_id IN (${args})`,
+      owner, session.activationId, ...ids,
+    ).map(row => [row.track_id, row]));
+    const pending = [];
+    const jobs = [];
+    for (let i = 0; i < ids.length; i++) {
+      const trackId = ids[i];
+      const { track, reason } = entries[i];
+      const json = downloadTrackJson(track);
+      const row = existing.get(trackId);
+      if (row && (row.state !== 'queued' || row.operation_id != null ||
+          !['queued', 'network', 'space', 'retry'].includes(row.schedule_state) ||
+          (json !== null && json !== row.track))) return null;
+      const jobId = row?.id ?? createOfflineId();
+      if (!row) pending.push([jobId, owner, session.activationId, trackId, reason, json]);
+      jobs.push(includeSchedule && !row
+        ? initialDownloadSchedule(jobId, trackId, reason, json)
+        : { jobId, trackId });
+    }
+    // The scheduler may have waited for other mutations. Revalidate after
+    // that await, with no further yield before the single atomic statement.
+    if (!isOfflineSessionCurrent(session) || !eligible()) return null;
+    if (pending.length) {
+      db.runSync(
+        `INSERT INTO job (id, owner, activation_id, track_id, reason, transport, track)
+         VALUES ${pending.map(() => "(?,?,?,?,?,'background',?)").join(',')}`,
+        ...pending.flat(),
+      );
+      queueRevision++;
+    }
+    return jobs;
+  });
+}
+
+export function queueDownload(session, trackId, reason, track, { includeSchedule = false } = {}) {
   return withOfflineIndex(session, null, (db, owner) => {
     const id = String(trackId);
     const transport =
@@ -661,38 +762,53 @@ export function queueDownload(session, trackId, reason, track) {
     if (transport === 'foreground') {
       const restored = db.runSync('DELETE FROM download_exclusion WHERE owner=? AND track_id=?', owner, id).changes;
       if (restored) notifyTrackChange({ type: 'download-restored', session, trackId: id });
-    } else if (exclusion(db, owner, id)) return null;
-    db.runSync(
-      `INSERT OR IGNORE INTO job (id, owner, activation_id, track_id, reason, transport)
-      VALUES (?, ?, ?, ?, ?, ?)`,
-      createOfflineId(),
-      owner,
-      session.activationId,
-      id,
-      typeof reason === 'string' ? reason : JSON.stringify(reason ?? null),
-      transport,
-    );
-    db.runSync(
-      `UPDATE job SET state='queued', schedule_state='queued', operation_id=NULL, staging_path=NULL, final_path=NULL, verified=NULL
-       WHERE owner=? AND activation_id=? AND track_id=? AND transport=? AND state='ready'
-       AND (EXISTS (SELECT 1 FROM track_version v WHERE v.owner=job.owner AND v.track_id=job.track_id AND v.desired_version<>job.version)
-       OR NOT EXISTS (SELECT 1 FROM media m WHERE m.owner=job.owner AND m.track_id=job.track_id AND m.version=job.version))`,
+    } else if (!db.getFirstSync(
+      `SELECT 1 FROM activation WHERE singleton=1 AND owner=? AND activation_id=?
+       AND NOT EXISTS (SELECT 1 FROM download_exclusion WHERE owner=? AND track_id=?)`,
+      owner, session.activationId, owner, id,
+    )) return null;
+    const lookup = () => db.getFirstSync(
+      `SELECT id, state, operation_id, track_id, track, schedule_state, attempt, next_attempt_at,
+              handled_operation, reason FROM job
+       WHERE owner=? AND activation_id=? AND track_id=? AND transport=?`,
       owner, session.activationId, id, transport,
     );
-    if (track && typeof track === 'object') {
-      db.runSync(
-        "UPDATE job SET track=? WHERE owner=? AND activation_id=? AND track_id=? AND transport=? AND state='queued'",
-        JSON.stringify(displayTrack(track)), owner, session.activationId, id, transport,
+    const json = downloadTrackJson(track);
+    let job = lookup();
+    if (!job) {
+      const jobId = createOfflineId();
+      const source = typeof reason === 'string' ? reason : JSON.stringify(reason ?? null);
+      const inserted = db.runSync(
+        `INSERT OR IGNORE INTO job (id, owner, activation_id, track_id, reason, transport, track)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        jobId, owner, session.activationId, id, source, transport, json,
       );
+      if (inserted.changes) {
+        if (transport === 'background') queueRevision++;
+        if (!includeSchedule) return { jobId };
+        return { jobId, schedule: initialDownloadSchedule(jobId, id, source, json) };
+      }
+      job = lookup();
+      if (!job) return null;
     }
-    const job = db.getFirstSync(
-      'SELECT id FROM job WHERE owner=? AND activation_id=? AND track_id=? AND transport=?',
-      owner,
-      session.activationId,
-      id,
-      transport,
-    );
-    return { jobId: job.id };
+    if (job.state === 'ready') {
+      const changed = db.runSync(
+        `UPDATE job SET state='queued', schedule_state='queued', operation_id=NULL, staging_path=NULL, final_path=NULL, verified=NULL
+         WHERE id=? AND state='ready'
+         AND (EXISTS (SELECT 1 FROM track_version v WHERE v.owner=job.owner AND v.track_id=job.track_id AND v.desired_version<>job.version)
+         OR NOT EXISTS (SELECT 1 FROM media m WHERE m.owner=job.owner AND m.track_id=job.track_id AND m.version=job.version))`,
+        job.id,
+      );
+      if (changed.changes) {
+        if (transport === 'background') queueRevision++;
+        job = lookup();
+      }
+    }
+    if (json !== null && job.state === 'queued' && job.track !== json) {
+      db.runSync("UPDATE job SET track=? WHERE id=? AND state='queued'", json, job.id);
+      job.track = json;
+    }
+    return includeSchedule ? { jobId: job.id, schedule: downloadJob(job) } : { jobId: job.id };
   });
 }
 
@@ -1012,12 +1128,12 @@ export async function readDownloadStates(session, ids) {
   return states;
 }
 
-function downloadJob(row, parseTrack = JSON.parse) {
+function downloadJob(row, parseTrack) {
   return {
     jobId: row.id,
     operationId: row.operation_id,
     trackId: row.track_id,
-    track: row.track ? parseTrack(row.track) : null,
+    track: row.track ? (parseTrack ? parseTrack(row.track, row.id) : JSON.parse(row.track)) : null,
     state: row.schedule_state,
     attempt: row.attempt,
     nextAttemptAt: row.next_attempt_at,
@@ -1058,6 +1174,29 @@ export function listDownloadJobs(session, { parseScheduledTrack, skipReady = fal
       owner, session.activationId,
     ).map(row => downloadJob(row, parseScheduledTrack)),
   ));
+}
+
+// An attached task advanced in the same scheduler. Check membership and
+// reload all exceptional states. Ordinary queued rows stay in memory and the
+// next candidate is read again by ID immediately before admission.
+export function readDownloadOperations(
+  session,
+  expectedCount,
+  { parseScheduledTrack } = {},
+) {
+  return withOfflineIndex(session, null, (db, owner) => {
+    const scope = `owner=? AND activation_id=? AND transport='background' AND schedule_state<>'ready'`;
+    const { count } = db.getFirstSync(
+      `SELECT count(*) AS count FROM job WHERE ${scope}`, owner, session.activationId,
+    );
+    if (count !== expectedCount) return null;
+    return db.getAllSync(
+      `SELECT id, operation_id, track_id, track, schedule_state, attempt, next_attempt_at,
+              handled_operation, reason FROM job WHERE ${scope}
+       AND (state<>'queued' OR schedule_state NOT IN ('queued','network') OR operation_id IS NOT NULL)`,
+      owner, session.activationId,
+    ).map(row => downloadJob(row, parseScheduledTrack));
+  });
 }
 
 export function saveDownloadSchedule(
