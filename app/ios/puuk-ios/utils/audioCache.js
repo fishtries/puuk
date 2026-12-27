@@ -6,6 +6,7 @@ import { getOfflineSession } from '../offline/session';
 import { reserveCacheTransfer, setBudgetCache } from '../offline/budget';
 import { acquirePlayable } from '../offline';
 import { authFetch, addSessionListener } from '../shared/api/api';
+import { getTrackId } from '../shared/domain/trackAdapter';
 import { migrateDocumentCache } from '../shared/storage/cacheDirectory';
 import { mediaSession, hasOfflineSession, isMediaSessionCurrent, validateMediaUrl,
   boundedMediaOperation, monotonicNow, MediaDeliveryError } from '../shared/api/media';
@@ -134,7 +135,7 @@ export class AudioCache {
     this.inactivityTimeoutMs = Math.min(options.inactivityTimeoutMs || INACTIVITY_TIMEOUT_MS, INACTIVITY_TIMEOUT_MS);
     this.totalTimeoutMs = Math.min(options.totalTimeoutMs || TOTAL_TIMEOUT_MS, TOTAL_TIMEOUT_MS);
     this.safetyMarginBytes = options.safetyMarginBytes ?? SAFETY_MARGIN_BYTES;
-    this.protectedTrackIds = new Set();
+    this.setProtectedQueue(null);
     this.generation = 0;
     this.foreground = true;
     this.online = true;
@@ -157,7 +158,26 @@ export class AudioCache {
   setForeground(active) { this.foreground = active; this.revoke(); }
   setOnline(online) { if (online && !this.online) this.validated.clear(); this.online = online; }
   setActiveTrackId(id) { this.activeTrackId = id; }
-  setProtectedTrackIds(ids) { this.protectedTrackIds = new Set((ids || []).map(String)); }
+  // The player publishes immutable queue snapshots. Only eviction needs to
+  // enumerate them. Advancing through a long queue usually needs no index.
+  setProtectedQueue(current, upcoming = []) {
+    this._protectedCurrent = getTrackId(current);
+    this._protectedQueue = upcoming;
+    this._protectedIds = null;
+  }
+  _isProtected(id) {
+    if (this._protectedCurrent !== null && String(this._protectedCurrent) === id) return true;
+    if (!this._protectedIds) {
+      const ids = new Set();
+      for (const track of this._protectedQueue) {
+        const trackId = getTrackId(track);
+        if (trackId !== null) ids.add(String(trackId));
+      }
+      this._protectedIds = ids;
+      this._protectedQueue = null;
+    }
+    return this._protectedIds.has(id);
+  }
   async init() {
     if (this.isInitialized && this.cacheDir.exists) {
       if (!this.tempDir.exists) this.tempDir.create({ intermediates: true, idempotent: true });
@@ -168,13 +188,17 @@ export class AudioCache {
     this._initPromise = this._runInit();
     try { return await this._initPromise; } finally { this._initPromise = null; }
   }
+  isCacheUri(uri) {
+    return typeof uri === 'string' &&
+      uri.slice(0, uri.lastIndexOf('/')) === this.cacheDir.uri.replace(/\/$/, '');
+  }
   _validEntry(e, key) {
     if (!e || e.verification !== 'bound-transfer-v1' || e.complete !== true || !uuidPattern.test(e.trackId) ||
       !hashPattern.test(e.contentVersion) || typeof e.userId !== 'string' || !e.userId ||
       e.size !== e.expectedLength || !Number.isSafeInteger(e.size) || e.size <= 0 || e.size > DEFAULT_MAX_SIZE_BYTES ||
       key !== keyOf(e, e.trackId, e.contentVersion) || typeof e.uri !== 'string' ||
       !objectName.test(e.uri.slice(e.uri.lastIndexOf('/') + 1)) ||
-      e.uri.slice(0, e.uri.lastIndexOf('/')) !== this.cacheDir.uri.replace(/\/$/, '') ||
+      !this.isCacheUri(e.uri) ||
       Object.keys(e).some(k => /source|headers|url|token/i.test(k))) return false;
     try { return new URL(e.origin).origin === e.origin && new File(e.uri).exists && new File(e.uri).size === e.size; } catch { return false; }
   }
@@ -258,13 +282,16 @@ export class AudioCache {
         version = dto.content_version ?? null;
         until = this.now() + 30000;
       }
-      this.validated.set(key, { version, until });
-      while (this.validated.size > 200) this.validated.delete(this.validated.keys().next().value);
+      this._rememberVersion(s, id, version, until);
       for (const [k, e] of Object.entries(this.manifest)) if (e.origin === s.origin && e.userId === s.userId && e.trackId === id && e.trackId !== this.activeTrackId && !this.pinned.has(e.uri) && e.contentVersion !== version) {
         safeDelete(new File(e.uri)); delete this.manifest[k];
       }
       return this.getCachedUri(id);
     } catch { /* no metadata proof => online cache remains inaccessible */ }
+  }
+  _rememberVersion(session, id, version, until) {
+    this.validated.set(`${session.origin}|${session.userId}|${id}`, { version, until });
+    while (this.validated.size > 200) this.validated.delete(this.validated.keys().next().value);
   }
   getCachedUri(track, expectedVersion = track?.content_version) {
     if (!this.isInitialized || !this.sessionValid()) return null;
@@ -284,7 +311,7 @@ export class AudioCache {
     entry.lastAccessed = Date.now();
     return entry.uri;
   }
-  isCached(id) { return !!this.getCachedUri(id); }
+  isCached(id, expectedVersion) { return !!this.getCachedUri(id, expectedVersion); }
   getDownloadState(id) { const r = this.ongoingDownloads.get(String(id)); return r ? { status: r.cancelled ? 'cancelled' : 'downloading', promise: r.promise } : null; }
   isDownloading(id) { return this.getDownloadState(id)?.status === 'downloading'; }
   getOngoingPromise(id) { return this.ongoingDownloads.get(String(id))?.promise || null; }
@@ -325,6 +352,16 @@ export class AudioCache {
             JSON.stringify(d.session) !== JSON.stringify(s) || this.now() >= d.reuseUntil ||
             d.downloadBinding !== (d.delivery === 'cdn' ? 'immutable-path' : 'if-match')) throw new MediaDeliveryError('stream_only');
           validateMediaUrl(d.uri, { origin: s.origin, trackId: id, delivery: d.delivery, contentVersion: d.contentVersion });
+          // A fresh ticket can validate an earlier preload after its in-memory
+          // proof expires or the track returns to the playback window.
+          const key = keyOf(s, id, d.contentVersion);
+          const entryOnDisk = this.manifest[key];
+          const until = Math.min(d.reuseUntil, d.usableUntil ?? d.reuseUntil);
+          if (entryOnDisk?.size === d.contentLength && this.now() < until && this._validEntry(entryOnDisk, key)) {
+            this._rememberVersion(s, id, d.contentVersion, until);
+            entryOnDisk.lastAccessed = Date.now();
+            return entryOnDisk.uri;
+          }
           if (this.useOfflineBudget) {
             const session = getOfflineSession();
             const durable = await acquirePlayable(session, id, d.contentVersion);
@@ -346,7 +383,7 @@ export class AudioCache {
             let total = Object.values(this.manifest).reduce((n, e) => n + e.size, 0) + this.reservedBytes + d.contentLength;
             if (total > this.maxSizeBytes) {
               for (const [key, e] of Object.entries(this.manifest).sort((a, b) => a[1].lastAccessed - b[1].lastAccessed)) {
-                if (this.pinned.has(e.uri) || e.trackId === this.activeTrackId || this.protectedTrackIds.has(e.trackId)) continue;
+                if (this.pinned.has(e.uri) || e.trackId === this.activeTrackId || this._isProtected(e.trackId)) continue;
                 safeDelete(new File(e.uri));
                 delete this.manifest[key];
                 total -= e.size;
@@ -390,8 +427,7 @@ export class AudioCache {
             verification: 'bound-transfer-v1', complete: true, lastAccessed: Date.now() };
           await this._publish(keyOf(s, id, d.contentVersion), entry, () => { check(); if (this.now() >= admissionDeadline) throw new MediaDeliveryError('timeout'); });
           check();
-          this.validated.set(`${s.origin}|${s.userId}|${id}`, { version: d.contentVersion, until: this.now() + 30000 });
-          while (this.validated.size > 200) this.validated.delete(this.validated.keys().next().value);
+          this._rememberVersion(s, id, d.contentVersion, this.now() + 30000);
           return final.uri;
         } catch (error) {
           safeDelete(temp); safeDelete(final);
@@ -417,7 +453,7 @@ export class AudioCache {
       const evict = [];
       if (total > this.maxSizeBytes) {
         for (const [k, e] of Object.entries(next).sort((a, b) => a[1].lastAccessed - b[1].lastAccessed)) {
-          if (k === key || this.pinned.has(e.uri) || e.trackId === this.activeTrackId || this.protectedTrackIds.has(e.trackId)) continue;
+          if (k === key || this.pinned.has(e.uri) || e.trackId === this.activeTrackId || this._isProtected(e.trackId)) continue;
           delete next[k];
           total -= e.size;
           evict.push(e.uri);
@@ -509,6 +545,16 @@ export class AudioCache {
     }
     return sizes;
   }
+  canEvictForBudget() {
+    // Index snapshots count toward storage even when there is no audio to
+    // reclaim. Do not skip the first initialization of a restored cache.
+    if (!this.isInitialized) return true;
+    for (const key in this.manifest) {
+      const entry = this.manifest[key];
+      if (!this.pinned.has(entry.uri) && this.activeTrackId !== entry.trackId) return true;
+    }
+    return false;
+  }
   async evictForBudget(fits, { clear = false } = {}) {
     await this._evict(fits, { ignoreProtectedTracks: clear });
   }
@@ -523,7 +569,7 @@ export class AudioCache {
         if (owner && (entry.origin !== owner.origin || entry.userId !== owner.userId)) continue;
         if (fits(freedBytes)) break;
         if (this.pinned.has(entry.uri) || this.activeTrackId === entry.trackId ||
-            (!ignoreProtectedTracks && this.protectedTrackIds.has(entry.trackId))) {
+            (!ignoreProtectedTracks && this._isProtected(entry.trackId))) {
           skippedFiles++;
           continue;
         }
@@ -563,6 +609,7 @@ export class AudioCache {
 const defaultAudioCache = new AudioCache({ useOfflineBudget: true });
 setBudgetCache({
   files: () => defaultAudioCache.budgetFiles(),
+  canEvict: () => defaultAudioCache.canEvictForBudget(),
   evict: fits => defaultAudioCache.evictForBudget(fits, { clear: true }),
 });
 if (typeof addSessionListener === 'function') addSessionListener(() => defaultAudioCache.revoke());

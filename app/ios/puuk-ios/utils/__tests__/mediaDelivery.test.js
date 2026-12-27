@@ -251,6 +251,52 @@ describe('coordinator preserves the installed CDN source',()=>{
   expect(p.seekForAttempt).toHaveBeenCalledWith(originalAttempt, 40, null);
   expect(c.current.positionSeconds).toBe(40);
  });
+ test.each([false, true])('a background selection plays and resumes only eligible cache work, local=%s', async local => {
+   const { PreloadScheduler } = require('../preloadScheduler');
+   c.destroy();
+   const cache = {
+     foreground: false,
+     setForeground: jest.fn(active => { cache.foreground = active; }),
+     getCachedUri: id => local && id === ID ? 'file:///cached.audio' : null,
+     isCached: id => Boolean(cache.getCachedUri(id)),
+     getOrFetch: jest.fn(async id => 'file:///fixture/' + id),
+     cancel: jest.fn(),
+   };
+   const scheduler = new PreloadScheduler({
+     cache, resolveMedia: (track, options) => resolver.resolve(track, options),
+     getNetworkPolicy: () => ({ maxConcurrent: 1, lookahead: 1, isConnected: true }),
+   });
+   c = new PlaybackCoordinator({ cache, scheduler, mediaDelivery: resolver });
+   try {
+     await start();
+     c.updateQueue({ id: ID }, [{ id: B }]);
+     await jest.advanceTimersByTimeAsync(1100);
+     position = 13;
+     emit('progress');
+     await jest.advanceTimersByTimeAsync(5100);
+     position = 18;
+     emit('progress');
+     const original = attempt;
+     expect(c.current.source).toBe(local ? 'local' : 'remote');
+     expect(fetcher.mock.calls.map(([, options]) => options.body.track_id)).toEqual(local ? [] : [ID]);
+     expect(cache.getOrFetch).not.toHaveBeenCalled();
+     expect(logicalStarts).toBe(1);
+     c.foreground();
+     c.foreground();
+     await flush();
+     expect(cache.setForeground).toHaveBeenCalledTimes(1);
+     expect(cache.getOrFetch.mock.calls.map(([id]) => id)).toEqual([B]);
+     await jest.advanceTimersByTimeAsync(5000);
+     expect(cache.getOrFetch.mock.calls.map(([id]) => id)).toEqual(local ? [B] : [B, ID]);
+     expect(p.replaceWithAttempt).toHaveBeenCalledTimes(1);
+     expect(p.playForAttempt).toHaveBeenCalledTimes(1);
+     expect(p.seekForAttempt).not.toHaveBeenCalled();
+     expect(attempt).toBe(original);
+     expect(c.current.positionSeconds).toBe(18);
+   } finally {
+     scheduler.destroy();
+   }
+ });
 });
 test('a monotonic reset during request cannot extend or publish the capability',async()=>{
  const gate=deferred();fetcher.mockImplementation(()=>gate.promise);const p=resolver.resolve(ID);p.catch(()=>{});await ticks();now=0;gate.resolve(response(ticket()));await expect(p).rejects.toThrow();expect(resolver.cache.size).toBe(0);

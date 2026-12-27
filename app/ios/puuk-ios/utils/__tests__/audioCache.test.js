@@ -456,9 +456,43 @@ describe('bound transfer admission and crash recovery', () => {
     expect(cache.getCachedUri(ID2)).toBeNull();
   });
 
+  test('an index alone or an active file cannot free space, but an idle audio file can', async () => {
+    const uri = await cache.getOrFetch(ID, descriptor());
+    cache.setActiveTrackId(ID);
+    expect(cache.canEvictForBudget()).toBe(false);
+    cache.setActiveTrackId(null);
+    expect(cache.canEvictForBudget()).toBe(true);
+    await cache.evictForBudget(() => false);
+    expect(new MockFile(uri).exists).toBe(false);
+    expect(cache.budgetFiles().size).toBeGreaterThan(0);
+    expect(cache.canEvictForBudget()).toBe(false);
+  });
+
   test('protected cache prevents over-budget admission', async () => {
-    cache.maxSizeBytes=5000; cache.setProtectedTrackIds([ID]); await cache.getOrFetch(ID,descriptor());
+    cache.maxSizeBytes=5000; cache.setProtectedQueue({ id: ID }); await cache.getOrFetch(ID,descriptor());
     await expect(cache.getOrFetch(ID2,descriptor(ID2))).rejects.toThrow(); expect(await cache.getSize()).toBe(5000);
+  });
+  test('indexes the latest queue only on eviction, preserving repeated and legacy IDs until the last occurrence', async () => {
+    const uri = await cache.getOrFetch(ID, descriptor());
+    const read = jest.fn(() => ID);
+    const tail = { get track_id() { return read(); } };
+    const queue = Array.from({ length: 5000 }, (_, id) => ({ id }));
+    queue.push({ id: ID }, tail);
+    for (let i = 0; i < 200; i++) cache.setProtectedQueue(queue[i], queue.slice(i + 1));
+    expect(read).not.toHaveBeenCalled();
+    await cache.evictForBudget(() => false);
+    expect(read).toHaveBeenCalled();
+    expect(new MockFile(uri).exists).toBe(true);
+    read.mockClear();
+    await cache.evictForBudget(() => false);
+    expect(read).not.toHaveBeenCalled();
+    cache.setProtectedQueue({ id: 0 }, [tail]);
+    expect(cache._isProtected('0')).toBe(true);
+    await cache.evictForBudget(() => false);
+    expect(new MockFile(uri).exists).toBe(true);
+    cache.setProtectedQueue({ id: ID2 });
+    await cache.evictForBudget(() => false);
+    expect(new MockFile(uri).exists).toBe(false);
   });
   test('offline cache requires same server/account and an unexpired local session', async () => {
     await cache.getOrFetch(ID,descriptor()); cache.setOnline(false); expect(cache.getCachedUri(ID)).toBeTruthy();
@@ -476,6 +510,60 @@ describe('bound transfer admission and crash recovery', () => {
     await cache.prepareTrack({ id: ID });
     expect(metadata).toHaveBeenCalledTimes(1);
     expect(cache.getCachedUri(ID)).toBe(uri);
+  });
+  test('a fresh ticket reuses the existing verified file after foreground restoration', async () => {
+    jest.useFakeTimers();
+    const uri = await cache.getOrFetch(ID, descriptor());
+    expect(cache.isCacheUri(uri)).toBe(true);
+    expect(cache.isCacheUri('file:///offline/track.mp3')).toBe(false);
+    cache.setForeground(false);
+    cache.setForeground(true);
+    expect(cache.getCachedUri(ID)).toBeNull();
+    await expect(cache.getOrFetch(ID, descriptor(ID, { usableUntil: 1200 }))).resolves.toBe(uri);
+    expect(cache.getCachedUri(ID)).toBe(uri);
+    expect(mockActiveDownloadTasks).toHaveLength(1);
+    jest.advanceTimersByTime(1200);
+    expect(cache.getCachedUri(ID)).toBeNull();
+    const newer = await cache.getOrFetch(ID, descriptor(ID, { contentVersion: 'b'.repeat(64) }));
+    expect(newer).not.toBe(uri);
+    expect(mockActiveDownloadTasks).toHaveLength(2);
+  });
+
+  test('a previously verified preload cannot reuse missing bytes', async () => {
+    const uri = await cache.getOrFetch(ID, descriptor());
+    cache.revoke();
+    new MockFile(uri).delete();
+    await expect(cache.getOrFetch(ID, descriptor())).resolves.not.toBe(uri);
+    expect(mockActiveDownloadTasks).toHaveLength(2);
+  });
+
+  test('READY in the current window cannot hide eviction or a content version change', async () => {
+    const { PreloadScheduler } = require('../preloadScheduler');
+    const scheduler = new PreloadScheduler({
+      cache,
+      getNetworkPolicy: () => ({ isConnected: true, maxConcurrent: 1, lookahead: 1 }),
+      resolveMedia: async track => descriptor(ID, { contentVersion: track.content_version }),
+    });
+    const queue = version => {
+      scheduler.syncQueue(null, [{ id: ID, content_version: version }]);
+      return scheduler.activeTasks.get(ID).promise;
+    };
+    try {
+      const first = await queue(HASH);
+      expect(scheduler.getStatus(ID)).toBe('ready');
+      await cache.invalidate(ID, first);
+      expect(scheduler.getStatus(ID)).toBe('idle');
+      const second = await queue(HASH);
+      expect(second).not.toBe(first);
+      const newVersion = 'd'.repeat(64);
+      const third = await queue(newVersion);
+      expect(third).not.toBe(second);
+      expect(cache.getCachedUri(ID, HASH)).toBeNull();
+      expect(cache.getCachedUri(ID, newVersion)).toBe(third);
+      expect(mockActiveDownloadTasks).toHaveLength(3);
+    } finally {
+      scheduler.destroy();
+    }
   });
   test.each([
     ['matching', {}, true],

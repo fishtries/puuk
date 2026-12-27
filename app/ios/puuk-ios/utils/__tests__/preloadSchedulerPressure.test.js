@@ -581,6 +581,205 @@ describe('PreloadScheduler playback pressure contract', () => {
   });
 
   describe('cacheCurrent', () => {
+    test('repeat cannot duplicate or accelerate the selected track when it is also next', async () => {
+      const track = { id: 'A' };
+      scheduler.setPlaybackPressure({ requestId: 'r', phase: 'startup' });
+      scheduler.syncQueue(track, [track]);
+      const next = scheduler.queue[0].promise;
+      expect(scheduler.cacheCurrent(track)).toBe(next);
+      scheduler.setPlaybackPressure({ requestId: 'r', phase: 'stable' });
+      await jest.advanceTimersByTimeAsync(4999);
+      expect(mockCache.getOrFetch).not.toHaveBeenCalled();
+      await jest.advanceTimersByTimeAsync(1);
+      expect(mockCache.getOrFetch).toHaveBeenCalledTimes(1);
+      activeFetches.get('A').resolve();
+      await expect(next).resolves.toBe('file:///mock/A.audio');
+      expect(scheduler.currentCacheTrackId).toBeNull();
+    });
+
+    test.each(['before', 'after'])('current and next settle when queue sync runs %s selection', async order => {
+      const current = { id: 'A' };
+      const queue = [{ id: 'B' }, { id: 'C' }];
+      const sync = () => scheduler.syncQueue(current, queue);
+      scheduler.setPlaybackPressure({ requestId: 'r', phase: 'startup' });
+      if (order === 'before') sync();
+      const cached = scheduler.cacheCurrent(current);
+      if (order === 'after') sync();
+      scheduler.setPlaybackPressure({ requestId: 'r', phase: 'stable' });
+      const next = scheduler.activeTasks.get('B').promise;
+      await flushTickets();
+      sync();
+      activeFetches.get('B').resolve();
+      await expect(next).resolves.toBe('file:///mock/B.audio');
+      expect(scheduler.statuses.get('B')).toBe('ready');
+      await jest.advanceTimersByTimeAsync(1000);
+      activeFetches.get('C').resolve();
+      await jest.advanceTimersByTimeAsync(3999);
+      expect(activeFetches.has('A')).toBe(false);
+      await jest.advanceTimersByTimeAsync(1);
+      sync();
+      activeFetches.get('A').resolve();
+      await expect(cached).resolves.toBe('file:///mock/A.audio');
+      expect(scheduler.statuses.get('A')).toBe('ready');
+      expect(scheduler.currentCacheTrackId).toBeNull();
+      expect(scheduler.activeTasks.size).toBe(0);
+      expect(mockCache.getOrFetch.mock.calls.map(([id]) => id)).toEqual(['B', 'C', 'A']);
+    });
+
+    test('resync during ticket and transfer does not swallow a rejected attempt', async () => {
+      let release;
+      const track = { id: 'B' };
+      scheduler.resolveMedia = jest.fn(() => new Promise(resolve => { release = resolve; }));
+      scheduler.syncQueue({ id: 'A' }, [track]);
+      const next = scheduler.activeTasks.get('B').promise;
+      scheduler.syncQueue({ id: 'A' }, [track]);
+      release({ uri: 'https://fixture.invalid/B' });
+      await flushTickets();
+      scheduler.syncQueue({ id: 'A' }, [track]);
+      const error = new Error('transfer interrupted');
+      activeFetches.get('B').reject(error);
+      await expect(next).rejects.toBe(error);
+      expect(scheduler.getStatus('B')).toBe('failed');
+      expect(scheduler.getError('B')).toBe(error);
+      expect(scheduler.resolveMedia).toHaveBeenCalledTimes(1);
+      expect(scheduler.activeTasks.size).toBe(0);
+    });
+
+    test('background selections and reconnect retain only metadata and restore the latest queue', async () => {
+      scheduler.resolveMedia = jest.fn(mockResolveMedia);
+      scheduler.syncQueue({ id: 'A' }, [{ id: 'old' }]);
+      const previous = scheduler.activeTasks.get('old').promise;
+      mockCache.foreground = false;
+      scheduler.cancelAll();
+      await expect(previous).rejects.toMatchObject({ name: 'AbortError' });
+      scheduler.resolveMedia.mockClear();
+      for (let i = 0; i < 240; i++) {
+        scheduler.setPlaybackPressure({ requestId: i, phase: 'startup' });
+        scheduler.syncQueue({ id: i }, [{ id: i + 1 }, { id: i + 2 }]);
+        await expect(scheduler.cacheCurrent({ id: i })).resolves.toBeNull();
+        scheduler.setPlaybackPressure({ requestId: i, phase: 'stable' });
+      }
+      scheduler._onNetworkPolicyChanged({ isConnected: false });
+      scheduler._onNetworkPolicyChanged({ isConnected: true });
+      await expect(scheduler.preloadImmediate({ id: 'urgent' })).rejects.toMatchObject({ name: 'AbortError' });
+      await jest.advanceTimersByTimeAsync(10000);
+      expect(scheduler.resolveMedia).not.toHaveBeenCalled();
+      expect(mockCache.getOrFetch).not.toHaveBeenCalled();
+      expect(scheduler.queue).toHaveLength(0);
+      expect(scheduler.statuses.size).toBe(0);
+      expect(jest.getTimerCount()).toBe(0);
+
+      mockCache.foreground = true;
+      scheduler.resumeForeground({ id: 239 }, {});
+      await flushTickets();
+      expect([...activeFetches.keys()]).toEqual(['240']);
+      activeFetches.get('240').resolve();
+      await jest.advanceTimersByTimeAsync(1000);
+      expect([...activeFetches.keys()]).toEqual(['241']);
+      activeFetches.get('241').resolve();
+      await jest.advanceTimersByTimeAsync(3999);
+      expect(activeFetches.has('239')).toBe(false);
+      await jest.advanceTimersByTimeAsync(1);
+      expect([...activeFetches.keys()]).toEqual(['239']);
+      activeFetches.get('239').resolve();
+      await flushTickets();
+      expect(scheduler.getStatus('239')).toBe('ready');
+      expect(scheduler.activeTasks.size).toBe(0);
+    });
+
+    test.each([true, false])('unlock while paused only restores the same remote selection after stable, same=%s', async same => {
+      const track = { id: 91 };
+      scheduler.setPlaybackPressure({ requestId: 'old', phase: 'suspended' });
+      scheduler.syncQueue(track, []);
+      scheduler.resumeForeground(track, {});
+      await jest.advanceTimersByTimeAsync(6000);
+      expect(mockCache.getOrFetch).not.toHaveBeenCalled();
+      const requestId = same ? 'old' : 'new';
+      scheduler.setPlaybackPressure({ requestId, phase: 'startup' });
+      scheduler.setPlaybackPressure({ requestId, phase: 'stable' });
+      await jest.advanceTimersByTimeAsync(4999);
+      expect(mockCache.getOrFetch).not.toHaveBeenCalled();
+      await jest.advanceTimersByTimeAsync(1);
+      expect([...activeFetches.keys()]).toEqual(same ? ['91'] : []);
+      activeFetches.get('91')?.resolve();
+      await flushTickets();
+    });
+
+    test('reconnect invalidates offline-only cache hits before the scheduler checks lookahead', async () => {
+      mockCache.cachedIds.add('2');
+      mockCache.setOnline = jest.fn(online => {
+        if (online) mockCache.cachedIds.clear();
+      });
+      mockCache.isCacheUri = uri => uri.startsWith('file:///mock/');
+      mockNetworkPolicy.isConnected = false;
+      scheduler._onNetworkPolicyChanged(mockNetworkPolicy);
+      scheduler.syncQueue({ id: 1 }, [{ id: 2 }]);
+      expect(mockCache.getOrFetch).not.toHaveBeenCalled();
+      mockNetworkPolicy.isConnected = true;
+      scheduler._onNetworkPolicyChanged(mockNetworkPolicy);
+      await flushTickets();
+      expect([...activeFetches.keys()]).toEqual(['2']);
+      activeFetches.get('2').resolve();
+      await flushTickets();
+    });
+
+    test('foreground playback keeps speculative status bounded across 240 new selections', async () => {
+      mockCache.isCacheUri = uri => uri.startsWith('file:///mock/');
+      for (let i = 0; i < 240; i++) {
+        scheduler.setPlaybackPressure({ requestId: i, phase: 'startup' });
+        const current = scheduler.cacheCurrent({ id: i });
+        scheduler.syncQueue({ id: i }, [{ id: i + 1 }]);
+        scheduler.setPlaybackPressure({ requestId: i, phase: 'stable' });
+        await flushTickets();
+        activeFetches.get(String(i + 1)).resolve();
+        await jest.advanceTimersByTimeAsync(5000);
+        activeFetches.get(String(i))?.resolve();
+        await expect(current).resolves.toBe(`file:///mock/${i}.audio`);
+        expect(scheduler.activeTasks.size).toBe(0);
+        expect(scheduler.statuses.size).toBeLessThanOrEqual(2);
+        expect([...scheduler.statuses.values()]).not.toContain(TRACK_STATUS.DOWNLOADING);
+      }
+      expect(mockCache.getOrFetch).toHaveBeenCalledTimes(241);
+    });
+
+    test('a quick unlock waits for the cancelled transfer to settle before caching again', async () => {
+      const current = { id: 'A' };
+      scheduler.setPlaybackPressure({ requestId: 'a', phase: 'stable' });
+      const first = scheduler.cacheCurrent(current);
+      await jest.advanceTimersByTimeAsync(5000);
+      const previous = activeFetches.get('A');
+      mockCache.cancel.mockImplementation(() => {});
+      mockCache.foreground = false;
+      scheduler.cancelAll();
+      await expect(first).rejects.toMatchObject({ name: 'AbortError' });
+      mockCache.foreground = true;
+      scheduler.resumeForeground(current, {});
+      await jest.advanceTimersByTimeAsync(5000);
+      expect(mockCache.getOrFetch).toHaveBeenCalledTimes(1);
+      expect(scheduler.getStatus('A')).toBe('queued');
+      previous.reject(abortError());
+      await flushTickets();
+      expect(mockCache.getOrFetch).toHaveBeenCalledTimes(2);
+      activeFetches.get('A').resolve();
+      await flushTickets();
+      expect(scheduler.statuses.get('A')).toBe('ready');
+      expect(scheduler._occupiedSlots()).toBe(0);
+    });
+
+    test('a queued current and an urgent join share the external download result', async () => {
+      const current = { id: 'A' };
+      const queued = scheduler.cacheCurrent(current);
+      const external = mockCache.getOrFetch('A');
+      const urgent = scheduler.preloadImmediate(current);
+      activeFetches.get('A').resolve();
+      await expect(Promise.all([queued, external, urgent])).resolves.toEqual(
+        Array(3).fill('file:///mock/A.audio'),
+      );
+      expect(scheduler.currentCacheTrackId).toBeNull();
+      expect(scheduler.queue).toHaveLength(0);
+      expect(mockCache.getOrFetch).toHaveBeenCalledTimes(1);
+    });
+
     test('enters the unified priority queue (priority 0.5) and observes 5s stable eligibility', async () => {
       // Enter stable phase
       scheduler.setPlaybackPressure({ requestId: 'r', phase: 'stable' });

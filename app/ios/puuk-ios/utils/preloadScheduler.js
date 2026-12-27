@@ -20,7 +20,7 @@ import {
 } from './networkPolicy';
 import { SERVER_URL, addSessionListener } from '../shared/api/api';
 import { normalizeStreamUrl } from './streamUrl';
-import { getTrackId } from '../shared/domain/trackAdapter';
+import { areTrackIdsEqual, getTrackId } from '../shared/domain/trackAdapter';
 
 export const TRACK_STATUS = {
   IDLE: 'idle',
@@ -97,15 +97,14 @@ export class PreloadScheduler {
     this.subscribeNetworkPolicy =
       options.subscribeNetworkPolicy || subscribeNetworkPolicy;
 
-    this.queue = []; // [{ trackId, track, priority, options, epoch, promise, resolve, reject, purpose }]
+    this.queue = []; // [{ trackId, track, priority, options, promise, resolve, reject, purpose }]
     this.activeTasks = new Map(); // trackId => item
     this.statuses = new Map(); // trackId => TRACK_STATUS
     this.errors = new Map(); // trackId => error
-    this._failedOrCancelled = new Set();
-    this._sessionEpoch = 0;
+    this._transientStatuses = new Set();
     this.listeners = new Set();
     this.currentTrackId = null;
-    this.epoch = 0;
+    this.epoch = 0; // Session and server changes invalidate external cache joins.
     this.graceTimers = new Map(); // trackId => timeout id (отложенная отмена)
     this.pendingCancelCount = new Map(); // trackId => сколько sync подряд задача не нужна
     this.isInitialized = true;
@@ -125,6 +124,7 @@ export class PreloadScheduler {
     // PRIORITY_CURRENT in this.queue/activeTasks — no separate bypass lane.
     this.currentCacheTimer = null;
     this.currentCacheTrackId = null;
+    this.pendingForegroundCache = null;
 
     // Cancelled-but-unsettled FileSystem work keeps its slot until the
     // underlying cache promise settles (contract 4.4). Bounded by active cap.
@@ -176,6 +176,7 @@ export class PreloadScheduler {
 
   _handleServerChange(_newServerUrl) {
     this.epoch += 1;
+    this.pendingForegroundCache = null;
     this._cancelAllBackgroundWork('server_change');
   }
 
@@ -283,6 +284,8 @@ export class PreloadScheduler {
     if (same) return;
 
     this.playbackPressure = next;
+    if (phase === PLAYBACK_PHASE.IDLE || this.pendingForegroundCache?.requestId !== requestId)
+      this.pendingForegroundCache = null;
 
     if (PRESSURE_PHASES.has(phase)) {
       this._clearResumeRamp();
@@ -294,6 +297,7 @@ export class PreloadScheduler {
     if (phase === PLAYBACK_PHASE.STABLE) {
       this._clearResumeRamp();
       this._clearCurrentCacheTimer();
+      if (this.cache.foreground === false) return;
 
       // If a current cache job exists or is queued, enforce eligibility delay after entering stable
       const hasCurrentJob =
@@ -307,6 +311,11 @@ export class PreloadScheduler {
       }
 
       this._scheduleStableResume();
+      const pending = this.pendingForegroundCache;
+      this.pendingForegroundCache = null;
+      if (pending && (this.lastCurrentTrack === undefined || areTrackIdsEqual(pending.track, this.lastCurrentTrack))) {
+        this.cacheCurrent(pending.track, pending.options).catch(() => {});
+      }
       if (this.lastCurrentTrack !== undefined) {
         const { force: _force, ...syncOpts } = this.lastOptions || {};
         this.syncQueue(this.lastCurrentTrack, this.lastUpNextQueue, syncOpts);
@@ -324,6 +333,31 @@ export class PreloadScheduler {
    */
   getPlaybackPressure() {
     return this.playbackPressure;
+  }
+
+  // Background playback still selects real sources. Only restore cache work
+  // for the selection and queue that survived the transition back to active.
+  resumeForeground(track, cacheOptions) {
+    if (this.cache.foreground === false || this._checkServerChange() ||
+        this.playbackPressure?.phase === PLAYBACK_PHASE.IDLE) return;
+    if (this.playbackPressure?.phase === PLAYBACK_PHASE.STABLE) {
+      this._clearResumeRamp();
+      this._scheduleStableResume();
+    }
+    this.pendingForegroundCache = null;
+    if (cacheOptions && this.getStatus(track) !== TRACK_STATUS.READY) {
+      // A paused selection will pass through startup on Play. That pressure
+      // edge cancels jobs, so remember only the selection until it is stable.
+      if (this._isPressureActive()) {
+        this.pendingForegroundCache = {
+          requestId: this.playbackPressure.requestId, track, options: cacheOptions,
+        };
+      } else this.cacheCurrent(track, cacheOptions).catch(() => {});
+    }
+    if (areTrackIdsEqual(track, this.lastCurrentTrack)) {
+      const { force: _force, ...options } = this.lastOptions;
+      this.syncQueue(track, this.lastUpNextQueue, options);
+    }
   }
 
   _clearResumeRamp() {
@@ -408,6 +442,9 @@ export class PreloadScheduler {
         : this._isOnline();
     const wasOffline = this.offline;
     this.offline = !online;
+    // The scheduler can be the first network listener. Invalidate offline
+    // proofs before consulting the cache for the new lookahead window.
+    this.cache.setOnline?.(online);
 
     if (this.lastCurrentTrack !== undefined) {
       const { force: _force, ...networkOptions } = this.lastOptions || {};
@@ -434,18 +471,17 @@ export class PreloadScheduler {
   }
 
   init() {
-    this._sessionEpoch += 1;
+    this.epoch += 1;
     this.cancelAll();
     this.queue = [];
     this.activeTasks.clear();
     this.statuses.clear();
     this.errors.clear();
-    this._failedOrCancelled.clear();
+    this._transientStatuses.clear();
     this.currentTrackId = null;
     this.lastCurrentTrack = undefined;
     this.lastUpNextQueue = [];
     this.lastOptions = {};
-    this.epoch += 1;
     this.isInitialized = true;
     return this;
   }
@@ -469,8 +505,6 @@ export class PreloadScheduler {
     this.lastUpNextQueue = upNextQueue;
     this.lastOptions = options;
 
-    this.epoch += 1;
-    const currentEpoch = this.epoch;
     const { force = false, ...fetchOptions } = options;
     const currentRawId = getTrackId(currentTrack);
     this.currentTrackId = currentRawId !== null ? String(currentRawId) : null;
@@ -499,7 +533,6 @@ export class PreloadScheduler {
           track,
           priority: i + 1, // priority 1, 2...
           options: fetchOptions,
-          epoch: currentEpoch,
           purpose: i === 0 ? 'next' : 'lookahead',
         });
       }
@@ -511,16 +544,15 @@ export class PreloadScheduler {
 
     // Keep cancellation visible through the sync that issued it. Once the job
     // has settled outside the playback window, a retry queues it from scratch.
-    // READY may be a durable file outside AudioCache. Never scan or drop it here.
+    // Durable files outside AudioCache retain their READY state across windows.
     if (!changedServer) {
-      for (const id of this._failedOrCancelled) {
+      for (const id of this._transientStatuses) {
         if (id === this.currentTrackId || neededTrackIds.has(id) ||
-            this.settlingTasks.has(id) || this._findJob(id)) continue;
-        this._failedOrCancelled.delete(id);
-        this.statuses.delete(id);
-        this.errors.delete(id);
+            this.settlingTasks.has(id) || this._findJob(id) || this.cache.isDownloading?.(id)) continue;
+        this._forgetStatus(id);
       }
     }
+    if (this.cache.foreground === false) return;
 
     // 1. Активные загрузки: отложенная отмена через grace period
     // Важно: текущий трек (currentTrackId) и срочные задачи (priority 0) НЕ отменяем никогда.
@@ -587,7 +619,7 @@ export class PreloadScheduler {
       const downloadState = this.cache.getDownloadState?.(cand.trackId);
       const cachedUri = downloadState?.status === 'cached'
         ? downloadState.uri
-        : this.cache.getCachedUri(cand.trackId);
+        : this.cache.getCachedUri(cand.trackId, cand.track?.content_version);
       if (cachedUri) {
         this._setStatus(cand.trackId, TRACK_STATUS.READY, {
           uri: cachedUri,
@@ -599,8 +631,7 @@ export class PreloadScheduler {
       // Если задача уже активна в планировщике:
       if (this.activeTasks.has(cand.trackId)) {
         const activeItem = this.activeTasks.get(cand.trackId);
-        activeItem.epoch = currentEpoch;
-        activeItem.priority = cand.priority;
+        if (activeItem.priority >= 1) activeItem.priority = cand.priority;
         this._setStatus(cand.trackId, TRACK_STATUS.DOWNLOADING, {
           purpose: cand.purpose,
         });
@@ -609,14 +640,14 @@ export class PreloadScheduler {
 
       // Если загрузка уже идёт напрямую через cache (например, из PlaybackCoordinator.play):
       if (downloadState?.status === 'downloading') {
-        const sessionEpoch = this._sessionEpoch;
+        const sessionEpoch = this.epoch;
         this._setStatus(cand.trackId, TRACK_STATUS.DOWNLOADING, {
           purpose: cand.purpose,
         });
         if (downloadState.promise) {
           downloadState.promise
             .then((uri) => {
-              if (sessionEpoch === this._sessionEpoch && this.getStatus(cand.trackId) === TRACK_STATUS.DOWNLOADING) {
+              if (sessionEpoch === this.epoch && this.statuses.get(cand.trackId) === TRACK_STATUS.DOWNLOADING) {
                 this._setStatus(cand.trackId, TRACK_STATUS.READY, {
                   uri,
                   purpose: cand.purpose,
@@ -624,7 +655,7 @@ export class PreloadScheduler {
               }
             })
             .catch((err) => {
-              if (sessionEpoch === this._sessionEpoch && this.getStatus(cand.trackId) === TRACK_STATUS.DOWNLOADING) {
+              if (sessionEpoch === this.epoch && this.statuses.get(cand.trackId) === TRACK_STATUS.DOWNLOADING) {
                 this._setStatus(cand.trackId, TRACK_STATUS.FAILED, {
                   error: err,
                   purpose: cand.purpose,
@@ -639,11 +670,9 @@ export class PreloadScheduler {
         (q) => q.trackId === cand.trackId,
       );
       if (existingInQueue) {
-        // Обновляем приоритет и эпоху
-        existingInQueue.priority = cand.priority;
-        existingInQueue.epoch = currentEpoch;
+        if (existingInQueue.priority >= 1) existingInQueue.priority = cand.priority;
       } else {
-        const currentStatus = this.getStatus(cand.trackId);
+        const currentStatus = this.getStatus(cand.track);
         if (
           currentStatus !== TRACK_STATUS.DOWNLOADING &&
           currentStatus !== TRACK_STATUS.READY
@@ -698,7 +727,7 @@ export class PreloadScheduler {
       return Promise.reject(new Error('Track must have an id'));
     const trackIdStr = String(rawId);
 
-    const cachedUri = this.cache.getCachedUri(trackIdStr);
+    const cachedUri = this.cache.getCachedUri(trackIdStr, track?.content_version);
     if (cachedUri) {
       this._setStatus(trackIdStr, TRACK_STATUS.READY, {
         uri: cachedUri,
@@ -706,10 +735,13 @@ export class PreloadScheduler {
       });
       return Promise.resolve(cachedUri);
     }
+    if (this.cache.foreground === false) return Promise.resolve(null);
 
     // Dedup: тот же текущий трек уже стоит в очереди или качается.
-    const existingJob = this._findCurrentJob(trackIdStr);
-    if (existingJob) return existingJob.promise;
+    const existingJob = this._findJob(trackIdStr);
+    if (existingJob && (existingJob.priority <= PRIORITY_CURRENT || this.activeTasks.has(trackIdStr))) {
+      return existingJob.promise;
+    }
 
     // Другой текущий трек вытесняется новым: его слот удержится до settle.
     if (this.currentCacheTrackId !== null) {
@@ -717,16 +749,24 @@ export class PreloadScheduler {
       if (previous) this._cancelTaskNow(previous.trackId, previous);
     }
 
+    // A repeat can put the same ID in both windows before selection completes.
+    if (existingJob) {
+      this._clearGraceTimer(trackIdStr);
+      this.pendingCancelCount.delete(trackIdStr);
+      Object.assign(existingJob, { track, options, priority: PRIORITY_CURRENT, purpose: 'current' });
+      return this._scheduleCurrentCache(existingJob);
+    }
+
     // Если загрузка того же трека уже идёт через cache напрямую — присоединяемся.
     const ongoing =
-      typeof this.cache.getOngoingPromise === 'function'
+      !this.settlingTasks.has(trackIdStr) && typeof this.cache.getOngoingPromise === 'function'
         ? this.cache.getOngoingPromise(trackIdStr)
         : null;
     if (ongoing) {
-      const sessionEpoch = this._sessionEpoch;
+      const sessionEpoch = this.epoch;
       const promise = ongoing.then(
         (uri) => {
-          if (sessionEpoch !== this._sessionEpoch) return uri;
+          if (sessionEpoch !== this.epoch) return uri;
           this._setStatus(trackIdStr, TRACK_STATUS.READY, {
             uri,
             purpose: 'current',
@@ -734,7 +774,7 @@ export class PreloadScheduler {
           return uri;
         },
         (err) => {
-          if (sessionEpoch !== this._sessionEpoch) throw err;
+          if (sessionEpoch !== this.epoch) throw err;
           if (err?.name === 'AbortError') {
             this._setStatus(trackIdStr, TRACK_STATUS.CANCELLED, {
               purpose: 'current',
@@ -765,18 +805,22 @@ export class PreloadScheduler {
       priority: PRIORITY_CURRENT,
       purpose: 'current',
       options,
-      epoch: this.epoch,
       seq: ++this._itemSeq,
       promise,
       resolve: resolveFn,
       reject: rejectFn,
       attemptToken: 0,
     };
-    this.currentCacheTrackId = trackIdStr;
     this.queue.push(job);
+    return this._scheduleCurrentCache(job);
+  }
+
+  _scheduleCurrentCache({ trackId: trackIdStr, promise }) {
+    this.currentCacheTrackId = trackIdStr;
     this.queue.sort(this._comparePriority);
     this._setStatus(trackIdStr, TRACK_STATUS.QUEUED, { purpose: 'current' });
     this._trimDesiredQueue();
+    if (this.currentCacheTrackId !== trackIdStr) return promise;
 
     // Планировщик владеет задержкой eligibility: 5 с после stable.
     this._clearCurrentCacheTimer();
@@ -802,12 +846,6 @@ export class PreloadScheduler {
       this.queue.find((item) => item.trackId === id) ||
       null
     );
-  }
-
-  _findCurrentJob(trackId) {
-    const id = String(trackId);
-    if (this.currentCacheTrackId !== id) return null;
-    return this._findJob(id);
   }
 
   /**
@@ -860,14 +898,15 @@ export class PreloadScheduler {
     }
 
     // 1. Если трек уже закеширован — сразу возвращаем URI
-    if (this.cache.isCached(trackIdStr)) {
-      const uri = this.cache.getCachedUri(trackIdStr);
+    const uri = this.cache.getCachedUri(trackIdStr, track?.content_version);
+    if (uri) {
       this._setStatus(trackIdStr, TRACK_STATUS.READY, {
         uri,
         purpose: 'urgent',
       });
       return uri;
     }
+    if (this.cache.foreground === false) throw abortError();
 
     // 2. Если трек уже активно скачивается в планировщике:
     const activeItem = this.activeTasks.get(trackIdStr);
@@ -891,22 +930,32 @@ export class PreloadScheduler {
       downloadState.status === 'downloading' &&
       downloadState.promise
     ) {
-      const sessionEpoch = this._sessionEpoch;
+      const sessionEpoch = this.epoch;
       this._setStatus(trackIdStr, TRACK_STATUS.DOWNLOADING, {
         purpose: 'urgent',
       });
-      // Если стоял в очереди ожидания, удаляем, так как он уже скачивается
-      this.queue = this.queue.filter((q) => q.trackId !== trackIdStr);
+      // Transfer the queued caller to the same result before removing its job.
+      const queued = this.queue.find(q => q.trackId === trackIdStr);
+      if (queued) {
+        queued.resolve(downloadState.promise);
+        this.queue.splice(this.queue.indexOf(queued), 1);
+        this._clearGraceTimer(trackIdStr);
+        this.pendingCancelCount.delete(trackIdStr);
+        if (this.currentCacheTrackId === trackIdStr) {
+          this.currentCacheTrackId = null;
+          this._clearCurrentCacheTimer();
+        }
+      }
       try {
         const uri = await downloadState.promise;
-        if (sessionEpoch !== this._sessionEpoch) return uri;
+        if (sessionEpoch !== this.epoch) return uri;
         this._setStatus(trackIdStr, TRACK_STATUS.READY, {
           uri,
           purpose: 'urgent',
         });
         return uri;
       } catch (err) {
-        if (sessionEpoch !== this._sessionEpoch) throw err;
+        if (sessionEpoch !== this.epoch) throw err;
         this._setStatus(trackIdStr, TRACK_STATUS.FAILED, {
           error: err,
           purpose: 'urgent',
@@ -948,7 +997,6 @@ export class PreloadScheduler {
       priority: 0,
       purpose: 'urgent',
       options,
-      epoch: this.epoch,
       seq: ++this._itemSeq,
       promise,
       resolve: resolveFn,
@@ -973,12 +1021,17 @@ export class PreloadScheduler {
     if (rawId === null) return TRACK_STATUS.IDLE;
     const trackIdStr = String(rawId);
 
-    if (this.cache.isCached(trackIdStr)) {
+    if (this.cache.isCached(trackIdStr, trackId?.content_version)) {
       return TRACK_STATUS.READY;
     }
 
-    if (this.statuses.has(trackIdStr)) {
-      return this.statuses.get(trackIdStr);
+    const status = this.statuses.get(trackIdStr);
+    if (status === TRACK_STATUS.READY && this._transientStatuses.has(trackIdStr)) {
+      // The cache may have evicted the bytes or lost its version proof while
+      // this track was still next. Durable offline files are tracked separately.
+      this._forgetStatus(trackIdStr);
+    } else if (status) {
+      return status;
     }
 
     if (
@@ -1179,6 +1232,7 @@ export class PreloadScheduler {
    */
   cancelAll() {
     this._clearResumeRamp();
+    this.pendingForegroundCache = null;
     this._clearCurrentCacheTimer();
     this.currentCacheTrackId = null;
 
@@ -1206,13 +1260,19 @@ export class PreloadScheduler {
 
   // --- Внутренние методы ---
 
+  _forgetStatus(id) {
+    this._transientStatuses.delete(id);
+    this.statuses.delete(id);
+    this.errors.delete(id);
+  }
+
   _setStatus(trackId, status, extra = {}) {
     const trackIdStr = String(trackId);
     this.statuses.set(trackIdStr, status);
-    if (status === TRACK_STATUS.FAILED || status === TRACK_STATUS.CANCELLED) {
-      this._failedOrCancelled.add(trackIdStr);
+    if (status !== TRACK_STATUS.READY || this.cache.isCacheUri?.(extra.uri)) {
+      this._transientStatuses.add(trackIdStr);
     } else {
-      this._failedOrCancelled.delete(trackIdStr);
+      this._transientStatuses.delete(trackIdStr);
     }
 
     if (status === TRACK_STATUS.FAILED && extra.error) {
@@ -1269,7 +1329,9 @@ export class PreloadScheduler {
   }
 
   _pump() {
-    if (this._isPressureActive() || !this._isOnline()) {
+    if (this.cache.foreground === false || this._isPressureActive() ||
+        this.playbackPressure?.phase === PLAYBACK_PHASE.IDLE ||
+        !this._isOnline() || this._checkServerChange()) {
       return;
     }
 
@@ -1327,7 +1389,7 @@ export class PreloadScheduler {
       if (!item) break;
 
       // Если файл уже закеширован
-      const cachedUri = this.cache.getCachedUri(item.trackId);
+      const cachedUri = this.cache.getCachedUri(item.trackId, item.track?.content_version);
       if (cachedUri) {
         if (item.trackId === this.currentCacheTrackId) {
           this.currentCacheTrackId = null;
@@ -1346,7 +1408,6 @@ export class PreloadScheduler {
   }
 
   async _startDownload(item) {
-    this._checkServerChange();
     if (
       this.playbackPressure?.phase === PLAYBACK_PHASE.STABLE &&
       this.resumeTimers.length > 0
@@ -1355,16 +1416,22 @@ export class PreloadScheduler {
     }
     const attemptId = (item.attemptToken || 0) + 1;
     item.attemptToken = attemptId;
-    const itemEpoch = item.epoch;
+    item.controller = new AbortController();
     this.activeTasks.set(item.trackId, item);
     this._setStatus(item.trackId, TRACK_STATUS.DOWNLOADING, {
       purpose: item.purpose,
     });
 
-    item.controller = new AbortController();
-    const stillCurrent = () => item.attemptToken === attemptId && item.epoch === this.epoch && !item.controller.signal.aborted;
+    // Queue edits can change priority during either await. Only cancellation
+    // or preemption retires an attempt, and both advance its token.
+    const stillCurrent = () => item.attemptToken === attemptId &&
+      this.activeTasks.get(item.trackId) === item;
     try {
-      item.downloadPromise = this.resolveMedia(item.track, { priority: item.purpose === 'current' || item.purpose === 'urgent' ? 'current' : 'preload', signal: item.controller.signal });
+      if (!stillCurrent()) return;
+      item.downloadPromise = this.resolveMedia(item.track, {
+        priority: item.purpose === 'urgent' ? 'current' : 'preload',
+        signal: item.controller.signal,
+      });
       const descriptor = await item.downloadPromise;
       if (!stillCurrent()) return;
       const downloadPromise = this.cache.getOrFetch(
@@ -1378,13 +1445,7 @@ export class PreloadScheduler {
       }
       let uri;
       try { uri = await downloadPromise; } finally { if (downloadPromise?.settled) await downloadPromise.settled; }
-      if (
-        item.attemptToken !== attemptId ||
-        (itemEpoch !== undefined && item.epoch !== itemEpoch)
-      ) {
-        // Попытка была вытеснена или отменена до завершения; игнорируем устаревший результат
-        return;
-      }
+      if (!stillCurrent()) return;
       if (item.trackId === this.currentCacheTrackId) {
         this.currentCacheTrackId = null;
       }
@@ -1397,13 +1458,7 @@ export class PreloadScheduler {
       }
       return uri;
     } catch (err) {
-      if (
-        item.attemptToken !== attemptId ||
-        (itemEpoch !== undefined && item.epoch !== itemEpoch)
-      ) {
-        // Попытка была вытеснена или отменена; игнорируем ошибку устаревшей попытки
-        return;
-      }
+      if (!stillCurrent()) return;
       if (item.trackId === this.currentCacheTrackId) {
         this.currentCacheTrackId = null;
       }
@@ -1421,10 +1476,9 @@ export class PreloadScheduler {
         item.reject(err);
       }
     } finally {
-      if (
-        this.activeTasks.get(item.trackId) === item &&
-        item.attemptToken === attemptId
-      ) {
+      if (stillCurrent()) {
+        this._clearGraceTimer(item.trackId);
+        this.pendingCancelCount.delete(item.trackId);
         this.activeTasks.delete(item.trackId);
         this._pump();
       }
