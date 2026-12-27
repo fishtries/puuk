@@ -4,6 +4,8 @@ import useDownloaded from '../useDownloaded';
 let mockSession = { activationId: 'a' },
   mockListener,
   mockStatus = 'available';
+let mockAppActive = true;
+jest.mock('../../../hooks/useAppActive', () => () => mockAppActive);
 jest.mock('../../../shared/api/api', () => ({ SERVER_URL: 'https://puuk.app' }));
 jest.mock('../../../offline', () => ({
   excludedDownloads: jest.fn(async () => new Set()),
@@ -12,6 +14,14 @@ jest.mock('../../../offline', () => ({
   getOfflineSession: () => mockSession,
   isOfflineSessionCurrent: (s) => s === mockSession,
   readCollection: jest.fn(async () => ({ title: 'Private', tracks: [] })),
+  watchPlayableFiles: jest.fn(session => {
+    let active = true;
+    return {
+      dirty: new Set(),
+      current: () => active && session === mockSession,
+      close: jest.fn(() => { active = false; }),
+    };
+  }),
 }));
 jest.mock('../../../offline/collections', () => ({
   listSavedCollections: jest.fn(async () => []),
@@ -247,14 +257,29 @@ describe('playback notifications', () => {
     await open(storage);
     await emit(lastPlayed);
     await emit(history);
+    const files = collectionProgress.mock.calls[0][2];
+    expect(files).toBeDefined();
     expect(collectionProgress.mock.calls).toEqual([
-      [mockSession, ['0', 'b']], [mockSession, ['0', 'b']],
+      [mockSession, ['0', 'b'], files], [mockSession, ['0', 'b'], files],
     ]);
     expect(listSavedCollections).not.toHaveBeenCalled();
     expect(readCollection).not.toHaveBeenCalled();
     expect(readStorageBudget).toHaveBeenCalledTimes(storage ? 2 : 0);
     expect(readOfflineWaveStatus).toHaveBeenCalledTimes(storage ? 2 : 0);
     expect(render).not.toHaveBeenCalled();
+  });
+
+  test('only the current library owns file records and a full refresh closes the previous watch', async () => {
+    await open();
+    await emit(history);
+    const files = collectionProgress.mock.lastCall[2];
+    excluded.add('unrelated');
+    await emit({ type: 'download-excluded', trackId: 'unrelated' });
+    await emit({ type: 'version', trackId: 'b' });
+    expect(files.dirty).toEqual(new Set(['b']));
+    await emit({ type: 'collection', kind: 'playlist', collectionId: 'trip' });
+    expect(files.close).toHaveBeenCalledTimes(1);
+    expect(collectionProgress.mock.lastCall[2]).not.toBe(files);
   });
 
   test.each([false, true])('does not publish a second ready state for the same file (storage %s)', async storage => {
@@ -416,7 +441,7 @@ describe('playback notifications', () => {
     await emit(history);
     expect(getRatingOverlay).not.toHaveBeenCalled();
     expect(readCollection).not.toHaveBeenCalled();
-    expect(collectionProgress).toHaveBeenCalledWith(mockSession, ['0', 'b']);
+    expect(collectionProgress).toHaveBeenCalledWith(mockSession, ['0', 'b'], expect.any(Object));
   });
 
   test('keeps the latest transfer reader and updates storage, wave and download status', async () => {
@@ -463,19 +488,74 @@ describe('playback notifications', () => {
     }
   });
 
+  test('one settled listen checks files once without reloading the saved lists for unchanged ratings', async () => {
+    await open(true);
+    await emit({ type: 'outbox-settled', settled: [
+      { kind: 'history', state: 'synced' }, { kind: 'feedback', state: 'synced' },
+    ] });
+    await emit({ type: 'ratings-refreshed', unchangedPlayback: true, overlay: [] });
+    await emit({ type: 'interactions-drained', unchangedPlayback: true });
+    expect(readCollection).not.toHaveBeenCalled();
+    expect(listSavedCollections).not.toHaveBeenCalled();
+    expect(collectionProgress).toHaveBeenCalledTimes(1);
+    expect(readStorageBudget).toHaveBeenCalledTimes(1);
+    expect(render).not.toHaveBeenCalled();
+
+    for (const change of [
+      { type: 'ratings-refreshed', unchangedPlayback: true, overlay: [{ trackId: 'b' }] },
+      { type: 'ratings-refreshed', unchangedPlayback: false, overlay: [] },
+      { type: 'outbox-settled', settled: [{ kind: 'feedback', state: 'missing' }] },
+      { type: 'interactions-drained' },
+    ]) {
+      listSavedCollections.mockClear();
+      await emit(change);
+      expect(listSavedCollections).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  test('stops screen work in the background and reconciles files and exclusions on return', async () => {
+    await open(true);
+    await emit(lastPlayed);
+    const files = collectionProgress.mock.lastCall[2];
+    jest.clearAllMocks();
+    const redraw = async active => {
+      mockAppActive = active;
+      await act(async () => tree.update(<Probe render={render} />));
+    };
+    try {
+      await redraw(false);
+      expect(files.close).toHaveBeenCalledTimes(1);
+      ready.delete('b');
+      excluded.add('0');
+      await emit(history);
+      await emit({ type: 'published', trackId: 'b' });
+      expect(collectionProgress).not.toHaveBeenCalled();
+      expect(readStorageBudget).not.toHaveBeenCalled();
+      await redraw(true);
+      expect(collectionProgress.mock.lastCall[2]).not.toBe(files);
+      expect(listSavedCollections).toHaveBeenCalledTimes(1);
+      expect(latest().collections[1].progress).toMatchObject({ ready: 0, total: 2 });
+    } finally {
+      mockAppActive = true;
+    }
+  });
+
   test('recovers from a failed check and keeps a queued full refresh during a profile change', async () => {
     await open();
     collectionProgress.mockRejectedValueOnce(new Error('storage'));
     await emit(history);
     expect(latest()).toBeNull();
+    expect(collectionProgress.mock.lastCall[2].close).toHaveBeenCalledTimes(1);
     await emit(lastPlayed);
     expect(latest().session).toBe(mockSession);
     expect(listSavedCollections).toHaveBeenCalledTimes(1);
     let finish;
     collectionProgress.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
     await emit(lastPlayed);
+    const files = collectionProgress.mock.lastCall[2];
     mockSession = { activationId: 'next' };
     await emit(history);
+    expect(files.close).toHaveBeenCalledTimes(1);
     expect(latest()).toBeUndefined();
     await emit(lastPlayed);
     await act(async () => { finish({ tracks: [] }); });

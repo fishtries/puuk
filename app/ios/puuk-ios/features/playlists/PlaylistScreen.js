@@ -238,12 +238,14 @@ export default function PlaylistScreen({
           const last = remoteFavorites.current;
           if (event.unchangedPlayback && !event.overlay.length && last?.displayed &&
               last.session === offlineSession && last.serverUrl === SERVER_URL &&
-              samePlaylistValue(last.tracks, event.favorites)) {
+              ((event.bodyKey && last.bodyKey === event.bodyKey) ||
+                samePlaylistValue(last.tracks, event.favorites))) {
+            last.bodyKey = event.bodyKey;
             setTracks(last.displayed);
           } else {
             const displayed = project([]);
             remoteFavorites.current = {
-              session: offlineSession, tracks: event.favorites, serverUrl: SERVER_URL,
+              session: offlineSession, tracks: event.favorites, serverUrl: SERVER_URL, bodyKey: event.bodyKey,
               displayed: event.overlay.length ? null : displayed,
             };
             setTracks(displayed);

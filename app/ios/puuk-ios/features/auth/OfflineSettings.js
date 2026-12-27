@@ -7,6 +7,7 @@ import {
   View,
 } from 'react-native';
 import { getOfflineSession } from '../../offline';
+import useAppActive from '../../hooks/useAppActive';
 import {
   readStorageBudget,
   readOfflineWaveStatus,
@@ -83,38 +84,88 @@ function StorageUsage({ budget, ru, accent }) {
   );
 }
 
-export default function OfflineSettings({ settings, lang, accent, visible }) {
-  const [status, setStatus] = useState(null);
-  const [error, setError] = useState('');
-  const ru = lang === 'ru',
-    tr = (en, russian) => (ru ? russian : en);
+// Measure both labels against one inventory. A new reservation, publication
+// or a moved file can invalidate the reader before the next notification.
+function currentUsage(budget) {
+  let usedBytes;
+  try {
+    usedBytes = budget.readProgressUsedBytes?.();
+  } catch {
+    return null;
+  }
+  if (!Number.isFinite(usedBytes) || usedBytes > budget.accountedBytes) return null;
+  const transferBytes = budget.transferBytes + (usedBytes - budget.usedBytes);
+  return transferBytes >= 0 ? { ...budget, usedBytes, transferBytes } : null;
+}
+
+function useStorageStatus(visible) {
+  const [snapshot, setStatus] = useState(null);
+  const active = useAppActive();
   useEffect(() => {
-    let alive = true,
-      revision = 0;
-    const refresh = async () => {
-      const token = ++revision,
-        session = getOfflineSession();
-      if (!session || !visible) {
-        if (alive) setStatus(null);
+    if (!visible || !active) return;
+    let alive = true;
+    let reading = false;
+    let pending;
+    let inventory;
+    const refresh = async (event) => {
+      if (!alive) return;
+      if (!getOfflineSession()) {
+        inventory = pending = null;
+        setStatus(null);
         return;
       }
-      try {
-        const budget = await readStorageBudget(session);
-        const wave = await readOfflineWaveStatus(session, budget);
-        if (alive && token === revision)
-          setStatus(budget && wave ? { budget, wave } : null);
-      } catch (_) {
-        if (alive && token === revision) setStatus(null);
+      // A full read wins over any number of pending progress ticks.
+      if (event?.type !== 'transfer-progress') pending = 'scan';
+      else pending ??= 'progress';
+      if (reading) return;
+      reading = true;
+      while (alive && pending) {
+        const session = getOfflineSession();
+        const progress = pending === 'progress' && inventory?.session === session;
+        pending = null;
+        if (!session) continue;
+        if (progress) {
+          const budget = currentUsage(inventory.budget);
+          if (budget) {
+            const wave = inventory.wave;
+            setStatus(previous => previous?.session === session && previous.budget.usedBytes === budget.usedBytes
+              ? previous
+              : { session, budget, wave });
+            continue;
+          }
+        }
+        const current = () => alive && session === getOfflineSession();
+        try {
+          const budget = await readStorageBudget(session, { trackProgress: true });
+          if (!current()) continue;
+          const wave = budget && await readOfflineWaveStatus(session, budget);
+          if (!current()) continue;
+          inventory = budget && wave ? { session, budget, wave } : null;
+          setStatus(inventory);
+        } catch {
+          if (current()) {
+            inventory = null;
+            setStatus(null);
+          }
+        }
       }
+      reading = false;
     };
     refresh();
     const unsubscribe = subscribeOfflineAvailability(refresh);
     return () => {
       alive = false;
-      revision++;
       unsubscribe();
     };
-  }, [visible]);
+  }, [visible, active]);
+  return snapshot?.session === getOfflineSession() ? snapshot : null;
+}
+
+export default function OfflineSettings({ settings, lang, accent, visible }) {
+  const status = useStorageStatus(visible);
+  const [error, setError] = useState('');
+  const ru = lang === 'ru',
+    tr = (en, russian) => (ru ? russian : en);
   const run = async (action, value) => {
     try {
       setError('');

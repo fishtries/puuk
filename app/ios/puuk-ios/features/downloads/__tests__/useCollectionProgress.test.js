@@ -8,6 +8,8 @@ import {
 import useCollectionProgress from '../useCollectionProgress';
 
 let mockSession, mockListener;
+let mockAppActive = true;
+jest.mock('../../../hooks/useAppActive', () => () => mockAppActive);
 jest.mock('../../../offline', () => ({
   isOfflineSessionCurrent: (session) => session === mockSession,
   subscribeOfflineIndex: (listener) => {
@@ -61,8 +63,28 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  mockAppActive = true;
   act(() => tree.unmount());
   tree = null;
+});
+
+test('closes its file watcher while backgrounded and rechecks duplicate tracks on resume', async () => {
+  const refreshRef = React.createRef();
+  await render({ refreshRef });
+  const old = refreshRef.current;
+  const watcher = watchPlayableFiles.mock.results[0].value;
+  mockAppActive = false;
+  await render({ refreshRef });
+  expect(watcher.close).toHaveBeenCalledTimes(1);
+  expect(mockListener).toBeNull();
+  expect(refreshRef.current).toBeNull();
+  await act(async () => old());
+  expect(readPlayableIds).toHaveBeenCalledTimes(1);
+  readPlayableIds.mockResolvedValue(new Set(['0', 'b']));
+  mockAppActive = true;
+  await render({ refreshRef });
+  expect(progress.ready).toBe(3);
+  expect(readPlayableIds).toHaveBeenCalledTimes(2);
 });
 
 test('refreshes only an active collection and skips rendering unchanged availability', async () => {

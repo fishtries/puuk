@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import useAppActive from '../../hooks/useAppActive';
 import {
   isOfflineSessionCurrent,
   readPlayableIds,
@@ -60,9 +61,10 @@ function sameProgress(previous, next) {
 export default function useCollectionProgress(session, key, tracks, enabled, refreshRef) {
   const { kind, collectionId } = key;
   const [progress, setProgress] = useState(null);
+  const appActive = useAppActive();
 
   useEffect(() => {
-    if (!session || !enabled) return;
+    if (!session || !enabled || !appActive) return;
     const counts = countOccurrences(tracks);
     const uniqueIds = [...counts.keys()];
     // The index consumes notifications that arrive before it starts the SQL
@@ -162,7 +164,7 @@ export default function useCollectionProgress(session, key, tracks, enabled, ref
       unsubscribe();
       files.close();
     };
-  }, [session, kind, collectionId, tracks, enabled, refreshRef]);
+  }, [session, kind, collectionId, tracks, enabled, appActive, refreshRef]);
 
   return enabled &&
     progress &&

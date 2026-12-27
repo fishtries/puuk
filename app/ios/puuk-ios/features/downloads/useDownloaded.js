@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import useAppActive from '../../hooks/useAppActive';
 import { SERVER_URL } from '../../shared/api/api';
 import { normalizeTrack } from '../../shared/domain/trackAdapter';
 import { getBackgroundDownloadStatus } from '../../offline/downloads/runtime';
@@ -11,6 +12,7 @@ import {
   isOfflineSessionCurrent,
   LAST_PLAYED_COLLECTION,
   readCollection,
+  watchPlayableFiles,
 } from '../../offline';
 import {
   collectionProgress,
@@ -34,7 +36,10 @@ function playbackOnly(event) {
       event.collectionId === LAST_PLAYED_COLLECTION.collectionId;
   }
   if (event.type !== 'outbox-settled' || !Array.isArray(event.settled) || !event.settled.length) return false;
-  for (const entry of event.settled) if (entry?.kind !== 'history') return false;
+  for (const entry of event.settled) {
+    if (entry?.kind === 'history') continue;
+    if (entry?.kind !== 'feedback' || entry.state !== 'synced') return false;
+  }
   return true;
 }
 
@@ -108,8 +113,18 @@ async function updateCollections(session, index, previous, { ids: notified, veri
   const visible = [...ids].filter(id => index.membership.has(id) && !index.excluded.has(id));
   let collections = previous;
   if (visible.length) {
-    const progress = await collectionProgress(session, visible);
-    if (!isOfflineSessionCurrent(session)) return [];
+    // Only whole-list checks share file records. A single download event
+    // must not recheck the rest of a large library.
+    if (!index.files && (!previous || verify)) {
+      index.files = watchPlayableFiles(session, index.membership);
+    }
+    if (index.files) {
+      for (const id of notified) if (index.membership.has(id)) index.files.dirty.add(id);
+    }
+    const progress = previous && !verify
+      ? await collectionProgress(session, visible)
+      : await collectionProgress(session, visible, index.files);
+    if (index.files ? !index.files.current() : !isOfflineSessionCurrent(session)) return [];
     for (const entry of progress.tracks) {
       if (index.states.get(entry.trackId)?.state === entry.state) continue;
       index.states.set(entry.trackId, entry);
@@ -145,8 +160,9 @@ function pendingChanges() {
 export default function useDownloaded(enabled = true, { includeStorageStatus = true } = {}) {
   // undefined while opening, null once we know the library is unavailable.
   const [data, setData] = useState(undefined);
+  const active = useAppActive();
   useEffect(() => {
-    if (!enabled) return;
+    if (!enabled || !active) return;
     let alive = true;
     let running = false;
     let pending = null;
@@ -179,6 +195,7 @@ export default function useDownloaded(enabled = true, { includeStorageStatus = t
           let wave = snapshot?.wave ?? null;
           let usedBytes = snapshot?.usedBytes;
           if (full) {
+            index?.files?.close();
             const loaded = await loadCollections(owner, ratings);
             if (!current()) continue;
             index = loaded;
@@ -190,8 +207,9 @@ export default function useDownloaded(enabled = true, { includeStorageStatus = t
             else {
               const ids = changes.verify ? index.membership.keys() : changes.ids;
               for (const id of ids) {
-                if (excluded.has(id) === index.excluded.has(id)) continue;
-                for (const row of index.membership.get(id) || []) changes.rebuild.add(row.section);
+                if (!index.membership.has(id) || excluded.has(id) === index.excluded.has(id)) continue;
+                index.files?.dirty.add(id);
+                for (const row of index.membership.get(id)) changes.rebuild.add(row.section);
                 if (excluded.has(id)) index.excluded.add(id);
                 else index.excluded.delete(id);
               }
@@ -225,6 +243,8 @@ export default function useDownloaded(enabled = true, { includeStorageStatus = t
         }
       } catch {
         if (alive && session === owner) {
+          index?.files?.close();
+          index = null;
           snapshot = null;
           setData(null);
         }
@@ -240,6 +260,7 @@ export default function useDownloaded(enabled = true, { includeStorageStatus = t
       const changedOwner = session !== owner;
       if (changedOwner) {
         session = owner;
+        index?.files?.close();
         index = null;
         snapshot = null;
         pending = null;
@@ -253,6 +274,11 @@ export default function useDownloaded(enabled = true, { includeStorageStatus = t
       const id = event?.mediaKey?.trackId ?? event?.trackId;
       if (changedOwner) changes.full = true;
       else if (event?.session && !isOfflineSessionCurrent(event.session)) return;
+      // The settled playback already requested file verification. Its two
+      // acknowledgements carry no further collection or storage changes.
+      else if (snapshot && event?.session && event.unchangedPlayback &&
+          (event.type === 'interactions-drained' ||
+            (event.type === 'ratings-refreshed' && event.overlay?.length === 0 && !index.ratings?.length))) return;
       // Playback writes do not edit saved collections, but files can disappear independently.
       else if (playbackOnly(event)) changes.verify = true;
       else if (event?.type === 'transfer-progress') {
@@ -270,8 +296,8 @@ export default function useDownloaded(enabled = true, { includeStorageStatus = t
     };
     refresh();
     const unsubscribe = subscribeOfflineAvailability(refresh);
-    return () => { alive = false; unsubscribe(); };
-  }, [enabled, includeStorageStatus]);
+    return () => { alive = false; unsubscribe(); index?.files?.close(); };
+  }, [enabled, active, includeStorageStatus]);
   if (data && !isOfflineSessionCurrent(data.session)) return enabled ? undefined : null;
   return data;
 }

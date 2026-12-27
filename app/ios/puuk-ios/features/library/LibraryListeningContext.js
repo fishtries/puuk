@@ -14,6 +14,7 @@ export function LibraryListeningProvider({ userId, children }) {
   const [history, setHistory] = useState([]);
   const [favorites, updateFavorites] = useState([]);
   const favoritesRef = useRef(favorites);
+  const confirmed = useRef(null);
   const pending = useRef(new Set());
   const mounted = useRef(true);
 
@@ -24,6 +25,7 @@ export function LibraryListeningProvider({ userId, children }) {
 
   const setFavorites = useCallback((update) => {
     const next = typeof update === 'function' ? update(favoritesRef.current) : update;
+    confirmed.current = null;
     favoritesRef.current = next;
     updateFavorites(next);
     return next;
@@ -31,8 +33,16 @@ export function LibraryListeningProvider({ userId, children }) {
 
   useEffect(() => subscribeOfflineIndex(event => {
     if (!event.session || event.session !== getOfflineSession() || String(userId) !== event.session.owner.userId) return;
+    // The first notification after mount or a local edit must still project
+    // the full list, even if both on-disk snapshots already match.
+    const key = event.type === 'ratings-refreshed' && !event.overlay.length && event.bodyKey;
+    if (key && event.unchangedPlayback && confirmed.current?.session === event.session &&
+        confirmed.current.key === key) return;
     const updated = favoritesAfterRatingEvent(favoritesRef.current, event);
-    if (updated !== favoritesRef.current) setFavorites(updated);
+    if (updated !== favoritesRef.current) {
+      setFavorites(updated);
+      if (key) confirmed.current = { session: event.session, key };
+    }
   }), [setFavorites, userId]);
 
   const toggleFavorite = useCallback(async (track) => {

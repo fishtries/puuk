@@ -228,6 +228,46 @@ describe('LibraryScreen', () => {
     });
     afterEach(() => jest.restoreAllMocks());
 
+    it('reuses the confirmed favorites only until an edit, overlay or session change', async () => {
+      await open();
+      const read = jest.fn(() => [{ id: 'one', title: 'Original' }]);
+      const bodyKey = {};
+      const send = (changes = {}) => act(async () => {
+        sessions.notifyOfflineIndex({
+          type: 'ratings-refreshed', session, bodyKey, overlay: [], unchangedPlayback: true,
+          get favorites() { return read(); },
+          ...changes,
+        });
+      });
+      try {
+        await send();
+        const first = listening.favorites;
+        expect(first[0].title).toBe('Original');
+        await send();
+        expect(read).toHaveBeenCalledTimes(1);
+        expect(listening.favorites).toBe(first);
+        await act(async () => { listening.setFavorites(saved); });
+        await send();
+        expect(listening.favorites).toEqual(first);
+        expect(read).toHaveBeenCalledTimes(2);
+        await send({ overlay: [{ trackId: 'one', rating: 'neutral' }] });
+        expect(listening.favorites).toHaveLength(0);
+        await send();
+        expect(listening.favorites).toEqual(first);
+        session = { owner, activationId: 'new-session' };
+        await send();
+        expect(read).toHaveBeenCalledTimes(5);
+        read.mockReturnValue([{ id: 'one', title: 'Edited' }]);
+        await send({ bodyKey: {} });
+        expect(listening.favorites[0].title).toBe('Edited');
+        await send({ bodyKey: undefined });
+        await send({ bodyKey: undefined });
+        expect(read).toHaveBeenCalledTimes(8);
+      } finally {
+        await act(async () => renderer.unmount());
+      }
+    });
+
     it('projects normalized drain tracks with the latest overlay and still requests a manual refresh', async () => {
       drain.mockResolvedValue({
         isCurrent: () => true, favorites: [{ track_id: 0 }, { id: 'removed' }],

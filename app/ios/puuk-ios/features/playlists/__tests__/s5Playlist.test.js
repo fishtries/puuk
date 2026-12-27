@@ -143,18 +143,25 @@ test('playback feedback reuses only the exact favorites shown without pending ed
     );
   });
   const tracks = () => renderer.root.findByType(FlatList).props.data;
-  const send = (data = favorites, overlay = []) => act(async () => {
+  const read = jest.fn(data => data);
+  const send = (data = favorites, overlay = [], bodyKey) => act(async () => {
     const event = {
-      type: 'ratings-refreshed', session: mockSession, favorites: data,
+      type: 'ratings-refreshed', session: mockSession, bodyKey,
+      get favorites() { return read(data); },
       unchangedPlayback: !overlay.length, overlay,
     };
     mockListeners.forEach(listener => listener(event));
   });
   try {
-    await send();
+    const key = {};
+    await send(favorites, [], key);
     const original = tracks();
     expect(original.map(t => t.id)).toEqual([1, 2]);
     readPlayableIds.mockClear();
+    read.mockClear();
+    await send(favorites, [], key);
+    expect(read).not.toHaveBeenCalled();
+    expect(tracks()).toBe(original);
     await send(JSON.parse(JSON.stringify(favorites)));
     expect(tracks()).toBe(original);
     expect(readPlayableIds).not.toHaveBeenCalled();
