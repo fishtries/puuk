@@ -1,6 +1,7 @@
 import { AppState } from 'react-native';
 import { authFetch } from '../../shared/api/api';
-import { fetchFavorites } from '../../shared/api/conditionalJson';
+import { fetchOutboxFavorites } from '../../shared/api/conditionalJson';
+import { bindJson, prepareCollection } from '../collectionSnapshot';
 import { getTrackId } from '../../shared/domain/trackAdapter';
 import {
   getCurrentNetworkPolicy,
@@ -128,7 +129,8 @@ export async function getLocalRatingIds(session) {
 }
 
 export async function getLocalDislikeIds(session) {
-  return (await getLocalRatingIds(session)).dislikes;
+  const { dislikes, ratings } = await outbox.readDislikeState(session);
+  return overlayDislikeIds(dislikes || [], ratings);
 }
 
 async function fetchRatings(job) {
@@ -158,7 +160,7 @@ async function fetchRatings(job) {
     };
     return await Promise.race([
       Promise.all([
-        fetchFavorites(session.owner, options, session.owner.origin + '/api/favorites', 'outbox').then(snapshot),
+        fetchOutboxFavorites(session.owner, options),
         readDislikes().then(snapshot),
       ]),
       timeout,
@@ -173,17 +175,37 @@ async function fetchRatings(job) {
 // A feedback receipt does not say whether another device edited the library.
 // Compare both durable projections after the GETs, including ordering and track
 // metadata. A 304 by itself is insufficient if a local snapshot was replaced.
-async function matchesSavedRatings(session, favorites, favoriteIds, dislikes) {
-  const tracks = favorites.map(displayTrack);
-  if (tracks.some((track) => !track)) return false;
+async function matchesSavedRatings(job, body, previous, favoriteIds, dislikes) {
+  const { session } = job;
+  let snapshot = previous?.snapshot;
+  if (snapshot == null) {
+    // Untagged, superseded or large responses still get a full comparison.
+    // Slice their display conversion just like the first collection save.
+    const prepared = await prepareCollection(body.tracks, body.tracks, {
+      normalize: displayTrack, current: () => current(job),
+    });
+    if (!prepared || !current(job)) return false;
+    snapshot = bindJson(prepared.snapshot);
+  }
   const { kind, collectionId } = FAVORITES_COLLECTION;
-  return transaction(session, (db) => Boolean(db.getFirstSync(
+  const ids = previous?.ids ?? bindJson(JSON.stringify(favoriteIds));
+  const blocked = bindJson(JSON.stringify(dislikes));
+  const matches = await transaction(session, (db) => Boolean(db.getFirstSync(
     `SELECT 1 FROM collection c JOIN outbox_rating_snapshot r USING (owner)
-     WHERE c.owner=? AND c.kind=? AND c.id=? AND c.tracks=?
-       AND r.favorites=? AND r.dislikes=?`,
-    ownerKey(session.owner), kind, collectionId, JSON.stringify(tracks),
-    JSON.stringify(favoriteIds), JSON.stringify(dislikes),
+     WHERE c.owner=? AND c.kind=? AND c.id=? AND c.tracks=CAST(? AS TEXT)
+       AND r.favorites=CAST(? AS TEXT) AND r.dislikes=CAST(? AS TEXT)`,
+    ownerKey(session.owner), kind, collectionId, snapshot, ids, blocked,
   )));
+  if (matches && !previous) rememberProjection(job, body.key, snapshot, ids, favoriteIds);
+  return matches;
+}
+
+// Never retain a track array or a mutable receipt from a drain. Protect the
+// serialized projection from edits to an event or a collection's byte buffer.
+function rememberProjection(job, bodyKey, snapshot, ids, favoriteIds) {
+  job.projection = bodyKey && snapshot?.length + 2 * ids.length <= 2 * 1024 * 1024
+    ? { bodyKey, snapshot: snapshot.slice(), ids, favoriteIds: favoriteIds.slice() }
+    : null;
 }
 
 async function refreshRatings(job, feedbackOnly) {
@@ -191,38 +213,51 @@ async function refreshRatings(job, feedbackOnly) {
   // Only operations that had settled before the GETs may be reconciled by their results.
   const before = await getRatingOverlay(session);
   if (!current(job)) return;
-  const [favorites, dislikes] = await fetchRatings(job);
+  const [body, dislikes] = await fetchRatings(job);
+  const checkBody = () => {
+    if (!body.isCurrent()) throw new Error('Favorites edited during refresh');
+  };
+  checkBody();
+  if (!body.key && !Array.isArray(body.tracks)) throw new Error('Invalid rating snapshot');
   if (!dislikes.every((id) => typeof id === 'string' || typeof id === 'number'))
     throw new Error('Invalid dislike snapshot');
   if (!current(job)) return;
   const reconciled = before.filter((rating) => rating.state !== 'pending');
-  const favoriteIds = favorites.map(getTrackId).map(String);
+  const previous = body.key && body.key === job.projection?.bodyKey ? job.projection : null;
+  const favoriteIds = previous ? previous.favoriteIds.slice() : body.tracks.map(getTrackId).map(String);
   const unchanged = feedbackOnly && job.hasRefreshed && !before.length &&
-    await matchesSavedRatings(session, favorites, favoriteIds, dislikes);
+    await matchesSavedRatings(job, body, previous, favoriteIds, dislikes);
   if (!current(job)) return;
+  checkBody();
   // Persist the authoritative base. Readers reapply the durable overlay even after restart.
   favoritesSnapshotRevision += 1;
-  const isCurrent = captureFavoritesSnapshotGuard(session);
+  const validSnapshot = captureFavoritesSnapshotGuard(session);
+  const isCurrent = () => validSnapshot() && body.isCurrent();
   let savedSnapshot;
   if (!unchanged) {
     savedSnapshot = await saveCollection(session, FAVORITES_COLLECTION, {
       title: 'Favorites',
-      tracks: favorites,
+      tracks: body.tracks,
     }, { captureRetention: true, guard: () => current(job) && isCurrent() });
     if (!current(job)) return;
+    checkBody();
     if (!savedSnapshot) throw new Error('Could not save rating snapshot');
-    await outbox.reconcileRatings(session, reconciled, favoriteIds, dislikes);
+    const ids = await outbox.reconcileRatings(session, reconciled, favoriteIds, dislikes);
     if (!current(job)) return;
+    rememberProjection(job, body.key, savedSnapshot.snapshot, ids, favoriteIds);
   }
   // A rating commit during SQLite reconciliation also belongs in this projection.
   const ratings = await getRatingOverlay(session);
   if (!current(job)) return;
+  checkBody();
   const unchangedPlayback = Boolean(unchanged && !ratings.length);
   job.hasRefreshed = true;
-  notify(job, {
+  notifyOfflineIndex({
     type: 'ratings-refreshed',
+    session,
     unchangedPlayback,
-    favorites,
+    bodyKey: body.key,
+    get favorites() { return body.tracks; },
     favoriteIds,
     dislikes,
     overlay: ratings,
@@ -230,7 +265,7 @@ async function refreshRatings(job, feedbackOnly) {
   });
   // Keep version hints for the collection pass sharing this drain. The
   // durable display DTO deliberately does not contain content_version.
-  return { unchangedPlayback, isCurrent, favorites, savedSnapshot };
+  return { unchangedPlayback, isCurrent, get favorites() { return body.tracks; }, savedSnapshot };
 }
 
 function schedule(job, dueAt) {

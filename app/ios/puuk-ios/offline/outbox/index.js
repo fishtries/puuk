@@ -166,6 +166,9 @@ export function createOfflineOutbox({
     readRatingSnapshot: (session) =>
       write(session, () => storage.readRatingSnapshot(session)),
 
+    readDislikeState: (session) =>
+      write(session, () => storage.readDislikeState(session)),
+
     reconcileRatings: (session, ratings, favoriteIds, dislikes) =>
       write(session, () =>
         storage.reconcileRatings(session, ratings, favoriteIds, dislikes),

@@ -2,7 +2,7 @@ import { Request, Response } from 'whatwg-fetch';
 import {
   SERVER_URL, addSessionListener, authFetch, getAuthSessionGeneration, getCachedUser,
 } from '../api';
-import { clearFavoritesResponse, fetchConditionalJson, fetchFavorites, fetchFavoritesPreview } from '../conditionalJson';
+import { clearFavoritesResponse, fetchConditionalJson, fetchFavorites, fetchFavoritesPreview, fetchOutboxFavorites } from '../conditionalJson';
 
 jest.mock('../api', () => ({
   SERVER_URL: 'https://one.test',
@@ -127,6 +127,29 @@ test.each([true, false])('a home preview reads only the concurrent outbox body, 
   authFetch.mockResolvedValueOnce(full([]));
   expect(await preview()).toEqual([]);
   expect(sentTag()).toBeUndefined();
+});
+
+test('only revalidation of the very same body can reuse the outbox projection', async () => {
+  authFetch.mockResolvedValueOnce(full()).mockResolvedValueOnce(hit())
+    .mockResolvedValueOnce(full([{ id: 'different' }])).mockResolvedValueOnce(full());
+  const first = await fetchOutboxFavorites(owner);
+  const key = first.key;
+  expect(key).toBeDefined();
+  first.tracks[0].artists[0].name = 'edited';
+  const second = await fetchOutboxFavorites(owner);
+  expect(second.tracks).toEqual(tracks);
+  expect(second.key).toBe(key);
+  // A new 200 replaces the body even if its validator was reused.
+  expect((await fetchOutboxFavorites(owner)).key).not.toBe(key);
+  clearFavoritesResponse();
+  expect((await fetchOutboxFavorites(owner)).key).not.toBe(key);
+});
+
+test('no response identity for unvalidated bodies or bodies above the size limit', async () => {
+  authFetch.mockResolvedValueOnce(new Response(JSON.stringify(tracks), { status: 200 }))
+    .mockResolvedValueOnce(full([{ id: 'huge', title: 'a'.repeat(2 * 1024 * 1024) }]));
+  expect((await fetchOutboxFavorites(owner)).key).toBeUndefined();
+  expect((await fetchOutboxFavorites(owner)).key).toBeUndefined();
 });
 
 test('a preview can share a validated 304 but cannot mutate the retained body', async () => {

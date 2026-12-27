@@ -65,6 +65,7 @@ const MAX_FAVORITES_CHARS = 2 * 1024 * 1024;
 let favorites;
 let pendingRatings;
 let sequence = 0;
+let clearGeneration = 0;
 // A new request owns the next ETag, but a failed background refresh must
 // not discard a useful response from Home on an otherwise empty device.
 let minimumPreview = 0;
@@ -75,6 +76,7 @@ export function clearFavoritesResponse({ serverUrl, userId } = {}) {
   if (profile && serverUrl && profile.origin !== serverUrl) return;
   if (profile && userId != null && profile.userId !== String(userId).trim()) return;
   minimumPreview = ++sequence;
+  clearGeneration++;
   favorites = null;
   pendingRatings = null;
 }
@@ -92,7 +94,14 @@ async function readFavorites(endpoint, options, profile, request, share) {
   if (notModified) {
     assertCurrent(validator, options?.signal);
     minimumPreview = Math.max(minimumPreview, request);
-    return { tracks: JSON.parse(previous.text), text: previous.text };
+    // A playback receipt often needs only the identity of an already
+    // validated array. Decode once, on demand, independently for each read.
+    let tracks;
+    return {
+      key: previous.key,
+      text: previous.text,
+      get tracks() { return tracks ??= JSON.parse(previous.text); },
+    };
   }
   if (request === sequence) favorites = null;
   if (!response.ok) {
@@ -105,7 +114,8 @@ async function readFavorites(endpoint, options, profile, request, share) {
   if (Array.isArray(tracks)) {
     minimumPreview = Math.max(minimumPreview, request);
     if (validator && request === sequence && text.length <= MAX_FAVORITES_CHARS) {
-      favorites = { validator, text };
+      favorites = { validator, text, key: {} };
+      return { key: favorites.key, tracks, text };
     }
   }
   return { tracks, text };
@@ -175,7 +185,7 @@ export async function fetchFavoritesPreview(owner, options) {
   };
 }
 
-export async function fetchFavorites(owner, options, endpoint = FAVORITES, purpose) {
+async function requestFavorites(owner, options, endpoint, purpose) {
   const profile = checkedProfile(owner);
   const signal = options?.signal;
   assertCurrent(profile, signal);
@@ -186,8 +196,25 @@ export async function fetchFavorites(owner, options, endpoint = FAVORITES, purpo
   const promise = readFavorites(endpoint, options, profile, request, share);
   if (share) pendingRatings = { request, profile, signal, promise };
   try {
-    return (await promise).tracks;
+    return await promise;
   } finally {
     if (pendingRatings?.request === request) pendingRatings = null;
   }
+}
+
+export async function fetchFavorites(owner, options, endpoint = FAVORITES, purpose) {
+  return (await requestFavorites(owner, options, endpoint, purpose)).tracks;
+}
+
+// The key identifies one retained body, never an ETag or an account. A new
+// 200 always has a new identity, even if its validator was reused.
+export async function fetchOutboxFavorites(owner, options) {
+  const generation = clearGeneration;
+  const isCurrent = () => generation === clearGeneration;
+  const body = await requestFavorites(owner, options, owner.origin + FAVORITES, 'outbox');
+  // A preview can share the pending wire data. Keep unbounded text out of
+  // the receipt returned to the collection and its listeners.
+  return body.key
+    ? { key: body.key, isCurrent, get tracks() { return body.tracks; } }
+    : { isCurrent, tracks: body.tracks };
 }

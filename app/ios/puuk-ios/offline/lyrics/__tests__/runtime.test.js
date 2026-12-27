@@ -2,7 +2,7 @@ import { createMediaSync } from '../../mediaSync';
 
 const flush = async () => { for (let i = 0; i < 20; i += 1) await Promise.resolve(); };
 
-function setup() {
+function setup(initialState = 'active') {
   const session = { owner: { origin: 'server', userId: '1' }, activationId: 'a', generation: 1 };
   const key = { owner: session.owner, trackId: 'track', contentVersion: 'a'.repeat(64) };
   let current = session;
@@ -14,17 +14,137 @@ function setup() {
     local = 'ready';
     return { state: local };
   });
+  const listUnknown = jest.fn(async () => local === 'unknown' ? [key] : []);
   const start = createMediaSync({
     getSession: () => current, isCurrent: s => s === current,
-    listUnknown: jest.fn(async () => local === 'unknown' ? [key] : []), refresh,
+    listUnknown, refresh, getAppState: () => initialState,
     subscribeIndex: fn => { index = fn; return () => {}; },
     subscribeNetwork: fn => { network = fn; return () => {}; },
     getNetwork: () => ({ isConnected: online }),
     subscribeAppState: fn => { app = fn; return () => {}; },
   });
-  return { session, key, refresh, start, index: e => index(e), network: value => { online = value; network({ isConnected: value }); },
+  return { session, key, refresh, start, listUnknown, index: e => index(e), network: value => { online = value; network({ isConnected: value }); },
     app: state => app(state), local: () => local, changeOwner: () => { current = null; } };
 }
+
+test.each(['background', 'inactive'])('an iOS %s launch defers repairs until foreground', async initialState => {
+  const t = setup(initialState);
+  const stop = t.start();
+  try {
+    t.index({ type: 'published', session: t.session, mediaKey: t.key });
+    t.network(false);
+    t.network(true);
+    await flush();
+    expect(t.listUnknown).not.toHaveBeenCalled();
+    expect(t.refresh).not.toHaveBeenCalled();
+    t.app('active');
+    await flush();
+    t.app('active');
+    await flush();
+    expect(t.listUnknown).toHaveBeenCalledTimes(1);
+    expect(t.refresh).toHaveBeenCalledTimes(1);
+  } finally { stop(); }
+});
+
+test('new audio arriving during an empty scan starts without a batch delay', async () => {
+  const t = setup();
+  let release;
+  t.listUnknown.mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
+  const stop = t.start();
+  try {
+    t.index({ type: 'published', session: t.session, mediaKey: t.key });
+    release([]);
+    await flush();
+    expect(t.refresh).toHaveBeenCalledTimes(1);
+  } finally { stop(); }
+});
+
+test('new audio starts immediately without spending or postponing the next repair batch', async () => {
+  jest.useFakeTimers();
+  const t = setup();
+  const key = trackId => ({ ...t.key, trackId });
+  const rows = Array.from({ length: 105 }, (_, i) => key(String(i).padStart(3, '0')));
+  t.listUnknown.mockImplementation(async (_, cursor, limit) =>
+    rows.filter(row => row.trackId > cursor).slice(0, limit));
+  const stop = t.start();
+  try {
+    await jest.advanceTimersByTimeAsync(0);
+    expect(t.refresh).toHaveBeenCalledTimes(50);
+    for (let i = 0; i < 4; i++) {
+      await jest.advanceTimersByTimeAsync(200);
+      const mediaKey = key('new-' + i);
+      t.index({ type: 'published', session: t.session, mediaKey });
+      await flush();
+      expect(t.refresh.mock.lastCall[1]).toBe(mediaKey);
+    }
+    await jest.advanceTimersByTimeAsync(199);
+    expect(t.refresh).toHaveBeenCalledTimes(54);
+    await jest.advanceTimersByTimeAsync(1);
+    expect(t.refresh).toHaveBeenCalledTimes(104);
+    await jest.advanceTimersByTimeAsync(1000);
+    expect(t.refresh.mock.calls.slice(54).map(call => call[1])).toEqual(rows.slice(50));
+  } finally {
+    stop();
+    jest.useRealTimers();
+  }
+});
+
+test('an interrupted priority request returns to the newest rows on foreground', async () => {
+  jest.useFakeTimers();
+  const t = setup();
+  const rows = Array.from({ length: 51 }, (_, i) => ({ ...t.key, trackId: String(i + 1).padStart(3, '0') }));
+  const fresh = { ...t.key, trackId: '000' };
+  t.listUnknown.mockImplementation(async (_, cursor, limit) =>
+    rows.filter(row => row.trackId > cursor).slice(0, limit));
+  const stop = t.start();
+  try {
+    await jest.advanceTimersByTimeAsync(0);
+    let release;
+    t.refresh.mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
+    rows.unshift(fresh);
+    t.index({ type: 'published', session: t.session, mediaKey: fresh });
+    t.app('background');
+    expect(t.refresh.mock.lastCall[2].signal.aborted).toBe(true);
+    t.app('active');
+    release();
+    await jest.advanceTimersByTimeAsync(0);
+    expect(t.refresh.mock.calls[51][1]).toEqual(fresh);
+  } finally {
+    stop();
+    jest.useRealTimers();
+  }
+});
+
+test('a burst overflowing the priority queue during a repair restarts from the newest rows', async () => {
+  jest.useFakeTimers();
+  const t = setup();
+  const key = id => ({ ...t.key, trackId: String(id).padStart(3, '0') });
+  const rows = [key(100), key(101)];
+  const done = new Set();
+  let release;
+  t.listUnknown.mockImplementation(async (_, cursor, limit) =>
+    rows.filter(row => row.trackId > cursor && !done.has(row.trackId)).slice(0, limit));
+  t.refresh.mockImplementation(async (_, row) => {
+    if (row.trackId === '100') await new Promise(resolve => { release = resolve; });
+    done.add(row.trackId);
+  });
+  const stop = t.start();
+  try {
+    await flush();
+    for (let i = 51; i >= 1; i--) {
+      const mediaKey = key(i);
+      rows.unshift(mediaKey);
+      t.index({ type: 'published', session: t.session, mediaKey });
+    }
+    release();
+    await jest.advanceTimersByTimeAsync(2000);
+    expect(done).toEqual(new Set(rows.map(row => row.trackId)));
+    expect(t.refresh).toHaveBeenCalledTimes(rows.length);
+  } finally {
+    stop();
+    jest.useRealTimers();
+  }
+});
 
 test('publication failure is recovered on reconnect without opening the player', async () => {
   const t = setup(); const stop = t.start(); await flush();

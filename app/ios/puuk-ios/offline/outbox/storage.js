@@ -1,3 +1,5 @@
+import { bindJson } from '../collectionSnapshot';
+
 const schema = [
   `CREATE TABLE IF NOT EXISTS outbox_rating (
     owner TEXT NOT NULL, track_id TEXT NOT NULL, operation_id TEXT NOT NULL,
@@ -33,6 +35,8 @@ const eligible = `FROM outbox_entry e
   ))`;
 const dueAt = 'max(e.due_at, coalesce(c.due_at,0))';
 const ratingColumns = 'rating, revision, state, operation_id AS operationId';
+const overlayRows = `FROM outbox_rating r LEFT JOIN outbox_rating_projection p USING (owner, track_id)
+  WHERE r.owner=? AND (p.track_id IS NOT NULL OR r.state='pending')`;
 const MAX_LISTENING_ENTRIES = 10000;
 
 export function createSQLiteOutboxStorage({ transaction }) {
@@ -52,9 +56,7 @@ export function createSQLiteOutboxStorage({ transaction }) {
       transact(session, (sql, owner) =>
         sql
           .getAllSync(
-            `SELECT track_id AS trackId, ${ratingColumns}, p.track
-          FROM outbox_rating r LEFT JOIN outbox_rating_projection p USING (owner, track_id)
-          WHERE r.owner=? AND (p.track_id IS NOT NULL OR r.state='pending')
+            `SELECT track_id AS trackId, ${ratingColumns}, p.track ${overlayRows}
             ${trackId == null ? '' : 'AND r.track_id=?'}`,
             owner,
             ...(trackId == null ? [] : [trackId]),
@@ -64,6 +66,23 @@ export function createSQLiteOutboxStorage({ transaction }) {
             track: row.track && JSON.parse(row.track),
           })),
       ),
+
+    // Wave reprioritizes on every completed transfer. Keep the same overlay
+    // and activation check without loading favorite IDs or track metadata.
+    readDislikeState: (session) =>
+      transact(session, (sql, owner) => {
+        const snapshot = sql.getFirstSync(
+          'SELECT dislikes FROM outbox_rating_snapshot WHERE owner=?',
+          owner,
+        );
+        return {
+          dislikes: snapshot ? JSON.parse(snapshot.dislikes) : [],
+          ratings: sql.getAllSync(
+            `SELECT track_id AS trackId, rating, state ${overlayRows}`,
+            owner,
+          ),
+        };
+      }),
 
     readRatingSnapshot: (session) =>
       transact(session, (sql, owner) => {
@@ -81,11 +100,12 @@ export function createSQLiteOutboxStorage({ transaction }) {
 
     reconcileRatings: (session, ratings, favoriteIds, dislikes) =>
       transact(session, (sql, owner) => {
+        const ids = bindJson(JSON.stringify(favoriteIds));
         sql.runSync(
-          'INSERT OR REPLACE INTO outbox_rating_snapshot VALUES (?,?,?)',
+          'INSERT OR REPLACE INTO outbox_rating_snapshot VALUES (?,CAST(? AS TEXT),CAST(? AS TEXT))',
           owner,
-          JSON.stringify(favoriteIds),
-          JSON.stringify(dislikes),
+          ids,
+          bindJson(JSON.stringify(dislikes)),
         );
         for (const { trackId, operationId } of ratings) {
           sql.runSync(
@@ -99,6 +119,7 @@ export function createSQLiteOutboxStorage({ transaction }) {
             operationId,
           );
         }
+        return ids;
       }),
 
     getRating: (session, trackId) =>
