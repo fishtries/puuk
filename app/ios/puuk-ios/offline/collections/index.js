@@ -148,6 +148,13 @@ async function reconcileTracks(session, db, owner, ids, readMediaKey, files, ret
   // Most operations below resume as microtasks around synchronous SQLite/file reads.
   // Give queued touches a turn while restoring a large library.
   const committedRevision = cleanupRevision;
+  // A large synchronous commit may already have used this JS turn. Let
+  // touches through before the file checks. A cleanup while yielding must
+  // still invalidate the hints from that commit.
+  if (retained && retained.byId.size >= REASON_WRITE_SIZE) {
+    await new Promise(resolve => setTimeout(resolve, 0));
+    if (!isOfflineSessionCurrent(session)) return;
+  }
   const excluded = await excludedDownloads(session);
   const all = Array.isArray(ids) ? ids : [...ids];
   if (!usableFiles(session, files)) files = null;
@@ -275,15 +282,31 @@ function restoreExcluded(db, owner, batch) {
   for (const trackId of batch) if (restored.has(trackId)) notePlayableChange(trackId);
 }
 
+// jsonb_each avoids converting each object back to text just to read its
+// ID. Older SQLite builds still use json_each. Keep persisted track JSON
+// as TEXT in both cases and probe once per open connection.
+const supportsBinary = new WeakMap();
+function canReadBinary(db) {
+  if (!supportsBinary.has(db)) {
+    try {
+      supportsBinary.set(db, db.getFirstSync("SELECT json(value) AS doc FROM jsonb_each('[{}]')").doc === '{}');
+    } catch {
+      supportsBinary.set(db, false);
+    }
+  }
+  return supportsBinary.get(db);
+}
+
 function writeReasons(db, owner, kind, id, tracks, includeExcluded, fromSnapshot) {
   // A large, exact display snapshot with unique string IDs can stay in
   // SQLite. Overlays, duplicate occurrences and key conversions use the
   // canonical per-ID map below so that the last metadata always wins.
   if (fromSnapshot && !includeExcluded && tracks.size >= REASON_WRITE_SIZE) {
+    const binary = canReadBinary(db);
     db.runSync(
       `INSERT INTO retention_reason (owner, track_id, kind, id, track)
-       SELECT c.owner, json_extract(item.value,'$.id'), c.kind, c.id, item.value
-       FROM collection c, json_each(c.tracks) item
+       SELECT c.owner, json_extract(item.value,'$.id'), c.kind, c.id, ${binary ? 'json(item.value)' : 'item.value'}
+       FROM collection c, ${binary ? 'jsonb_each' : 'json_each'}(c.tracks) item
        WHERE c.owner=? AND c.kind=? AND c.id=?
        ON CONFLICT(owner, track_id, kind, id) DO UPDATE SET track=excluded.track
        WHERE retention_reason.track IS NOT excluded.track`,
@@ -391,8 +414,12 @@ export function saveOfflineCollection(
           bound,
           nextCollectionRevision(db, owner, kind, id),
         );
-      affected = new Set(old);
-      for (const trackId of byId.keys()) affected.add(trackId);
+      // On first save the ordered keys already contain each track once.
+      if (!old.length) affected = [...byId.keys()];
+      else {
+        affected = new Set(old);
+        for (const trackId of byId.keys()) affected.add(trackId);
+      }
       removeReasons(db, owner, kind, id, old, selected ? byId : null);
       if (selected) {
         db.runSync(

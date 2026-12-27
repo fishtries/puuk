@@ -233,7 +233,20 @@ test('restores a large collection in batches and preserves repeated entries acro
   expect(write.mock.calls.filter(([sql]) => sql.startsWith('INSERT INTO retention_reason'))).toHaveLength(3);
 });
 
-test('large unique snapshots project exact display JSON directly, including escaped metadata', async () => {
+test.each([true, false])('large unique snapshots store exact display JSON, native JSONB enabled=%s', async binary => {
+  let available = false;
+  try {
+    available = mockDb.getFirstSync("SELECT json(value) AS doc FROM jsonb_each('[{}]')").doc === '{}';
+  } catch { /* also exercise the fallback on older SQLite versions */ }
+  const query = mockDb.getFirstSync;
+  const probe = jest.fn();
+  mockDb.getFirstSync = (sql, ...args) => {
+    if (sql.includes('jsonb_each')) {
+      probe();
+      if (!binary) throw new Error('no such table: jsonb_each');
+    }
+    return query(sql, ...args);
+  };
   const tracks = Array.from({ length: 520 }, (_, i) => ({
     id: 't-' + i,
     title: 'Трек «' + i + '» 🎧\t "test"\n\u0000',
@@ -244,15 +257,22 @@ test('large unique snapshots project exact display JSON directly, including esca
   await saveOfflineCollection(session, a, { title: 'Big', tracks }, { files: watcher() });
   const inserted = write.mock.calls.filter(([sql]) => sql.startsWith('INSERT INTO retention_reason'));
   expect(inserted).toHaveLength(1);
-  expect(inserted[0][0]).toContain('json_each');
+  expect(inserted[0][0]).toContain(binary && available ? 'jsonb_each(' : 'json_each(');
   const expected = tracks.map(({ id, title }) => JSON.stringify({ id, title }));
   const saved = mockDb.getAllSync('SELECT track FROM retention_reason ORDER BY rowid');
   expect(saved.map(row => row.track)).toEqual(expected);
   expect(mockDb.getFirstSync('SELECT tracks FROM collection').tracks).toBe('[' + expected.join(',') + ']');
+  expect(mockDb.getFirstSync("SELECT count(*) AS n FROM retention_reason WHERE typeof(track) <> 'text'").n).toBe(0);
+  const changed = [...tracks].reverse();
+  changed[1] = { ...changed[1], title: 'Новое название 🎸' };
+  await saveOfflineCollection(session, a, { title: 'New', tracks: changed }, { files: watcher() });
+  expect(probe).toHaveBeenCalledTimes(1);
+  expect(JSON.parse(mockDb.getFirstSync('SELECT track FROM retention_reason WHERE track_id=?', changed[1].id).track))
+    .toEqual({ id: changed[1].id, title: changed[1].title });
   write.mockClear();
   tracks[0] = { ...tracks[0], id: 'юникод' };
   await saveOfflineCollection(session, a, { title: 'Other', tracks }, { files: watcher() });
-  expect(write.mock.calls.some(([sql]) => sql.includes('json_each'))).toBe(false);
+  expect(write.mock.calls.some(([sql]) => /jsonb?_each/.test(sql))).toBe(false);
   expect(await listReasonTracks(session, a)).toContain('юникод');
   expect(await listReasonTracks(session, a)).not.toContain('t-0');
 });
