@@ -59,6 +59,7 @@ let run;
 let stopSync;
 let favoritesSnapshotRevision = 0;
 
+const LARGE_LIST = 4096;
 const online = () => getCurrentNetworkPolicy()?.isConnected !== false;
 const current = (job) => run === job && isOfflineSessionCurrent(job.session);
 const notify = (job, event) => {
@@ -68,17 +69,16 @@ const notify = (job, event) => {
 export const getRatingOverlay = (session, trackId) => outbox.listRatingOverlay(session, trackId);
 
 export function overlayFavoriteTracks(tracks, ratings) {
-  const byId = new Map(
-    tracks.map((track) => [String(getTrackId(track)), track]),
-  );
+  const byId = new Map();
+  for (const track of tracks) byId.set(String(getTrackId(track)), track);
   for (const { trackId, rating, track, state } of ratings) {
     if (state === 'failed') continue;
     if (rating !== 'like' || state === 'missing') byId.delete(trackId);
     else if (!byId.has(trackId) && track) byId.set(trackId, track);
   }
-  return [...byId.values()].map((track) =>
-    track.is_liked ? track : { ...track, is_liked: true },
-  );
+  const result = [];
+  for (const track of byId.values()) result.push(track.is_liked ? track : { ...track, is_liked: true });
+  return result;
 }
 
 // Only rating events carry enough information to update a visible favorites list.
@@ -179,10 +179,10 @@ async function matchesSavedRatings(job, body, previous, favoriteIds, dislikes) {
   const { session } = job;
   let snapshot = previous?.snapshot;
   if (snapshot == null) {
-    // Untagged, superseded or large responses still get a full comparison.
-    // Slice their display conversion just like the first collection save.
-    const prepared = await prepareCollection(body.tracks, body.tracks, {
-      normalize: displayTrack, current: () => current(job),
+    // Compare the full display snapshot, without building a second map of
+    // retention reasons. The stored snapshot is independent of membership.
+    const prepared = await prepareCollection([], body.tracks, {
+      normalize: displayTrack, current: () => current(job) && body.isCurrent(),
     });
     if (!prepared || !current(job)) return false;
     snapshot = bindJson(prepared.snapshot);
@@ -190,6 +190,12 @@ async function matchesSavedRatings(job, body, previous, favoriteIds, dislikes) {
   const { kind, collectionId } = FAVORITES_COLLECTION;
   const ids = previous?.ids ?? bindJson(JSON.stringify(favoriteIds));
   const blocked = bindJson(JSON.stringify(dislikes));
+  // Let the UI run between encoding the full response and publishing it.
+  // Read both database rows after yielding, so a local edit wins the race.
+  if (!previous && favoriteIds.length >= LARGE_LIST) {
+    await new Promise(resolve => setTimeout(resolve, 0));
+    if (!current(job) || !body.isCurrent()) return false;
+  }
   const matches = await transaction(session, (db) => Boolean(db.getFirstSync(
     `SELECT 1 FROM collection c JOIN outbox_rating_snapshot r USING (owner)
      WHERE c.owner=? AND c.kind=? AND c.id=? AND c.tracks=CAST(? AS TEXT)
@@ -224,7 +230,15 @@ async function refreshRatings(job, feedbackOnly) {
   if (!current(job)) return;
   const reconciled = before.filter((rating) => rating.state !== 'pending');
   const previous = body.key && body.key === job.projection?.bodyKey ? job.projection : null;
-  const favoriteIds = previous ? previous.favoriteIds.slice() : body.tracks.map(getTrackId).map(String);
+  // After a large full response, separate parsing from projecting track IDs.
+  if (!previous && body.tracks.length >= LARGE_LIST) {
+    await new Promise(resolve => setTimeout(resolve, 0));
+    if (!current(job)) return;
+    checkBody();
+  }
+  const favoriteIds = previous
+    ? previous.favoriteIds.slice()
+    : body.tracks.map(track => String(getTrackId(track)));
   const unchanged = feedbackOnly && job.hasRefreshed && !before.length &&
     await matchesSavedRatings(job, body, previous, favoriteIds, dislikes);
   if (!current(job)) return;

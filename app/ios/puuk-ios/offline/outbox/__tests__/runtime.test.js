@@ -190,6 +190,60 @@ test('unchanged playback still checks both ratings and publishes ordered events 
   expect(saveCollection).toHaveBeenCalledTimes(4);
 });
 
+test('a large response yields before projection and cannot overwrite a local clear', async () => {
+  const tracks = Array.from({ length: 4096 }, (_, i) => ({ id: String(i), title: 'Item ' + i }));
+  authFetch.mockImplementation(async url => response(url.endsWith('/favorites') ? tracks : []));
+  stop = startOutboxSync();
+  reconnect();
+  await flush();
+  expect(authFetch).toHaveBeenCalledTimes(2);
+  expect(saveCollection).not.toHaveBeenCalled();
+  clearFavoritesResponse();
+  await jest.advanceTimersByTimeAsync(10);
+  await flush();
+  expect(saveCollection).not.toHaveBeenCalled();
+  expect(mockChanges.some(event => event.type === 'ratings-refreshed')).toBe(false);
+});
+
+test('a large untagged response still compares metadata, repeated IDs and order before reuse', async () => {
+  let tracks = Array.from({ length: 4300 }, (_, i) => ({ id: String(i % 4230), title: 'Track ' + i }));
+  saveCollection.mockImplementation(async ({ owner }, { kind, collectionId }, { tracks }) => {
+    mockDb.prepare('INSERT OR REPLACE INTO collection VALUES (?,?,?,?)').run(
+      JSON.stringify([owner.origin, owner.userId]), kind, collectionId, JSON.stringify(tracks),
+    );
+    return true;
+  });
+  authFetch.mockImplementation(async (url, { method, body }) =>
+    method === 'PUT' ? response({ ...body, status: 'ok' })
+      : response(url.endsWith('/favorites') ? tracks : []));
+  const play = async id => {
+    mockChanges.length = 0;
+    await recordOutcome(ownerA, {
+      trackId: 'one', playbackId: id, context: 'manual', outcome: 'finish',
+      occurredAt: new Date().toISOString(), listenDurationMs: 2000, trackDurationMs: 2000,
+    });
+    await flush();
+    await jest.advanceTimersByTimeAsync(80);
+    await flush();
+    const refreshed = mockChanges.find(event => event.type === 'ratings-refreshed');
+    expect(refreshed.favoriteIds).toEqual(tracks.map(t => t.id));
+    return refreshed.unchangedPlayback;
+  };
+  stop = startOutboxSync();
+  reconnect();
+  await flush();
+  await jest.advanceTimersByTimeAsync(10);
+  expect(saveCollection).toHaveBeenCalledTimes(1);
+  expect(await play('repeat-large')).toBe(true);
+  tracks = tracks.slice();
+  tracks[0] = { ...tracks[0], title: 'Изменение 🎧' };
+  expect(await play('rename-first-duplicate')).toBe(false);
+  tracks.reverse();
+  expect(await play('reorder-large')).toBe(false);
+  expect(await play('exact-again')).toBe(true);
+  expect(saveCollection).toHaveBeenCalledTimes(3);
+});
+
 test('a 304 defers the full list but still repairs either SQLite row and honors fresh metadata', async () => {
   getAuthSessionGeneration.mockReturnValue(1);
   getCachedUser.mockReturnValue({ id: 1 });
