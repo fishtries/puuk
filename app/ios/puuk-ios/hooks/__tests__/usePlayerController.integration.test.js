@@ -310,7 +310,7 @@ describe('usePlayerController with accepted real coordinator', () => {
     };
     cache = {
       getCachedUri: () => null,
-      setProtectedTrackIds: jest.fn(),
+      setProtectedQueue: jest.fn(),
       invalidate: jest.fn().mockResolvedValue(true),
     };
     mockCoordinator = new PlaybackCoordinator({

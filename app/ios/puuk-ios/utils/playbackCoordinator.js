@@ -169,6 +169,7 @@ export class PlaybackCoordinator {
     this.mediaDelivery = options.resolveMedia ? null : (options.mediaDelivery || mediaDelivery);
     this.resolveMedia = options.resolveMedia || ((track, opts) => this.mediaDelivery.resolve(track, opts));
     this._mediaController = null;
+    this._lockCoverController = null;
     this._mediaDescriptor = null;
     this.cache = options.cache || defaultAudioCache;
     this.scheduler = options.scheduler || defaultPreloadScheduler;
@@ -260,7 +261,7 @@ export class PlaybackCoordinator {
     this._getHeadersAsyncFn = null;
 
     // Timers
-    this._stallTimer = null;
+    this._stallWatchdog = null;
     this._activeRetryPromise = null;
     this._manualRetryToken = null;
 
@@ -318,40 +319,49 @@ export class PlaybackCoordinator {
     return this.identityAvailable;
   }
   _clearStallWatchdog() {
-    if (this._stallTimer) {
-      clearTimeout(this._stallTimer);
-      this._stallTimer = null;
-    }
+    if (!this._stallWatchdog) return;
+    clearTimeout(this._stallWatchdog.timer);
+    this._stallWatchdog = null;
   }
 
-  _armStallWatchdog(attemptId, requestId) {
-    this._clearStallWatchdog();
+  _armStallWatchdog(attemptId, requestId, now) {
     if (!this.identityAvailable) {
+      this._clearStallWatchdog();
       return;
     }
-    // The native item stays installed and owns buffering and resumption.
-    this._stallTimer = setTimeout(() => {
-      this._stallTimer = null;
-      if (
-        this.current.sourceAttemptId === attemptId &&
-        this.current.requestId === requestId &&
-        this.current.intent === 'play'
-      ) {
-        this.current.status = 'stalled';
-        this.networkStatus = 'slow';
-        if (
-          this.scheduler &&
-          typeof this.scheduler.setPlaybackPressure === 'function'
-        ) {
-          this.scheduler.setPlaybackPressure({
-            requestId: this.current.requestId,
-            phase: 'stalled',
-          });
-        }
-        this._recordDiagnostic('stall_timeout_fired');
-        this._notifyState();
+    // Each confirmed sample moves the deadline. Only cross the native timer
+    // boundary when the previous deadline arrives or the source changes.
+    const deadline = now + this.stallTimeoutMs;
+    const current = this._stallWatchdog;
+    if (current && current.attemptId === attemptId && current.requestId === requestId) {
+      current.deadline = deadline;
+      return;
+    }
+    this._clearStallWatchdog();
+    const watch = { attemptId, requestId, deadline, timer: null };
+    this._stallWatchdog = watch;
+    const check = () => {
+      // A queued callback from before pause/retry must not touch its successor.
+      if (this._stallWatchdog !== watch) return;
+      if (this.current.sourceAttemptId !== attemptId ||
+          this.current.requestId !== requestId || this.current.intent !== 'play') {
+        this._stallWatchdog = null;
+        return;
       }
-    }, this.stallTimeoutMs);
+      const remaining = watch.deadline - this.clock();
+      if (remaining > 0) {
+        watch.timer = setTimeout(check, Math.ceil(remaining));
+        return;
+      }
+      this._stallWatchdog = null;
+      // The native item stays installed and owns buffering and resumption.
+      this.current.status = 'stalled';
+      this.networkStatus = 'slow';
+      this.scheduler?.setPlaybackPressure?.({ requestId, phase: 'stalled' });
+      this._recordDiagnostic('stall_timeout_fired');
+      this._notifyState();
+    };
+    watch.timer = setTimeout(check, this.stallTimeoutMs);
   }
 
   _cancelRetry(reason = 'cancelled') {
@@ -423,8 +433,16 @@ export class PlaybackCoordinator {
   }
 
   foreground() {
+    if (this.cache.foreground === true) return;
     this.mediaDelivery?.clearForAppStateChange?.();
     this.cache.setForeground?.(true);
+    if (!this.current.requestId || !this.currentPlayUri || this.current.status === 'idle' || this.current.error ||
+        !areTrackIdsEqual(this.currentTrack, this.current.trackId)) return;
+    const cacheOptions = this.current.source === 'remote' && !this.bypassCache
+      ? { headers: this._currentSourceHeaders }
+      : null;
+    this.scheduler.resumeForeground?.(this.currentTrack, cacheOptions);
+    if (this.upNextQueue[0]?.coverArt) prefetchCover(this.upNextQueue[0].coverArt);
   }
 
   _terminateWithError(error, { holdTrack = false } = {}) {
@@ -597,6 +615,7 @@ export class PlaybackCoordinator {
     this._pendingStartRevision = null;
     this._startAfterSeek = null;
     this._mediaController?.abort();
+    this._lockCoverController?.abort();
     this._mediaDescriptor = null;
     this.playbackGeneration += 1;
     this._clearStallWatchdog();
@@ -1277,6 +1296,10 @@ export class PlaybackCoordinator {
         this.current.intent = 'play';
         this.current.status = 'starting'; // Remains starting until progress confirms audio!
         this._confirmedPlaybackStarted = false;
+        // A lock-screen Play starts a fresh stability window just like a
+        // foreground Play. Pre-pause progress cannot confirm the new intent.
+        this._hasStableProof = false;
+        this._progressEvents = [];
         if (
           this.scheduler &&
           typeof this.scheduler.setPlaybackPressure === 'function'
@@ -1383,7 +1406,7 @@ export class PlaybackCoordinator {
       isAdvancingTime;
 
     if (isConfirmedProgress) {
-      const sampleTime = this._hasStableProof ? null : this.clock();
+      const sampleTime = this.clock();
       const stateChanged = this.current.status !== 'playing' ||
         this.networkStatus !== 'good' || !this._confirmedPlaybackStarted;
       this.current.positionSeconds = event.currentTime;
@@ -1413,9 +1436,9 @@ export class PlaybackCoordinator {
       }
       this.current.status = 'playing';
       this.networkStatus = 'good';
-      this._armStallWatchdog(this.current.sourceAttemptId, this.current.requestId);
+      this._armStallWatchdog(this.current.sourceAttemptId, this.current.requestId, sampleTime);
 
-      if (sampleTime != null) {
+      if (!this._hasStableProof) {
         this._progressEvents.push({ time: sampleTime, position: event.currentTime });
         this._progressEvents = this._progressEvents.filter(
           (e) => sampleTime - e.time <= 10000,
@@ -1791,6 +1814,7 @@ export class PlaybackCoordinator {
 
     // 4. Generation token защиты от race condition при быстрых переключениях
     this._mediaController?.abort();
+    this._lockCoverController?.abort();
     this._mediaController = new AbortController();
     this.playbackGeneration += 1;
     const currentGeneration = this.playbackGeneration;
@@ -2065,7 +2089,7 @@ export class PlaybackCoordinator {
       }
 
       // Фоновое кеширование текущего трека через scheduler (scheduler управляет задержкой 5с после stable)
-      if (!this.bypassCache) {
+      if (!this.bypassCache && this.cache.foreground !== false) {
         if (
           this.scheduler &&
           typeof this.scheduler.cacheCurrent === 'function'
@@ -2085,7 +2109,7 @@ export class PlaybackCoordinator {
               : this.backgroundCacheDelayMs;
 
           const triggerBackgroundCache = () => {
-            if (!isCurrent()) return;
+            if (!isCurrent() || this.cache.foreground === false) return;
             if (this.cache && typeof this.cache.getOrFetch === 'function') {
               this.cache
                 .getOrFetch(trackIdStr, this._mediaDescriptor, {
@@ -2274,16 +2298,7 @@ export class PlaybackCoordinator {
     this.upNextQueue = Array.isArray(upNextQueue) ? upNextQueue : [];
 
     // Защищаем текущий трек и очередь от LRU вытеснения из кеша
-    if (this.cache && typeof this.cache.setProtectedTrackIds === 'function') {
-      const protectedIds = [];
-      const curId = getTrackId(currentTrack);
-      if (curId !== null) protectedIds.push(curId);
-      for (const t of this.upNextQueue) {
-        const qId = getTrackId(t);
-        if (qId !== null) protectedIds.push(qId);
-      }
-      this.cache.setProtectedTrackIds(protectedIds);
-    }
+    this.cache?.setProtectedQueue?.(currentTrack, this.upNextQueue);
 
     // Синхронизируем планировщик
     this.scheduler.syncQueue(currentTrack, this.upNextQueue, options);
@@ -2295,7 +2310,7 @@ export class PlaybackCoordinator {
     if (nextId !== null) {
       const nextIdStr = String(nextId).trim();
       this.next.trackId = nextIdStr;
-      this.next.status = this.scheduler.getStatus(nextIdStr);
+      this.next.status = this.scheduler.getStatus(nextTrack);
       this.nextTrackStatus = this.next.status;
       const err = this.scheduler.getError(nextIdStr);
       if (err) {
@@ -2328,7 +2343,7 @@ export class PlaybackCoordinator {
     }
 
     // Предзагружаем обложку следующего трека для мгновенного отображения при переключении
-    if (this.upNextQueue.length > 0 && this.upNextQueue[0]?.coverArt) {
+    if (this.cache.foreground !== false && this.upNextQueue[0]?.coverArt) {
       prefetchCover(this.upNextQueue[0].coverArt);
     }
 
@@ -2434,11 +2449,19 @@ export class PlaybackCoordinator {
   async updateLockScreenMetadata(player, track, isCurrent = null, offlineOnly = false) {
     if (!player || typeof player.setActiveForLockScreen !== 'function') return;
     if (isCurrent && !isCurrent()) return;
+    if (this.currentTrack && !areTrackIdsEqual(track, this.currentTrack)) return;
 
+    // Only the private ticket request belongs to this selection. Audio retries
+    // and other consumers of the same cover have independent lifetimes.
+    this._lockCoverController?.abort();
+    const request = new AbortController();
+    this._lockCoverController = request;
     try {
       const generation = getAuthSessionGeneration();
-      const artworkUrl = await resolveLockScreenCover(track?.coverArt, { offlineOnly }).catch(() => undefined);
-      if (generation !== getAuthSessionGeneration()) return;
+      const artworkUrl = await resolveLockScreenCover(track?.coverArt, {
+        offlineOnly, signal: request.signal,
+      }).catch(() => undefined);
+      if (request.signal.aborted || generation !== getAuthSessionGeneration()) return;
       if (isCurrent && !isCurrent()) return;
 
       if (this.currentTrack && !areTrackIdsEqual(track, this.currentTrack)) {
@@ -2463,6 +2486,8 @@ export class PlaybackCoordinator {
         '[Coordinator] Failed to set lock screen controls:',
         err?.message,
       );
+    } finally {
+      if (this._lockCoverController === request) this._lockCoverController = null;
     }
   }
 

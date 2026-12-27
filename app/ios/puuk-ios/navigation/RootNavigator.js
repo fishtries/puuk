@@ -312,6 +312,8 @@ const RootNavigator = React.memo(function RootNavigator({
             <PlaylistScreen
               {...props}
               currentUser={currentUser}
+              playingEntryId={currentTrack?.playlist_entry_id}
+              isCovered={isModalOpen || isPlayerVisible}
               onPlayTrackList={playTrackList}
               onAddToPlaylist={onAddToPlaylist}
               onEditTrack={onEditTrack}

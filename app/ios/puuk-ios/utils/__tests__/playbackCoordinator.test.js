@@ -37,7 +37,7 @@ describe('PlaybackCoordinator', () => {
         Promise.resolve(`file:///mock/${id}.audio`),
       ),
       cancel: jest.fn(),
-      setProtectedTrackIds: jest.fn(),
+      setProtectedQueue: jest.fn(),
     };
 
     schedulerListeners = new Set();
@@ -205,14 +205,15 @@ describe('PlaybackCoordinator', () => {
 
     // Track with id: 0
     coordinator.updateQueue({ id: 1 }, [{ id: 0, title: 'Zero Track' }]);
-    expect(mockScheduler.getStatus).toHaveBeenCalledWith('0');
+    expect(mockScheduler.getStatus).toHaveBeenCalledWith(expect.objectContaining({ id: 0 }));
     expect(coordinator.getState().nextTrackStatus).toBe(
       TRACK_STATUS.DOWNLOADING,
     );
 
     // Track with track_id
-    coordinator.updateQueue({ id: 1 }, [{ track_id: 99, title: 'Track 99' }]);
-    expect(mockScheduler.getStatus).toHaveBeenCalledWith('99');
+    const next = { track_id: 99, title: 'Track 99', content_version: 'b'.repeat(64) };
+    coordinator.updateQueue({ id: 1 }, [next]);
+    expect(mockScheduler.getStatus).toHaveBeenLastCalledWith(next);
   });
 
   test('updateQueue protects currentTrack and queue IDs including legacy track_id and ID 0', async () => {
@@ -221,10 +222,9 @@ describe('PlaybackCoordinator', () => {
       { id: 0 },
     ]);
 
-    expect(mockCache.setProtectedTrackIds).toHaveBeenCalledWith([
-      'legacy-cur',
-      'legacy-q1',
-      0,
+    expect(mockCache.setProtectedQueue).toHaveBeenCalledWith({ track_id: 'legacy-cur' }, [
+      { track_id: 'legacy-q1' },
+      { id: 0 },
     ]);
   });
 
@@ -818,6 +818,39 @@ describe('PlaybackCoordinator', () => {
   });
 
   describe('updateLockScreenMetadata', () => {
+    test('quick skips retire only superseded ticket requests and ignore late replies', async () => {
+      const api = require('../../shared/api/api');
+      const requests = [];
+      const fetch = jest.spyOn(api, 'authFetch').mockImplementation((_path, { signal }) =>
+        new Promise(resolve => { requests.push({ signal, resolve }); }),
+      );
+      try {
+        const pending = [];
+        for (let id = 0; id < 10; id++) {
+          const track = { id, title: 'Song ' + id, coverArt: '/api/cover/' + id };
+          coordinator.currentTrack = track;
+          pending.push(coordinator.updateLockScreenMetadata(mockPlayer, track));
+        }
+        expect(requests).toHaveLength(10);
+        expect(requests.filter(r => !r.signal.aborted)).toEqual([requests[9]]);
+        const json = jest.fn(async () => ({ ticket: 'latest' }));
+        for (const request of requests) request.resolve({ ok: true, json });
+        await Promise.all(pending);
+        expect(json).toHaveBeenCalledTimes(1);
+        expect(mockPlayer.setActiveForLockScreen).toHaveBeenCalledTimes(1);
+        expect(mockPlayer.setActiveForLockScreen).toHaveBeenCalledWith(
+          true, expect.objectContaining({ title: 'Song 9', artworkUrl: expect.stringContaining('ct=latest') }),
+          expect.any(Object),
+        );
+        const last = coordinator.updateLockScreenMetadata(mockPlayer, coordinator.currentTrack);
+        coordinator.cancelCurrent('logout');
+        expect(requests[10].signal.aborted).toBe(true);
+        requests[10].resolve({ ok: true, json });
+        await last;
+        expect(json).toHaveBeenCalledTimes(1);
+      } finally { fetch.mockRestore(); }
+    });
+
     test('does not overwrite lock screen if track is superseded', async () => {
       mockPlayer.setActiveForLockScreen.mockClear();
       coordinator.currentTrack = { id: 2, title: 'Newer Track' };
@@ -2657,6 +2690,95 @@ describe('public Retry with native source and revision guards', () => {
     position = 1;
     emit('progress');
     expect(c.current.status).toBe('playing');
+  });
+
+  test('lock-screen play re-establishes stable playback without a second logical start', async () => {
+    await start();
+    jest.advanceTimersByTime(1100);
+    position++;
+    emit('progress');
+    const lastPhase = () => c.scheduler.setPlaybackPressure.mock.calls.at(-1)[0].phase;
+    expect(lastPhase()).toBe('stable');
+    intent = 'pause';
+    revision++;
+    emit('intent');
+    expect(lastPhase()).toBe('suspended');
+    intent = 'play';
+    revision++;
+    emit('intent');
+    position++;
+    emit('progress');
+    expect(lastPhase()).toBe('startup');
+    jest.advanceTimersByTime(1000);
+    position++;
+    emit('progress');
+    expect(lastPhase()).toBe('stable');
+    expect(results.filter(result => result.didStart)).toHaveLength(1);
+  });
+
+  test('steady progress keeps one watchdog and a stall is timed from the last advance', async () => {
+    await start();
+    const timer = jest.spyOn(global, 'setTimeout');
+    try {
+      for (let tick = 1; tick <= 1800; tick++) {
+        jest.advanceTimersByTime(100);
+        position = 12 + tick / 10;
+        emit('progress');
+      }
+      // Three minutes at 10 Hz require a deadline check roughly every 7 s.
+      expect(timer.mock.calls.length).toBeLessThan(30);
+      expect(jest.getTimerCount()).toBe(1);
+      jest.advanceTimersByTime(6900);
+      emit('progress'); // Repeating the same position cannot postpone a stall.
+      emit('progress', { currentTime: position + 1, sourceAttemptId: 'obsolete' });
+      jest.advanceTimersByTime(99);
+      expect(c.current.status).toBe('playing');
+      jest.advanceTimersByTime(1);
+      expect(c.current.status).toBe('stalled');
+      expect(c.scheduler.setPlaybackPressure).toHaveBeenLastCalledWith({
+        requestId: 'selection-A', phase: 'stalled',
+      });
+      expect(jest.getTimerCount()).toBe(0);
+      position++;
+      emit('progress');
+      expect(c.current.status).toBe('playing');
+      expect(c.scheduler.setPlaybackPressure).toHaveBeenLastCalledWith({
+        requestId: 'selection-A', phase: 'stable',
+      });
+      emit('finish', { playing: false, didJustFinish: true });
+      expect(jest.getTimerCount()).toBe(0);
+    } finally {
+      timer.mockRestore();
+    }
+  });
+
+  test('a callback already queued before pause or replacement cannot retire the new watchdog', async () => {
+    const timer = jest.spyOn(global, 'setTimeout');
+    try {
+      await start();
+      const oldCheck = timer.mock.calls.find(([, ms]) => ms === 7000)[0];
+      jest.advanceTimersByTime(6900);
+      await c.setIntent(player, { type: 'pause' });
+      expect(jest.getTimerCount()).toBe(0);
+      await c.setIntent(player, { type: 'play' });
+      position++;
+      emit('progress');
+      const resumedCheck = timer.mock.calls.at(-1)[0];
+      oldCheck();
+      expect(c.current.status).toBe('playing');
+      expect(jest.getTimerCount()).toBe(1);
+      await c.play(player, { id: 'B' }, { requestId: 'selection-B' });
+      position = 1;
+      emit('progress');
+      resumedCheck();
+      jest.advanceTimersByTime(6999);
+      expect(c.current.status).toBe('playing');
+      expect(jest.getTimerCount()).toBe(1);
+      jest.advanceTimersByTime(1);
+      expect(c.current).toMatchObject({ requestId: 'selection-B', status: 'stalled' });
+    } finally {
+      timer.mockRestore();
+    }
   });
 
   test.each([false, true])(

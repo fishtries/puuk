@@ -360,6 +360,31 @@ describe('usePlayerController', () => {
     );
   };
 
+  test('feedback preserves projected rows and still seeds a new player and applies rating changes', async () => {
+    const refresh = (extra) => act(async () => notifyOfflineIndex({
+      type: 'ratings-refreshed', session: mockSession, unchangedPlayback: true,
+      favoriteIds: ['1'], dislikes: [42], overlay: [], ...extra,
+    }));
+    await act(async () => controller.playTrackList([{ id: 1 }, { id: 2 }]));
+    await refresh();
+    expect(controller.currentTrack.is_liked).toBe(true);
+    expect(controller.dislikeIds.has('42')).toBe(true);
+    const { favoriteIds, getRowLike, dislikeIds, upNextQueue } = controller;
+    await refresh();
+    expect(controller.favoriteIds).toBe(favoriteIds);
+    expect(controller.getRowLike).toBe(getRowLike);
+    expect(controller.dislikeIds).toBe(dislikeIds);
+    expect(controller.upNextQueue).toBe(upNextQueue);
+    await refresh({ favoriteIds: ['2'], dislikes: [41] });
+    expect(controller.currentTrack.is_liked).toBe(false);
+    expect(controller.dislikeIds.has('41')).toBe(true);
+    expect(controller.upNextQueue[0].is_liked).toBe(true);
+    await refresh({ favoriteIds: ['2'], dislikes: [41], overlay: [
+      { trackId: '2', state: 'pending', rating: 'neutral', revision: 1 },
+    ] });
+    expect(controller.upNextQueue[0].is_liked).toBe(false);
+  });
+
   test('dislike clears a like without advancing a manual queue and can be removed', async () => {
     await act(async () => controller.playTrackList([
       { id: 1, is_liked: true }, { id: 2 },

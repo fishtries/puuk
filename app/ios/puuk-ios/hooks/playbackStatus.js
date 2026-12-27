@@ -1,4 +1,5 @@
 import { useCallback, useSyncExternalStore } from 'react';
+import useAppActive from './useAppActive';
 
 const EMPTY = Object.freeze({ currentTime: 0, duration: 0, playing: false });
 const stores = new WeakMap();
@@ -59,7 +60,6 @@ function getStore(player) {
   store = {
     state: () => state,
     position: () => position,
-    seconds: () => Math.floor(position.currentTime),
     latest: () => latest,
     subscribeState: listener => subscribe(stateListeners, listener),
     subscribePosition: listener => subscribe(positionListeners, listener),
@@ -86,14 +86,16 @@ export function usePlaybackState(player) {
 }
 
 export function usePlaybackPosition(player, enabled = true, select = identity) {
+  const active = useAppActive();
   const store = player && enabled ? getStore(player) : null;
   const snapshot = useCallback(() => select(store?.position() ?? EMPTY), [select, store]);
-  return useSyncExternalStore(store?.subscribePosition || noopSubscribe, snapshot);
+  // Keep the current frame for the app switcher. The transport subscription
+  // keeps the store fresh, so the first render on return has the latest time.
+  return useSyncExternalStore(active && store ? store.subscribePosition : noopSubscribe, snapshot);
 }
 
-const zero = () => 0;
+const seconds = position => Math.floor(position.currentTime);
 
 export function usePlaybackSecond(player) {
-  const store = player ? getStore(player) : null;
-  return useSyncExternalStore(store?.subscribePosition || noopSubscribe, store?.seconds || zero);
+  return usePlaybackPosition(player, true, seconds);
 }

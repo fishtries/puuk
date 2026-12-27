@@ -227,6 +227,12 @@ function readTrackLike(track, fallback) {
   return fallback ?? !!track.is_liked;
 }
 
+function sameRatingIds(previous, incoming) {
+  if (previous?.size !== incoming.size) return false;
+  for (const id of incoming) if (!previous.has(id)) return false;
+  return true;
+}
+
 function trackIsLiked(track, favorites, overlay, fallback) {
   const id = String(getTrackId(track));
   const entry = overlay.get(id);
@@ -683,8 +689,10 @@ export default function usePlayerController({ setTracks }) {
       setLoadedPlayback(null);
       setIsLoading(false);
     }) : () => {};
-    const appState = AppState.addEventListener('change', state => {
-      if (state === 'active') {
+    const handleAppState = state => {
+      const active = state === 'active';
+      if (active === defaultAudioCache.foreground) return;
+      if (active) {
         defaultPlaybackCoordinator.foreground();
         void getNetworkPolicy();
       } else {
@@ -692,7 +700,10 @@ export default function usePlayerController({ setTracks }) {
         defaultPreloadScheduler.cancelAll();
         mediaDelivery.clearForAppStateChange();
       }
-    });
+    };
+    const appState = AppState.addEventListener('change', handleAppState);
+    // The shared cache can outlive this hook, including a remount after unlock.
+    if (AppState.currentState) handleAppState(AppState.currentState);
     const onNetwork = policy => {
       const online = policy?.isConnected !== false;
       defaultAudioCache.setOnline(online);
@@ -2623,8 +2634,15 @@ export default function usePlayerController({ setTracks }) {
     }
     if (!isOfflineSessionCurrent(session)) return;
     if (type === 'ratings-refreshed') {
-      favoriteIdsRef.current = new Set(event.favoriteIds);
-      serverDislikeIdsRef.current = new Set(event.dislikes.map(String));
+      const favorites = new Set(event.favoriteIds);
+      const dislikes = new Set(event.dislikes.map(String));
+      // Feedback for a completed track need not walk every queue entry. A
+      // remounted player can still need the snapshot even if SQLite matches.
+      if (event.unchangedPlayback && !event.overlay.length && !ratingOverlayRef.current.size &&
+          sameRatingIds(favoriteIdsRef.current, favorites) &&
+          sameRatingIds(serverDislikeIdsRef.current, dislikes)) return;
+      favoriteIdsRef.current = favorites;
+      serverDislikeIdsRef.current = dislikes;
       const incoming = new Map(event.overlay.map((entry) => [entry.trackId, entry]));
       // Keep commits observed after this refresh started its final SQLite read.
       for (const [id, entry] of ratingOverlayRef.current) {
