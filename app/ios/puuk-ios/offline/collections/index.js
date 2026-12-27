@@ -1,3 +1,4 @@
+import { prepareCollection } from '../collectionSnapshot';
 import { nextCollectionRevision } from '../collectionRevision';
 import { notePlayableChange } from '../playableFiles';
 import { measureTabTraceSync } from '../../shared/diagnostics/tabTrace';
@@ -21,6 +22,7 @@ import { retainedCollections } from '../schema';
 import {
   batchBackgroundDownloads,
   enqueueBackgroundDownload,
+  enqueueBackgroundDownloads,
   cancelBackgroundDownload,
 } from '../downloads/runtime';
 
@@ -55,9 +57,9 @@ function reasonTrackIds(db, owner, kind, id) {
   ).map(row => row.track_id);
 }
 
-function reconcile(session, db, owner, ids, files) {
+function reconcile(session, db, owner, ids, files, retained) {
   return batchBackgroundDownloads(() =>
-    withMediaKeyReader(read => reconcileTracks(session, db, owner, ids, read, files)),
+    withMediaKeyReader(read => reconcileTracks(session, db, owner, ids, read, files, retained)),
   );
 }
 
@@ -65,7 +67,20 @@ function reconcile(session, db, owner, ids, files) {
 let cleanupRevision = 0;
 const REASON_READ_SIZE = 64;
 
-function readReasons(db, owner, ids) {
+function readReasons(db, owner, ids, retained) {
+  // When this collection sorts first, a shared track cannot have a higher
+  // priority reason. Its exact saved JSON is available until a cleanup.
+  if (retained) {
+    retained.first ??= !db.getFirstSync(
+      'SELECT 1 FROM retention_reason WHERE owner=? AND (kind,id)<(?,?) LIMIT 1',
+      owner, retained.kind, retained.id,
+    );
+    if (retained.first && ids.every(id => retained.byId.has(id))) {
+      return new Map(ids.map(id => [id, {
+        kind: retained.kind, id: retained.id, track: retained.byId.get(id),
+      }]));
+    }
+  }
   // Keep the first reason in primary-key order, without loading every copy
   // of a track shared by multiple playlists.
   const rows = ids.length === 1
@@ -85,16 +100,51 @@ function readReasons(db, owner, ids) {
   return new Map(rows.map(row => [row.track_id, row]));
 }
 
-async function reconcileTracks(session, db, owner, ids, readMediaKey, files) {
+function usableFiles(session, files) {
+  return files && (!files.session || files.session === session) && (!files.current || files.current());
+}
+
+function watchedMiss(files, id) {
+  return files.watched.has(id) && !files.checking?.has(id) &&
+    !files.dirty.has(id) && !files.rows.has(id);
+}
+
+// Only group consecutive misses inside the current reason window. A removal,
+// an uncertain file or a malformed row must keep its place in the original
+// sequence of scheduler actions.
+function pendingEntries(files, all, start, end, reasons) {
+  const entries = [];
+  for (let i = start; i < end; i++) {
+    const id = all[i];
+    const reason = reasons.get(id);
+    if (!reason?.track || !watchedMiss(files, id)) break;
+    let track;
+    try {
+      track = JSON.parse(reason.track);
+    } catch {
+      break;
+    }
+    if (!track || typeof track !== 'object' || idOf(track) !== id) break;
+    entries.push({ track, reason: `${reason.kind}:${reason.id}` });
+  }
+  return entries;
+}
+
+async function reconcileTracks(session, db, owner, ids, readMediaKey, files, retained) {
   // Most operations below resume as microtasks around synchronous SQLite/file reads.
   // Give queued touches a turn while restoring a large library.
+  const committedRevision = cleanupRevision;
   const excluded = await excludedDownloads(session);
   const all = Array.isArray(ids) ? ids : [...ids];
+  if (!usableFiles(session, files)) files = null;
   if (files) {
     // The remote snapshots, local overlay and final repair pass can overlap.
-    // Only reuse verified paths for this one refresh, never across activations.
+    // A watched miss is also usable until this refresh ends. A publish, restore
+    // or version change invalidates it even while a native check is in flight.
+    const watchMisses = files.session === session && files.current;
     const check = all.filter(id => !excluded.has(id) &&
-      (!files.rows.has(id) || files.dirty.has(id)));
+      (files.dirty.has(id) || (!files.rows.has(id) &&
+        (!watchMisses || !files.watched.has(id) || files.checking?.has(id)))));
     if (check.length) {
       for (const id of check) {
         files.watched.add(id);
@@ -105,15 +155,21 @@ async function reconcileTracks(session, db, owner, ids, readMediaKey, files) {
       try {
         // readPlayableIds clears the supplied batch. Keep previously checked
         // collections and concurrent invalidations in the outer watcher.
-        const batch = { current: files.current, rows: new Map(), dirty: new Set() };
+        const batch = { current: files.current, rows: new Map(), dirty: new Set(), includeVersion: true };
         await readPlayableIds(session, check, batch);
-        for (const [id, row] of batch.rows) files.rows.set(id, row);
+        if (!files.current || files.current()) {
+          for (const [id, row] of batch.rows) files.rows.set(id, row);
+        }
+      } catch {
+        // Partial results prove neither presence nor absence. Use the normal
+        // per-track checks below and let the next pass retry this batch.
+        for (const id of check) files.dirty.add(id);
       } finally {
         files.checking = null;
       }
     }
   }
-  let reasons, revision, end = 0;
+  let reasons, revision, end = 0, singleUntil = 0;
   let sliceStarted = Date.now();
   for (let i = 0; i < all.length; i++) {
     const id = all[i];
@@ -123,15 +179,40 @@ async function reconcileTracks(session, db, owner, ids, readMediaKey, files) {
     }
     if (!isOfflineSessionCurrent(session)) return;
     if (excluded.has(id)) continue;
+    // A selected track has at least one reason from the transaction above.
+    // A removed track still needs the full lookup, even if its file is ready.
+    const clean = files && !files.dirty.has(id) && (!files.current || files.current());
+    const ready = clean && files.rows.has(id);
+    const saved = committedRevision === cleanupRevision ? retained : null;
+    if (ready && saved?.byId.has(id)) continue;
     if (i >= end || revision !== cleanupRevision) {
-      end = i + REASON_READ_SIZE;
-      reasons = readReasons(db, owner, all.slice(i, end).filter(key => !excluded.has(key)));
+      end = Math.min(i + REASON_READ_SIZE, all.length);
+      const ids = all.slice(i, end).filter(key => !excluded.has(key));
+      reasons = readReasons(db, owner, ids, files?.session === session ? saved : null);
       revision = cleanupRevision;
     }
     const reason = reasons.get(id);
     if (reason) {
-      if (files?.rows.has(id) && !files.dirty.has(id)) continue;
-      if (!(await readMediaKey(session, id))) {
+      if (ready) continue;
+      const missing = clean && files.session === session && files.current && watchedMiss(files, id);
+      if (missing && i >= singleUntil && i + 1 < end) {
+        const entries = pendingEntries(files, all, i, end, reasons);
+        if (entries.length > 1) {
+          const batch = all.slice(i, i + entries.length);
+          const eligible = () => revision === cleanupRevision &&
+            isOfflineSessionCurrent(session) && files.current() && batch.every(key => watchedMiss(files, key));
+          if (await enqueueBackgroundDownloads(session, entries, eligible)) {
+            i += entries.length - 1;
+          } else {
+            // No entry was committed. Recheck the first one as well, since
+            // the scheduler may have waited behind a publication or cleanup.
+            singleUntil = i + entries.length;
+            i--;
+          }
+          continue;
+        }
+      }
+      if (missing || !(await readMediaKey(session, id))) {
         await enqueueBackgroundDownload(
           session,
           reason.track ? JSON.parse(reason.track) : id,
@@ -146,16 +227,6 @@ async function reconcileTracks(session, db, owner, ids, readMediaKey, files) {
         await cleanupUnretainedMedia(session, id);
     }
   }
-}
-
-// The favorites overlay can return the same entries in a new array.
-function sameTracks(tracks, snapshot) {
-  if (tracks === snapshot) return true;
-  if (tracks.length !== snapshot.length) return false;
-  for (let i = 0; i < tracks.length; i++) {
-    if (tracks[i] == null || tracks[i] !== snapshot[i]) return false;
-  }
-  return true;
 }
 
 // Two parameters per track, plus the shared collection key, stay below 999.
@@ -190,7 +261,22 @@ function restoreExcluded(db, owner, batch) {
   for (const trackId of batch) if (restored.has(trackId)) notePlayableChange(trackId);
 }
 
-function writeReasons(db, owner, kind, id, tracks, includeExcluded) {
+function writeReasons(db, owner, kind, id, tracks, includeExcluded, fromSnapshot) {
+  // A large, exact display snapshot with unique string IDs can stay in
+  // SQLite. Overlays, duplicate occurrences and key conversions use the
+  // canonical per-ID map below so that the last metadata always wins.
+  if (fromSnapshot && !includeExcluded && tracks.size >= REASON_WRITE_SIZE) {
+    db.runSync(
+      `INSERT INTO retention_reason (owner, track_id, kind, id, track)
+       SELECT c.owner, json_extract(item.value,'$.id'), c.kind, c.id, item.value
+       FROM collection c, json_each(c.tracks) item
+       WHERE c.owner=? AND c.kind=? AND c.id=?
+       ON CONFLICT(owner, track_id, kind, id) DO UPDATE SET track=excluded.track
+       WHERE retention_reason.track IS NOT excluded.track`,
+      owner, kind, id,
+    );
+    return;
+  }
   const ids = [...tracks.keys()];
   if (includeExcluded) {
     for (let i = 0; i < ids.length; i += REASON_WRITE_SIZE)
@@ -203,7 +289,7 @@ function writeReasons(db, owner, kind, id, tracks, includeExcluded) {
        SELECT ?, column1, ?, ?, column2 FROM (VALUES ${batch.map(() => '(?,?)').join(',')}) WHERE true
        ON CONFLICT(owner, track_id, kind, id) DO UPDATE SET track=excluded.track
        WHERE retention_reason.track IS NOT excluded.track`,
-      owner, kind, id, ...batch.flatMap(trackId => [trackId, JSON.stringify(tracks.get(trackId))]),
+      owner, kind, id, ...batch.flatMap(trackId => [trackId, tracks.get(trackId)]),
     );
   }
 }
@@ -218,6 +304,7 @@ export function saveOfflineCollection(
     selected = true,
     includeExcluded = false,
     snapshotTracks = tracks,
+    savedSnapshot,
     expectedUpdatedAt,
     replaceSnapshot = expectedUpdatedAt === undefined,
     initializeSnapshot = false,
@@ -228,9 +315,24 @@ export function saveOfflineCollection(
 ) {
   return serial(async () => {
     if (!Array.isArray(tracks) || !Array.isArray(snapshotTracks)) return false;
-    const normalized = tracks.map(displayTrack);
-    const snapshot = sameTracks(tracks, snapshotTracks) ? normalized : snapshotTracks.map(displayTrack);
-    if (normalized.some((t) => !t) || (snapshot !== normalized && snapshot.some((t) => !t))) return false;
+    if (!isOfflineSessionCurrent(session) || !guard()) return false;
+    // Only reuse display JSON from this exact save. The DB revision and
+    // activation are checked again below, even when preparation is skipped.
+    const reuse = savedSnapshot && savedSnapshot.session === session && savedSnapshot.key === key &&
+      savedSnapshot.updatedAt === expectedUpdatedAt && savedSnapshot.tracks === tracks &&
+      tracks === snapshotTracks && selected && !includeExcluded && !replaceSnapshot && !initializeSnapshot;
+    const prepared = reuse ? savedSnapshot : await prepareCollection(tracks, snapshotTracks, {
+      normalize: displayTrack,
+      current: () => isOfflineSessionCurrent(session) && guard(),
+      selected,
+      writeSnapshot: replaceSnapshot || initializeSnapshot,
+    });
+    if (!prepared) return false;
+    if (reuse && tracks.length >= REASON_WRITE_SIZE)
+      await new Promise(resolve => setTimeout(resolve, 0));
+    const { byId, snapshot } = prepared;
+    // A yield during preparation can allow logout or a newer snapshot to win.
+    // Check the activation, revision and caller's guard after the last await.
     const db = await database(session);
     if (!db) return false;
     const owner = ownerKey(session.owner),
@@ -271,21 +373,11 @@ export function saveOfflineCollection(
           kind,
           id,
           title || '',
-          JSON.stringify(snapshot),
+          snapshot,
           nextCollectionRevision(db, owner, kind, id),
         );
-      // The first occurrence determines scheduling order and the last supplies
-      // display data. Only keep serialized JSON for the current batch.
-      const byId = new Map();
       affected = new Set(old);
-      for (const track of normalized) {
-        const trackId = idOf(track);
-        affected.add(trackId);
-        if (!selected) continue;
-        // A malformed duplicate must still abort the entire write.
-        if (byId.has(trackId)) JSON.stringify(byId.get(trackId));
-        byId.set(trackId, track);
-      }
+      for (const trackId of byId.keys()) affected.add(trackId);
       removeReasons(db, owner, kind, id, old, selected ? byId : null);
       if (selected) {
         db.runSync(
@@ -294,7 +386,8 @@ export function saveOfflineCollection(
           kind,
           id,
         );
-        writeReasons(db, owner, kind, id, byId, includeExcluded);
+        writeReasons(db, owner, kind, id, byId, includeExcluded,
+          (snapshotChanged || reuse) && prepared.uniqueSnapshot);
       } else
         db.runSync(
           'DELETE FROM saved_collection WHERE owner=? AND kind=? AND id=?',
@@ -310,7 +403,7 @@ export function saveOfflineCollection(
       collectionId: id,
       snapshotChanged,
     });
-    await reconcile(session, db, owner, affected, files);
+    await reconcile(session, db, owner, affected, files, selected ? { byId, kind, id } : null);
     return isOfflineSessionCurrent(session);
   });
 }
@@ -458,7 +551,7 @@ export function reconcileRetention(session, { files, trackId } = {}) {
       .map((r) => r.track_id);
     // Removed tracks were handled by saveOfflineCollection. Every ID here
     // still has a reason and only needs a readiness/repair check.
-    const remaining = files
+    const remaining = usableFiles(session, files)
       ? ids.filter(id => !files.rows.has(id) || files.dirty.has(id))
       : ids;
     if (remaining.length) await reconcile(session, db, owner, remaining, files);

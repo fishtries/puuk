@@ -10,6 +10,7 @@ import {
 } from '..';
 import {
   enqueueBackgroundDownload,
+  enqueueBackgroundDownloads,
   cancelBackgroundDownload,
 } from '../../downloads/runtime';
 import { overlayFavorites } from '../runtime';
@@ -30,6 +31,7 @@ jest.mock('../../session', () => ({
 jest.mock('../../downloads/runtime', () => ({
   batchBackgroundDownloads: work => work(),
   enqueueBackgroundDownload: jest.fn(async () => ({ status: 'queued' })),
+  enqueueBackgroundDownloads: jest.fn(),
   cancelBackgroundDownload: jest.fn(async () => true),
 }));
 jest.mock('../..', () => ({
@@ -65,6 +67,9 @@ const a = { kind: 'playlist', collectionId: 'a' },
   b = { kind: 'album', collectionId: 'b' };
 const one = { id: '1', title: 'one' },
   two = { id: '2', title: 'two' };
+const watcher = () => ({
+  session, current: () => mockCurrent, rows: new Map(), watched: new Set(), dirty: new Set(),
+});
 beforeEach(() => {
   const { DatabaseSync } = process.getBuiltinModule('node:sqlite');
   const db = new DatabaseSync(':memory:');
@@ -105,6 +110,7 @@ beforeEach(() => {
   mockJobs = [];
   mockReady = new Set();
   jest.clearAllMocks();
+  enqueueBackgroundDownloads.mockResolvedValue(false);
 });
 test('persists ordered repeated tracks, accepts empty success, and rejects invalid response', async () => {
   await saveOfflineCollection(session, a, {
@@ -227,6 +233,30 @@ test('restores a large collection in batches and preserves repeated entries acro
   expect(write.mock.calls.filter(([sql]) => sql.startsWith('INSERT INTO retention_reason'))).toHaveLength(3);
 });
 
+test('large unique snapshots project exact display JSON directly, including escaped metadata', async () => {
+  const tracks = Array.from({ length: 520 }, (_, i) => ({
+    id: 't-' + i,
+    title: 'Трек «' + i + '» 🎧\t "test"\n\u0000',
+    stream_url: '/private',
+  }));
+  mockReady = new Set(tracks.map(t => t.id));
+  const write = jest.spyOn(mockDb, 'runSync');
+  await saveOfflineCollection(session, a, { title: 'Big', tracks }, { files: watcher() });
+  const inserted = write.mock.calls.filter(([sql]) => sql.startsWith('INSERT INTO retention_reason'));
+  expect(inserted).toHaveLength(1);
+  expect(inserted[0][0]).toContain('json_each');
+  const expected = tracks.map(({ id, title }) => JSON.stringify({ id, title }));
+  const saved = mockDb.getAllSync('SELECT track FROM retention_reason ORDER BY rowid');
+  expect(saved.map(row => row.track)).toEqual(expected);
+  expect(mockDb.getFirstSync('SELECT tracks FROM collection').tracks).toBe('[' + expected.join(',') + ']');
+  write.mockClear();
+  tracks[0] = { ...tracks[0], id: 'юникод' };
+  await saveOfflineCollection(session, a, { title: 'Other', tracks }, { files: watcher() });
+  expect(write.mock.calls.some(([sql]) => sql.includes('json_each'))).toBe(false);
+  expect(await listReasonTracks(session, a)).toContain('юникод');
+  expect(await listReasonTracks(session, a)).not.toContain('t-0');
+});
+
 test('an explicit download can seed a missing snapshot without overwriting a newer one', async () => {
   const options = { replaceSnapshot: false, initializeSnapshot: true, snapshotTracks: [one] };
   await saveOfflineCollection(session, a, { title: 'Favorites', tracks: [one, two] }, options);
@@ -292,6 +322,179 @@ test('a replacement arriving during a batch makes the current media row authorit
   expect(enqueueBackgroundDownload.mock.calls).toEqual([[session, two, 'playlist:a']]);
 });
 
+test('one refresh shares clean misses but retries jobs and checks a later publication or removal', async () => {
+  const files = watcher();
+  const collection = { tracks: [one, two] };
+  await saveOfflineCollection(session, a, collection, { files });
+  await saveOfflineCollection(session, b, collection, { files });
+  await reconcileRetention(session, { files });
+  expect(readPlayableIds).toHaveBeenCalledTimes(1);
+  expect(readPlayableIds.mock.calls[0][2].includeVersion).toBe(true);
+  expect(readMediaKey).not.toHaveBeenCalled();
+  expect(enqueueBackgroundDownload.mock.calls.map(([, track]) => track.id)).toEqual(['1', '2', '1', '2', '1', '2']);
+
+  enqueueBackgroundDownload.mockClear();
+  mockReady.add('1');
+  files.dirty.add('1');
+  await reconcileRetention(session, { files });
+  expect(readPlayableIds).toHaveBeenLastCalledWith(session, ['1'], expect.anything());
+  expect(enqueueBackgroundDownload.mock.calls).toEqual([[session, two, 'album:b']]);
+  mockReady.delete('1');
+  files.dirty.add('1');
+  await reconcileRetention(session, { files });
+  expect(readPlayableIds).toHaveBeenCalledTimes(3);
+  expect(enqueueBackgroundDownload).toHaveBeenCalledWith(session, one, 'album:b');
+  await reconcileRetention(session, { files: watcher() });
+  expect(readPlayableIds).toHaveBeenLastCalledWith(session, ['1', '2'], expect.anything());
+});
+
+test('batches consecutive clean misses while preserving priority, ordering and the final duplicate', async () => {
+  const files = watcher();
+  await saveOfflineCollection(session, b, { tracks: [two] });
+  enqueueBackgroundDownload.mockClear();
+  readMediaKey.mockClear();
+  mockReady.add('4');
+  mockDb.runSync("INSERT INTO download_exclusion VALUES (?,'3',0)", ownerKey(session.owner));
+  const tracks = Array.from({ length: 134 }, (_, index) => ({ id: String(index), title: String(index) }));
+  const last = { id: '0', title: 'Last' };
+  enqueueBackgroundDownloads.mockImplementation(async (_, entries, eligible) => eligible());
+  await saveOfflineCollection(session, a, { tracks: [...tracks, last] }, { files });
+  const groups = enqueueBackgroundDownloads.mock.calls.map(([, entries]) => entries);
+  expect(groups.map(group => group.length)).toEqual([3, 59, 64, 6]);
+  expect(groups.flat()).toEqual(tracks.filter(t => !['3', '4'].includes(t.id)).map(track => {
+    if (track.id === '0') return { track: last, reason: 'playlist:a' };
+    if (track.id === '2') return { track: two, reason: 'album:b' };
+    return { track, reason: 'playlist:a' };
+  }));
+  expect(enqueueBackgroundDownload).not.toHaveBeenCalled();
+  expect(readMediaKey).not.toHaveBeenCalled();
+});
+
+test('a publication while waiting for the scheduler rechecks even the first miss', async () => {
+  const files = watcher();
+  enqueueBackgroundDownloads.mockImplementationOnce(async (_, entries, eligible) => {
+    expect(eligible()).toBe(true);
+    mockReady.add('1');
+    files.dirty.add('1');
+    expect(eligible()).toBe(false);
+    return false;
+  });
+  await saveOfflineCollection(session, a, { tracks: [one, two] }, { files });
+  expect(enqueueBackgroundDownloads).toHaveBeenCalledTimes(1);
+  expect(readMediaKey.mock.calls).toEqual([[session, '1']]);
+  expect(enqueueBackgroundDownload.mock.calls).toEqual([[session, two, 'playlist:a']]);
+});
+
+test('a reason released while waiting for the scheduler invalidates the whole group', async () => {
+  const files = watcher();
+  const three = { id: '3' };
+  enqueueBackgroundDownloads.mockImplementationOnce(async (_, entries, eligible) => {
+    await releaseRetentionForCleanup(session, '1', a);
+    expect(eligible()).toBe(false);
+    return false;
+  });
+  await saveOfflineCollection(session, a, { tracks: [one, two, three] }, { files });
+  expect(enqueueBackgroundDownloads).toHaveBeenCalledTimes(1);
+  expect(cleanupUnretainedMedia.mock.calls).toEqual([[session, '1']]);
+  expect(enqueueBackgroundDownload.mock.calls).toEqual([
+    [session, two, 'playlist:a'], [session, three, 'playlist:a'],
+  ]);
+});
+
+test('a closed watcher falls back to individual reads while a changed session stops the batch', async () => {
+  const files = watcher();
+  enqueueBackgroundDownloads.mockImplementationOnce(async (_, entries, eligible) => {
+    files.current = () => false;
+    mockReady.add('2');
+    return eligible();
+  });
+  await saveOfflineCollection(session, a, { tracks: [one, two] }, { files });
+  expect(readMediaKey.mock.calls).toEqual([[session, '1'], [session, '2']]);
+  expect(enqueueBackgroundDownload.mock.calls).toEqual([[session, one, 'playlist:a']]);
+  mockReady.clear();
+  enqueueBackgroundDownload.mockClear();
+  enqueueBackgroundDownloads.mockImplementationOnce(async (_, entries, eligible) => {
+    mockCurrent = false;
+    expect(eligible()).toBe(false);
+    return false;
+  });
+  expect(await saveOfflineCollection(session, a, { tracks: [one, two] }, { files: watcher() })).toBe(false);
+  expect(enqueueBackgroundDownload).not.toHaveBeenCalled();
+});
+
+test('a publication after a batch miss invalidates it before enqueue', async () => {
+  const files = watcher();
+  enqueueBackgroundDownload.mockImplementationOnce(async () => {
+    mockReady.add('2');
+    files.dirty.add('2');
+  });
+  await saveOfflineCollection(session, a, { tracks: [one, two] }, { files });
+  expect(readMediaKey.mock.calls).toEqual([[session, '2']]);
+  expect(enqueueBackgroundDownload.mock.calls).toEqual([[session, one, 'playlist:a']]);
+});
+
+test('a failed batch discards partial rows and leaves no clean misses for another consumer', async () => {
+  const files = watcher();
+  mockReady.add('2');
+  readPlayableIds.mockImplementationOnce(async (_, ids, batch) => {
+    batch.rows.set('1', { track_id: '1' });
+    throw new Error('batch unavailable');
+  });
+  await saveOfflineCollection(session, a, { tracks: [one, two] }, { files });
+  expect(files.checking).toBeNull();
+  expect(files.rows.size).toBe(0);
+  expect([...files.dirty]).toEqual(['1', '2']);
+  expect(readMediaKey.mock.calls).toEqual([[session, '1'], [session, '2']]);
+  expect(enqueueBackgroundDownload.mock.calls).toEqual([[session, one, 'playlist:a']]);
+  await reconcileRetention(session, { files });
+  expect(readPlayableIds).toHaveBeenCalledTimes(2);
+  expect(files.dirty.size).toBe(0);
+  expect([...files.rows.keys()]).toEqual(['2']);
+});
+
+test('a watcher closed in flight cannot report stale ready rows or misses', async () => {
+  const files = watcher();
+  mockReady.add('2');
+  readPlayableIds.mockImplementationOnce(async (_, ids, batch) => {
+    batch.rows.set('1', { track_id: '1' });
+    files.current = () => false;
+    files.watched.clear();
+  });
+  await saveOfflineCollection(session, a, { tracks: [one, two] }, { files });
+  expect(files.rows.size).toBe(0);
+  expect(readMediaKey.mock.calls).toEqual([[session, '1'], [session, '2']]);
+  expect(enqueueBackgroundDownload.mock.calls).toEqual([[session, one, 'playlist:a']]);
+});
+
+test('final repair ignores ready paths from a closed watcher or an earlier activation', async () => {
+  const files = watcher();
+  mockReady.add('1');
+  await saveOfflineCollection(session, a, { tracks: [one] }, { files });
+  mockReady.clear();
+  await reconcileRetention(session, { files: { ...files, current: () => false } });
+  await reconcileRetention(session, { files: { ...files, session: { ...session, activationId: 'previous' } } });
+  expect(readMediaKey.mock.calls).toEqual([[session, '1'], [session, '1']]);
+  expect(enqueueBackgroundDownload.mock.calls).toEqual([
+    [session, one, 'playlist:a'], [session, one, 'playlist:a'],
+  ]);
+});
+
+test('ready rows skip reason reads unless cleanup removed a reason during the batch', async () => {
+  const reads = jest.spyOn(mockDb, 'getAllSync');
+  const reasonReads = () => reads.mock.calls.filter(([sql]) => sql.includes('FROM retention_reason') && sql.includes('LIMIT 1'));
+  mockReady = new Set(['1', '2']);
+  const collection = { tracks: [one, two] };
+  await saveOfflineCollection(session, a, collection, { files: watcher() });
+  expect(reasonReads()).toHaveLength(0);
+  readPlayableIds.mockImplementationOnce(async (_, ids, batch) => {
+    for (const id of ids) batch.rows.set(id, { track_id: id });
+    await releaseRetentionForCleanup(session, '2', a);
+  });
+  await saveOfflineCollection(session, a, collection, { files: watcher() });
+  expect(reasonReads()).toHaveLength(1);
+  expect(cleanupUnretainedMedia.mock.calls).toEqual([[session, '2']]);
+});
+
 test('a local overlay validates the separate snapshot and can change only reasons', async () => {
   await saveOfflineCollection(session, a, { title: 'A', tracks: [one] });
   const read = () => mockDb.getFirstSync('SELECT * FROM collection');
@@ -309,6 +512,59 @@ test('a local overlay validates the separate snapshot and can change only reason
   expect(notifyOfflineIndex).toHaveBeenLastCalledWith({
     type: 'collection', session, ...a, snapshotChanged: false,
   });
+});
+
+test('an unchanged overlay skips reason writes but repairs lost, changed and truncated metadata', async () => {
+  const files = watcher();
+  const tracks = [one, two, { ...one, title: 'Final' }];
+  mockReady.add('1');
+  mockReady.add('2');
+  await saveOfflineCollection(session, a, { tracks }, { files });
+  const saved = mockDb.getFirstSync('SELECT * FROM collection');
+  const options = { files, expectedUpdatedAt: saved.updated_at, snapshotTracks: tracks };
+  mockDb.execSync(`CREATE TABLE writes(track_id TEXT);
+    CREATE TRIGGER record_insert AFTER INSERT ON retention_reason BEGIN INSERT INTO writes VALUES (NEW.track_id); END;
+    CREATE TRIGGER record_update AFTER UPDATE ON retention_reason BEGIN INSERT INTO writes VALUES (NEW.track_id); END;`);
+  const reasonWrites = () => mockDb.getAllSync('SELECT * FROM writes').map(row => row.track_id);
+  expect(await saveOfflineCollection(session, a, { tracks }, options)).toBe(true);
+  expect(reasonWrites()).toHaveLength(0);
+  await releaseRetentionForCleanup(session, '2', a);
+  await saveOfflineCollection(session, a, { tracks }, options);
+  expect(reasonWrites()).toEqual(['2']);
+  expect(await listReasonTracks(session, a)).toEqual(['1', '2']);
+  const changed = { ...two, title: 'Changed' };
+  await saveOfflineCollection(session, a, { tracks: [tracks[2], changed] }, options);
+  expect(reasonWrites()).toEqual(['2', '2']);
+  const read = () => mockDb.getFirstSync("SELECT track FROM retention_reason WHERE track_id='2'").track;
+  expect(JSON.parse(read())).toEqual(changed);
+  mockDb.runSync("UPDATE retention_reason SET track=track||char(0)||'bad' WHERE track_id='2'");
+  mockDb.execSync('DELETE FROM writes');
+  await saveOfflineCollection(session, a, { tracks: [tracks[2], changed] }, options);
+  expect(reasonWrites()).toEqual(['2']);
+  expect(read()).toBe(JSON.stringify(changed));
+  expect(mockDb.getFirstSync('SELECT * FROM collection')).toEqual(saved);
+});
+
+test.each(['guard', 'session', 'revision'])('rechecks %s after yielding during large snapshot preparation', async change => {
+  const tracks = Array.from({ length: 1025 }, (_, id) => ({ id, title: String(id) }));
+  let valid = true;
+  const pending = saveOfflineCollection(session, a, { tracks }, {
+    expectedUpdatedAt: null, replaceSnapshot: true, guard: () => valid,
+  });
+  await new Promise(resolve => setTimeout(resolve, 0));
+  expect(displayTrack.mock.calls.length).toBeGreaterThan(0);
+  expect(displayTrack.mock.calls.length).toBeLessThan(tracks.length);
+  expect(mockDb.getFirstSync('SELECT * FROM collection')).toBeUndefined();
+  if (change === 'guard') valid = false;
+  if (change === 'session') mockCurrent = false;
+  if (change === 'revision') {
+    mockDb.runSync("INSERT INTO collection VALUES (?, 'playlist', 'a', 'Newer', '[]', 77)", ownerKey(session.owner));
+  }
+  expect(await pending).toBe(false);
+  expect(mockDb.getFirstSync('SELECT * FROM retention_reason')).toBeUndefined();
+  expect(mockDb.getFirstSync('SELECT * FROM saved_collection')).toBeUndefined();
+  expect(notifyOfflineIndex).not.toHaveBeenCalled();
+  expect(enqueueBackgroundDownload).not.toHaveBeenCalled();
 });
 
 test('restoring exclusions respects owner and input order, including repeats and ID zero', async () => {

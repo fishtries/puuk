@@ -1,4 +1,5 @@
 import { authFetch } from '../../shared/api/api';
+import { getTrackId } from '../../shared/domain/trackAdapter';
 import { getCurrentNetworkPolicy } from '../../utils/networkPolicy';
 import {
   confirmDesiredVersion,
@@ -13,17 +14,17 @@ const pending = new Map();
 const verified = new WeakMap();
 const RECHECK_MS = 120_000;
 const MAX_VERIFIED = 16_384;
-const probeKey = (session, id) =>
+const SHA256 = /^[a-f0-9]{64}$/;
+const probePrefix = (session) =>
   JSON.stringify([
     session.owner.origin,
     session.owner.userId,
     session.activationId,
     session.generation,
-    String(id),
-  ]);
+  ]) + ':';
 export function invalidateVersionProbe(session, id) {
   verified.get(session)?.delete(String(id));
-  const probe = pending.get(probeKey(session, id));
+  const probe = pending.get(probePrefix(session) + id);
   if (probe?.started) probe.invalidated = true;
 }
 let reader;
@@ -82,6 +83,7 @@ async function probe(item) {
     item.expected = expected.version;
     const cached = verified.get(session)?.get(id);
     if (
+      !item.force &&
       cached &&
       cached.version === expected.version &&
       cached.revision === expected.revision
@@ -102,12 +104,12 @@ async function probe(item) {
     const data = await response.json();
     if (!current() || item.invalidated) return;
     if (data?.audio_unavailable) {
-      await markMissing(session, media, 'recording_mismatch');
+      await markMissing(session, media, 'recording_mismatch', expected);
       return;
     }
     if (
       data?.content_version === expected.version &&
-      /^[a-f0-9]{64}$/.test(expected.version)
+      SHA256.test(expected.version)
     ) {
       let recent = verified.get(session);
       if (!recent) {
@@ -127,30 +129,75 @@ async function probe(item) {
     // No verified version means the current ready file remains usable.
   }
 }
-export function probeReadyVersions(session, tracks, files) {
+// A live collection response uses the same delivery versions as credits_only.
+// Compare it only with files checked in this pass. A list can rule out work,
+// but only the individual GET can change or remove a local version.
+export function probeReadyVersions(
+  session,
+  tracks,
+  files,
+  { fresh = false } = {},
+) {
+  if (files && !files.current()) return;
+  const watched = files?.session === session && files.watched;
+  const prefix = probePrefix(session);
   for (const track of tracks) {
-    const id = track?.id ?? track?.track_id;
-    if (id == null) continue;
-    const key = probeKey(session, id);
-    const hint = /^[a-f0-9]{64}$/.test(track?.content_version)
-      ? track.content_version
-      : null;
-    const cached = verified.get(session)?.get(String(id));
+    const trackId = getTrackId(track);
+    if (trackId == null) continue;
+    const id = String(trackId);
+    const checked =
+      watched &&
+      watched.has(id) &&
+      !files.dirty.has(id) &&
+      !files.checking?.has(id);
+    const row = checked && files.rows.get(id);
+    if (checked && !row) {
+      verified.get(session)?.delete(id);
+      continue;
+    }
+    const hint =
+      typeof track?.content_version === 'string' &&
+      SHA256.test(track.content_version)
+        ? track.content_version
+        : null;
+    const key = prefix + id;
+    const queued = pending.size ? pending.get(key) : undefined;
+    let force = fresh && track.audio_unavailable === true ? 'blocked' : null;
+    if (
+      fresh &&
+      hint &&
+      track.audio_unavailable === false &&
+      row?.version === hint
+    ) {
+      // A previous GET may have started before this list cleared a block or
+      // reverted a version. Only a new GET can resolve that conflict safely.
+      verified.get(session)?.delete(id);
+      if (!queued?.expected) continue;
+      force = 'recheck';
+    }
+    const cached = verified.get(session)?.get(id);
     // A stale list may advertise the same old version many times. The
     // authoritative GET only has to disprove that hint once per revision.
-    if (hint && cached && hint !== cached.version && hint !== cached.hint)
-      verified.get(session).delete(String(id));
-    const queued = pending.get(key);
+    if (
+      force ||
+      (hint && cached && hint !== cached.version && hint !== cached.hint)
+    )
+      verified.get(session)?.delete(id);
     const next = queued?.retry ?? queued;
     if (next && !next.invalidated && (!next.files || next.files.current())) {
-      if (!hint || next.hint === hint || next.expected === hint) continue;
+      if (
+        (!force || next.force === force) &&
+        (!hint || next.hint === hint || next.expected === hint)
+      )
+        continue;
       if (!next.expected) {
         next.hint = hint;
+        if (force) next.force = force;
         continue;
       }
     }
     files?.retain();
-    const item = { session, id: String(id), files, hint };
+    const item = { session, id, files, hint, force };
     if (queued?.started) {
       // A new hint arrived after the GET began, or the originating watcher
       // was stopped. Reread SQLite once after the old request releases its slot.

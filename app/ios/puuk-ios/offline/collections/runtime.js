@@ -46,17 +46,30 @@ export function overlayFavorites(tracks, ratings) {
   return result;
 }
 
-async function applyFavoritesOverlay(session, files) {
+async function applyFavoritesOverlay(session, files, shared) {
   const guard = captureFavoritesSnapshotGuard(session);
+  const overlay = await getRatingOverlay(session);
+  if (!guard()) return;
+  const receipt = shared?.savedSnapshot;
+  let savedSnapshot;
   let snapshot;
   try {
-    snapshot = await readCollection(session, FAVORITES_COLLECTION);
+    // A fresh outbox save already has the sanitized JSON for each reason.
+    // Verify the stored array before trusting it, even in the same drain.
+    if (!overlay.length && receipt?.session === session && receipt.key === FAVORITES_COLLECTION &&
+        receipt.tracks === shared.favorites && shared.isCurrent()) {
+      const header = await readCollectionHeader(session, FAVORITES_COLLECTION, receipt);
+      if (header) {
+        savedSnapshot = receipt;
+        snapshot = { ...header, tracks: shared.favorites };
+      }
+    }
+    snapshot ??= await readCollection(session, FAVORITES_COLLECTION);
   } catch {
     // An unreadable snapshot must keep its reasons. A missing one can start empty.
     return;
   }
-  const overlay = await getRatingOverlay(session);
-  if (!isOfflineSessionCurrent(session)) return;
+  if (!guard()) return;
   const tracks = snapshot?.tracks || [];
   const saved = await saveOfflineCollection(
     session,
@@ -67,12 +80,13 @@ async function applyFavoritesOverlay(session, files) {
     },
     {
       snapshotTracks: tracks,
+      savedSnapshot,
       expectedUpdatedAt: snapshot?.updatedAt ?? null,
       guard,
       files,
     },
   );
-  if (saved) return tracks;
+  if (saved) return { tracks, updatedAt: snapshot?.updatedAt };
 }
 
 // Recheck externally removed files during very long sessions too. A regular
@@ -145,12 +159,13 @@ export function startCollectionSync() {
             if (connected) needsNetwork = false;
             requested = needsNetwork;
             // A failed overlay must not starve the remaining saved playlists.
-            const tracks = await applyFavoritesOverlay(session, files).catch(() => null);
+            const applied = await applyFavoritesOverlay(session, files, snapshot).catch(() => null);
             if (stopped || !isOfflineSessionCurrent(session)) continue;
-            favoritesReady = Boolean(tracks);
-            if (tracks && connected) {
-              const source = snapshot.isCurrent() ? snapshot.favorites : tracks;
-              probeReadyVersions(session, source, files);
+            favoritesReady = Boolean(applied);
+            if (applied && connected) {
+              const revision = snapshot.savedSnapshot?.updatedAt;
+              const fresh = snapshot.isCurrent() && (revision == null || applied.updatedAt === revision);
+              probeReadyVersions(session, fresh ? snapshot.favorites : applied.tracks, files, { fresh });
             }
           }
           const keys = [
@@ -172,7 +187,10 @@ export function startCollectionSync() {
                 data = await fetchFavorites(session.owner, { retry: 0 });
               } else {
                 const path = `/api/${key.kind === 'album' ? 'albums' : 'playlists'}/${encodeURIComponent(key.collectionId)}`;
-                const response = await authFetch(path, { retry: 0 });
+                const response = await authFetch(path, {
+                  retry: 0,
+                  headers: { 'Cache-Control': 'no-cache', 'X-Puuk-Revalidate': '1' },
+                });
                 if (!response.ok) continue;
                 data = await response.json();
               }
@@ -210,7 +228,7 @@ export function startCollectionSync() {
                 },
               );
               if (saved && !stopped && isOfflineSessionCurrent(session))
-                probeReadyVersions(session, tracks, files);
+                probeReadyVersions(session, tracks, files, { fresh: guard() });
             } catch {
               /* A damaged snapshot or failed request only affects this collection. */
             }

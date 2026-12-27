@@ -129,6 +129,7 @@ test('a recording block invalidates exactly the checked media key', async () => 
     session,
     ready(session, '2').media,
     'recording_mismatch',
+    expected,
   );
   expect(confirmDesiredVersion).not.toHaveBeenCalled();
   expect(reconcileRetention).not.toHaveBeenCalled();
@@ -340,4 +341,210 @@ test('a failed read or close leaves the next probe free to retry', async () => {
     expected,
     version,
   );
+});
+
+function watchedFiles(ids) {
+  return {
+    session,
+    watched: new Set(ids),
+    rows: new Map(ids.map((id) => [id, { version: expected.version }])),
+    dirty: new Set(),
+    current: jest.fn(() => true),
+    retain: jest.fn(),
+    release: jest.fn(),
+  };
+}
+const unchanged = {
+  ok: true,
+  json: async () => ({
+    content_version: expected.version,
+    audio_unavailable: false,
+  }),
+};
+const listed = (id) => ({
+  id,
+  content_version: expected.version,
+  audio_unavailable: false,
+});
+
+test.each([true, false])(
+  'a matching fresh collection fences an older GET (blocked %s)',
+  async (wasBlocked) => {
+    const id = 'reverted-' + wasBlocked;
+    const files = watchedFiles([id]);
+    let reply;
+    authFetch
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            reply = resolve;
+          }),
+      )
+      .mockResolvedValueOnce(unchanged);
+    const check = (track) =>
+      probeReadyVersions(session, [track], files, { fresh: true });
+    check({
+      id,
+      content_version: wasBlocked ? null : version,
+      audio_unavailable: wasBlocked,
+    });
+    await tick();
+    check(listed(id));
+    check(listed(id));
+    reply(wasBlocked ? blocked : response);
+    await tick();
+    expect(authFetch).toHaveBeenCalledTimes(2);
+    expect(markMissing).not.toHaveBeenCalled();
+    expect(confirmDesiredVersion).not.toHaveBeenCalled();
+    expect(files.release).toHaveBeenCalledTimes(2);
+  },
+);
+
+test('a contradicted fresh hint is debounced until the list changes again', async () => {
+  const id = 'contradicted';
+  const files = watchedFiles([id]);
+  authFetch.mockResolvedValue(unchanged);
+  const check = async (hash) => {
+    probeReadyVersions(
+      session,
+      [{ ...listed(id), content_version: hash }],
+      files,
+      { fresh: true },
+    );
+    await tick();
+  };
+  await check(version);
+  await check(version);
+  await check(expected.version);
+  expect(authFetch).toHaveBeenCalledTimes(1);
+  await check(version);
+  expect(authFetch).toHaveBeenCalledTimes(2);
+  expect(confirmDesiredVersion).not.toHaveBeenCalled();
+});
+
+test('a fresh, matching library and checked misses need no per-track queue, SQL or HTTP work', () => {
+  const ids = Array.from({ length: 5000 }, (_, i) => 'cold-' + i);
+  const files = watchedFiles(ids);
+  for (const id of ids.slice(2500)) files.rows.delete(id);
+  probeReadyVersions(session, ids.map(listed), files, { fresh: true });
+  expect(createReadyVersionReader).not.toHaveBeenCalled();
+  expect(files.retain).not.toHaveBeenCalled();
+  expect(authFetch).not.toHaveBeenCalled();
+});
+
+test('local snapshots, dirty, unchecked and incomplete records keep their individual checks', async () => {
+  const ids = [
+    'local',
+    'dirty',
+    'waiting',
+    'unknown-audio',
+    'bad-sha',
+    'duplicate',
+    'unwatched',
+  ];
+  const files = watchedFiles(ids);
+  files.watched.delete('unwatched');
+  files.dirty.add('dirty');
+  files.checking = new Set(['waiting']);
+  probeReadyVersions(session, [listed('local')], files);
+  probeReadyVersions(
+    session,
+    [
+      listed('dirty'),
+      listed('waiting'),
+      { id: 'unknown-audio', content_version: expected.version },
+      { ...listed('bad-sha'), content_version: 'X'.repeat(64) },
+      listed('duplicate'),
+      { ...listed('duplicate'), content_version: version },
+      listed('duplicate'),
+      listed('unwatched'),
+    ],
+    files,
+    { fresh: true },
+  );
+  await tick();
+  expect(reader.capture.mock.calls.map(([, id]) => id)).toEqual(ids);
+  expect(authFetch).toHaveBeenCalledTimes(ids.length);
+  expect(files.retain).toHaveBeenCalledTimes(ids.length);
+  expect(files.release).toHaveBeenCalledTimes(ids.length);
+});
+
+test.each([null, expected.version])(
+  'a fresh block with hash %s overrides a recent good result',
+  async (hash) => {
+    const id = 'review-' + hash;
+    const files = watchedFiles([id]);
+    authFetch
+      .mockResolvedValueOnce({ ok: true, json: async () => listed(id) })
+      .mockResolvedValueOnce(blocked);
+    probeReadyVersions(session, [{ id }], files);
+    await tick();
+    probeReadyVersions(
+      session,
+      [{ id, audio_unavailable: true, content_version: hash }],
+      files,
+      { fresh: true },
+    );
+    await tick();
+    expect(authFetch).toHaveBeenCalledTimes(2);
+    expect(markMissing).toHaveBeenCalledWith(
+      session,
+      ready(session, id).media,
+      'recording_mismatch',
+      expected,
+    );
+    expect(confirmDesiredVersion).not.toHaveBeenCalled();
+  },
+);
+
+test.each([false, true])(
+  'a block during a GET invalidates the old reply and shares one retry (mismatch %s)',
+  async (mismatch) => {
+    const id = 'review-while-checking-' + mismatch;
+    const files = watchedFiles([id]);
+    let release;
+    authFetch
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            release = resolve;
+          }),
+      )
+      .mockResolvedValueOnce(blocked);
+    const original = mismatch
+      ? { ...listed(id), content_version: version }
+      : { id };
+    probeReadyVersions(session, [original], files, { fresh: true });
+    await tick();
+    for (let i = 0; i < 5; i++) {
+      probeReadyVersions(
+        session,
+        [{ id, audio_unavailable: true, content_version: null }],
+        files,
+        { fresh: true },
+      );
+    }
+    release(response);
+    await tick();
+    expect(authFetch).toHaveBeenCalledTimes(2);
+    expect(markMissing).toHaveBeenCalledTimes(1);
+    expect(confirmDesiredVersion).not.toHaveBeenCalled();
+    expect(files.retain).toHaveBeenCalledTimes(2);
+    expect(files.release).toHaveBeenCalledTimes(2);
+  },
+);
+
+test('a conflicting entry waiting for a slot keeps one file watcher and one authoritative check', async () => {
+  const ids = ['slot-one', 'slot-two', 'slot-three', 'slot-waiting'];
+  const files = watchedFiles(ids);
+  const tracks = ids.map((id) => ({ ...listed(id), audio_unavailable: true }));
+  authFetch.mockResolvedValue(unchanged);
+  probeReadyVersions(session, tracks, files, { fresh: true });
+  probeReadyVersions(session, [listed(ids[3])], files, { fresh: true });
+  await tick();
+  expect(authFetch).toHaveBeenCalledTimes(4);
+  expect(files.retain).toHaveBeenCalledTimes(4);
+  expect(files.release).toHaveBeenCalledTimes(4);
+  expect(markMissing).not.toHaveBeenCalled();
+  expect(confirmDesiredVersion).not.toHaveBeenCalled();
 });
