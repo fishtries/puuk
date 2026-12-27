@@ -7,12 +7,15 @@ const noopSubscribe = () => () => {};
 const emptySnapshot = () => EMPTY;
 const identity = (position) => position;
 
-// Check both directions so removed status fields are observed as well. Most
-// events only move the clock and do not need a union of keys on each tick.
+// Compare shared values only once. The reverse pass only needs new fields.
 function hasTransportChange(from, to) {
   for (const key in from) {
     if (key !== 'currentTime' && key !== 'currentOffsetFromLive' &&
         Object.hasOwn(from, key) && !Object.is(from[key], to[key])) return true;
+  }
+  for (const key in to) {
+    if (!Object.hasOwn(from, key) && key !== 'currentTime' && key !== 'currentOffsetFromLive' &&
+        Object.hasOwn(to, key) && to[key] !== undefined) return true;
   }
   return false;
 }
@@ -25,7 +28,20 @@ function getStore(player) {
   if (store) return store;
   let latest = player.currentStatus || EMPTY;
   let state = latest;
-  let position = { currentTime: latest.currentTime || 0, duration: latest.duration || 0 };
+  // Keep the exact native event in the background. Materialize a position
+  // snapshot only for an active indicator or its first render on return.
+  let position;
+  let positionDirty = true;
+  const readPosition = () => {
+    if (!positionDirty) return position;
+    const currentTime = latest.currentTime || 0;
+    const duration = latest.duration || 0;
+    if (!position || position.currentTime !== currentTime || position.duration !== duration) {
+      position = { currentTime, duration };
+    }
+    positionDirty = false;
+    return position;
+  };
   let subscription;
   const stateListeners = new Set();
   const positionListeners = new Set();
@@ -33,11 +49,11 @@ function getStore(player) {
   const receive = (event) => {
     const previous = latest;
     latest = event;
-    const stateChanged = hasTransportChange(previous, event) || hasTransportChange(event, previous);
-    const positionChanged = position.currentTime !== (event.currentTime || 0) ||
-      position.duration !== (event.duration || 0);
+    const stateChanged = hasTransportChange(previous, event);
+    positionDirty = true;
+    const previousPosition = position;
+    const positionChanged = positionListeners.size && readPosition() !== previousPosition;
     if (stateChanged) state = event;
-    if (positionChanged) position = { currentTime: event.currentTime || 0, duration: event.duration || 0 };
     if (stateChanged) for (const listener of stateListeners) listener();
     if (positionChanged) for (const listener of positionListeners) listener();
     for (const listener of snapshotListeners) listener(event);
@@ -46,7 +62,8 @@ function getStore(player) {
     if (!subscription) {
       subscription = player.addListener('playbackStatusUpdate', receive);
       // Catch changes between render and subscription, including a remount.
-      if (player.currentStatus) receive(player.currentStatus);
+      const current = player.currentStatus;
+      if (current) receive(current);
     }
     listeners.add(listener);
     return () => {
@@ -59,7 +76,7 @@ function getStore(player) {
   };
   store = {
     state: () => state,
-    position: () => position,
+    position: readPosition,
     latest: () => latest,
     subscribeState: listener => subscribe(stateListeners, listener),
     subscribePosition: listener => subscribe(positionListeners, listener),

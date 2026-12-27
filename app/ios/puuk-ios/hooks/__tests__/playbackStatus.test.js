@@ -88,6 +88,43 @@ test('transport compares added and removed fields with Object.is and ignores onl
   act(() => { renderer.unmount(); });
 });
 
+test('a transport-only subscription defers progress snapshots until an indicator returns', () => {
+  let receive, position, timeReads = 0, statusReads = 0, playingReads = 0;
+  const initial = { currentTime: 0, duration: 180, playing: true };
+  const player = {
+    get currentStatus() { statusReads++; return initial; },
+    addListener: (_name, callback) => { receive = callback; return { remove() {} }; },
+  };
+  function Player({ visible }) {
+    usePlaybackState(player);
+    position = usePlaybackPosition(player, visible);
+    return null;
+  }
+  let renderer;
+  act(() => { renderer = TestRenderer.create(<Player visible={false} />); });
+  act(() => {
+    for (let tick = 1; tick <= 1000; tick++) {
+      receive({
+        duration: 180,
+        get playing() { playingReads++; return true; },
+        get currentTime() { timeReads++; return tick / 10; },
+      });
+    }
+  });
+  expect(timeReads).toBe(0);
+  expect(playingReads).toBeLessThanOrEqual(2000);
+  expect(statusReads).toBe(2); // Initial render and the subscription race check.
+  act(() => { renderer.update(<Player visible />); });
+  expect(position).toEqual({ currentTime: 100, duration: 180 });
+  expect(timeReads).toBe(1);
+  const snapshot = position;
+  act(() => receive({ ...initial, currentTime: 100, playing: false }));
+  expect(position).toBe(snapshot);
+  act(() => receive({ ...initial, currentTime: 100, duration: 190 }));
+  expect(position).toEqual({ currentTime: 100, duration: 190 });
+  act(() => { renderer.unmount(); });
+});
+
 test('hidden progress unsubscribes, resumes at the latest position, and switches players without stale snapshots', () => {
   const first = nativePlayer();
   const second = nativePlayer();

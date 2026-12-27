@@ -438,6 +438,123 @@ describe('usePlayerController', () => {
     expect(readRating).not.toHaveBeenCalled();
   });
 
+  test('current loudness, credits and unrelated edits leave a prepared queue intact', async () => {
+    let finish;
+    const response = new Promise(resolve => { finish = resolve; });
+    authFetch.mockImplementation(url => url === '/api/tracks/0'
+      ? response
+      : Promise.resolve({ ok: true, json: async () => [] }));
+    const upcoming = Array.from({ length: 1000 }, (_, index) => ({ id: index + 1 }));
+    const readRating = jest.fn(() => true);
+    Object.defineProperty(upcoming.at(-1), 'is_liked', { get: readRating, enumerable: true });
+    await act(async () => controller.playTrackList([{ id: 0, loudness_status: 'pending' }, ...upcoming]));
+    const { upNextQueue, history } = controller;
+    readRating.mockClear();
+    await act(async () => {
+      finish({ ok: true, json: async () => ({
+        id: 0, loudness_status: 'analyzed', normalization_gain_db: -6,
+      }) });
+    });
+    expect(controller.currentTrack.normalization_gain_db).toBe(-6);
+    await act(async () => {
+      DeviceEventEmitter.emit('PUUK_ARTIST_CREDITS_UPDATED', {
+        scope: 'track', track: { id: 0, artist: 'Updated' },
+      });
+      DeviceEventEmitter.emit('PUUK_TRACK_UPDATED', { id: 5000, title: 'Other' });
+    });
+    expect(controller.currentTrack.artist).toBe('Updated');
+    expect(readRating).not.toHaveBeenCalled();
+    expect(controller.upNextQueue).toBe(upNextQueue);
+    expect(controller.history).toBe(history);
+  });
+
+  test('metadata edits preserve repeated song occurrences and queue keys', async () => {
+    await act(async () => controller.playTrackList([0, 1, 2, 1].map((id, playlist_entry_id) => ({
+      id, playlist_entry_id, loudness_status: 'analyzed',
+    }))));
+    const keys = controller.upNextQueue.map(queueKey);
+    await act(async () => {
+      DeviceEventEmitter.emit('PUUK_TRACK_UPDATED', { id: 1, title: 'Updated', playlist_entry_id: 99 });
+    });
+    expect(controller.upNextQueue.map(queueKey)).toEqual(keys);
+    expect(controller.upNextQueue.map(t => t.playlist_entry_id)).toEqual([1, 2, 3]);
+    expect(controller.upNextQueue.map(t => t.title)).toEqual(['Updated', undefined, 'Updated']);
+  });
+
+  test('manual queue ratings skip recommendation identity lookups when there are no recommendations', async () => {
+    await act(async () => controller.playTrackList(Array.from({ length: 1001 }, (_, id) => ({ id }))));
+    const lookup = jest.spyOn(require('../../utils/queueIdentity'), 'queueKey');
+    try {
+      await act(async () => notifyOfflineIndex({
+        type: 'ratings-refreshed', session: mockSession, favoriteIds: ['0'], dislikes: [1], overlay: [],
+      }));
+      expect(controller.currentTrack.is_liked).toBe(true);
+      expect(controller.upNextQueue[0].id).toBe(1);
+      expect(lookup).not.toHaveBeenCalled();
+    } finally {
+      lookup.mockRestore();
+    }
+  });
+
+  test('background import restores upcoming gaps once and keeps manual entries and repeat order', async () => {
+    const refreshed = [9, 2, 5, 8, 5, 7, 6].map((id, playlist_entry_id) => ({
+      id, playlist_entry_id, loudness_status: 'analyzed',
+    }));
+    const added = [0, 2, 3, 5, 6].map(index => refreshed[index]);
+    const imported = () => DeviceEventEmitter.emit('PUUK_PLAYLIST_POSITIONS_READY', { refreshed, added });
+    await act(async () => controller.playTrackList([refreshed[1], refreshed[4]]));
+    await act(async () => controller.queueControls.enqueue({ id: 42 }, 'next'));
+    await act(async () => controller.queueControls.cycleRepeatMode());
+    const first = controller.upNextQueue[0];
+    const existing = controller.upNextQueue[1];
+    const playing = controller.currentTrack;
+    await act(async () => { imported(); });
+    expect(queueIds()).toEqual([42, 5, 8, 5, 7, 6]);
+    expect(controller.currentTrack).toBe(playing);
+    expect(controller.upNextQueue[0]).toBe(first);
+    expect(controller.upNextQueue[3]).toBe(existing);
+    expect(queueKey(controller.upNextQueue[1])).not.toBe(queueKey(existing));
+    const restored = controller.upNextQueue;
+    await act(async () => { imported(); });
+    expect(controller.upNextQueue).toBe(restored);
+    expect(defaultPlaybackCoordinator.play).toHaveBeenCalledTimes(1);
+    for (let i = 0; i <= restored.length; i++)
+      await act(async () => controller.fetchNextTrack({ finished: true }));
+    expect(controller.currentTrack.id).toBe(2);
+    expect(queueIds()).toEqual([42, 5, 8, 5, 7, 6]);
+  });
+
+  test('import does not revive removed anchors or change a shuffled queue', async () => {
+    const refreshed = [0, 1, 2, 3].map(id => ({ id, playlist_entry_id: id }));
+    const added = [refreshed[1]];
+    const imported = () => DeviceEventEmitter.emit('PUUK_PLAYLIST_POSITIONS_READY', { refreshed, added });
+    await act(async () => controller.playTrackList([refreshed[0], refreshed[2], refreshed[3]]));
+    await act(async () => controller.queueControls.toggleShuffle());
+    const shuffled = controller.upNextQueue;
+    await act(async () => { imported(); });
+    expect(controller.upNextQueue).toBe(shuffled);
+    await act(async () => controller.queueControls.toggleShuffle());
+    await act(async () => controller.queueControls.remove(queueKey(controller.upNextQueue[0])));
+    await act(async () => { imported(); });
+    expect(queueIds()).toEqual([3]);
+  });
+
+  test('one import batch reads playlist positions linearly even for many restored gaps', async () => {
+    let reads = 0;
+    const refreshed = Array.from({ length: 1000 }, (_, id) => ({
+      id, loudness_status: 'analyzed',
+      get playlist_entry_id() { reads++; return id; },
+    }));
+    const added = refreshed.filter(t => t.id % 5 === 1);
+    await act(async () => controller.playTrackList(refreshed.filter(t => t.id % 5 !== 1)));
+    reads = 0;
+    await act(async () => {
+      DeviceEventEmitter.emit('PUUK_PLAYLIST_POSITIONS_READY', { refreshed, added });
+    });
+    expect(queueIds()).toEqual(refreshed.slice(1).map(t => t.id));
+    expect(reads).toBeLessThan(10 * refreshed.length);
+  });
+
   test('queue edits address occurrences, update preloading and undo without restarting audio', async () => {
     await startQueue();
     await act(async () => controller.queueControls.enqueue({ id: 2 }, 'next'));

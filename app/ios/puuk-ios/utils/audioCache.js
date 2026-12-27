@@ -402,20 +402,30 @@ export class AudioCache {
           // CDN gets a new EMPTY object; direct conditional GET binds the bytes.
           const headers = d.delivery === 'cdn' ? {} : { 'If-Match': `"sha256-${d.contentVersion}"` };
           timer = setTimeout(expire, this.totalTimeoutMs);
-          const arm = () => { clearTimeout(inactivity); inactivity = setTimeout(expire, this.inactivityTimeoutMs); };
-          arm();
+          // Progress only moves the deadline. A late callback from a released
+          // native task must never create a timer that cancels its retry.
+          let idleUntil = this.now() + this.inactivityTimeoutMs;
+          const checkIdle = () => {
+            if (inactivity == null || failed || r.cancelled) return;
+            const remaining = idleUntil - this.now();
+            if (remaining > 0) inactivity = setTimeout(checkIdle, Math.ceil(remaining));
+            else expire();
+          };
+          inactivity = setTimeout(checkIdle, this.inactivityTimeoutMs);
           task = File.createDownloadTask(d.uri, temp, { headers, signal: controller.signal, sessionType: 'foreground', onProgress: p => {
-            if (stale() || failed) return;
+            if (inactivity == null || failed || stale()) return;
             if (Number.isFinite(p.bytesWritten) && p.bytesWritten > bytes) {
               bytes = p.bytesWritten;
               globalReservation?.recordProgress(bytes);
-              arm();
+              idleUntil = this.now() + this.inactivityTimeoutMs;
             }
           } });
           r.task = task;
           // Retain slot/temp until the actual SDK promise ends, even after abort.
           const result = await task.downloadAsync();
-          check(); clearTimeout(inactivity);
+          clearTimeout(inactivity);
+          inactivity = null;
+          check();
           if (!result || result.uri !== temp.uri || !result.exists || result.size !== d.contentLength) throw new MediaDeliveryError('partial');
           const admissionDeadline = Math.min(deadline, this.now() + 5000);
           admissionTimer = setTimeout(expire, Math.max(1, admissionDeadline - this.now()));
@@ -435,7 +445,16 @@ export class AudioCache {
           // Native SDK errors have no supported status accessor. Fresh resolution
           // is the only bounded retry, including a possible precondition failure.
           if (attempt || !options.resolveFresh || ['stream_only', 'space'].includes(error?.code) || error?.terminal) throw new MediaDeliveryError(error instanceof MediaDeliveryError ? error.code : 'download');
-        } finally { globalReservation?.release(); this.reservedBytes -= reserved; clearTimeout(timer); clearTimeout(inactivity); clearTimeout(admissionTimer); try { task?.release?.(); } catch {} r.task = null; }
+        } finally {
+          clearTimeout(timer);
+          clearTimeout(inactivity);
+          inactivity = null;
+          clearTimeout(admissionTimer);
+          globalReservation?.release();
+          this.reservedBytes -= reserved;
+          try { task?.release?.(); } catch {}
+          r.task = null;
+        }
       }
       throw new MediaDeliveryError('download');
     })().finally(() => { options.signal?.removeEventListener('abort', cancel); if (this.ongoingDownloads.get(id) === r) this.ongoingDownloads.delete(id); });

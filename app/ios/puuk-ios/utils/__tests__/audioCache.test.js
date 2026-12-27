@@ -420,6 +420,59 @@ describe('bound transfer admission and crash recovery', () => {
     const job=cache.getOrFetch(ID,descriptor()); job.catch(()=>{}); await ticks(); jest.advanceTimersByTime(15000); await expect(job).rejects.toThrow();
     expect(cache.ongoingDownloads.size).toBe(1); gate.resolve(null); await job.settled; expect(cache.ongoingDownloads.size).toBe(0);
   });
+  test('progress extends the idle deadline without replacing the timer for every packet', async () => {
+    jest.useFakeTimers();
+    const gate = deferred();
+    jest.spyOn(MockDownloadTask.prototype, 'downloadAsync').mockReturnValue(gate.promise);
+    const schedule = jest.spyOn(global, 'setTimeout');
+    const job = cache.getOrFetch(ID, descriptor());
+    job.catch(() => {});
+    try {
+      await ticks();
+      const task = mockActiveDownloadTasks[0];
+      const progress = task.options.onProgress;
+      const initial = schedule.mock.calls.length;
+      for (let i = 1; i <= 400; ++i) {
+        jest.advanceTimersByTime(100);
+        progress({ bytesWritten: i });
+      }
+      jest.advanceTimersByTime(14000);
+      for (const bytesWritten of [400, 10, NaN, Infinity]) progress({ bytesWritten });
+      jest.advanceTimersByTime(999);
+      expect(task.isCancelled).toBe(false);
+      jest.advanceTimersByTime(1);
+      await expect(job).rejects.toMatchObject({ code: 'timeout' });
+      expect(task.isCancelled).toBe(true);
+      expect(schedule.mock.calls.length - initial).toBeLessThanOrEqual(3);
+    } finally {
+      schedule.mockRestore();
+      gate.resolve(null);
+      await job.settled;
+    }
+  });
+  test('late progress from an older transfer cannot expire its replacement', async () => {
+    jest.useFakeTimers();
+    const gate = deferred();
+    const download = MockDownloadTask.prototype.downloadAsync;
+    jest.spyOn(MockDownloadTask.prototype, 'downloadAsync')
+      .mockRejectedValueOnce(new Error('interrupted'))
+      .mockImplementationOnce(async function () {
+        await gate.promise;
+        return download.call(this);
+      });
+    const job = cache.getOrFetch(ID, descriptor(), { resolveFresh: async () => descriptor() });
+    job.catch(() => {});
+    await ticks();
+    const [first, retry] = mockActiveDownloadTasks;
+    first.options.onProgress({ bytesWritten: 200 });
+    jest.advanceTimersByTime(10000);
+    retry.options.onProgress({ bytesWritten: 100 });
+    jest.advanceTimersByTime(6000);
+    gate.resolve();
+    await expect(job).resolves.toMatch(/\.mp3$/);
+    expect(retry.options.signal.aborted).toBe(false);
+    expect(jest.getTimerCount()).toBe(0);
+  });
   test('aggregate limit evicts LRU across account namespaces, never exceeds 500 MiB', async () => {
     cache.maxSizeBytes=5000; await cache.getOrFetch(ID,descriptor()); session={...session,userId:'99',generation:2};
     await cache.getOrFetch(ID2,descriptor(ID2)); expect(await cache.getSize()).toBe(5000); expect(Object.values(cache.manifest)[0].userId).toBe('99');

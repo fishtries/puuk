@@ -155,6 +155,36 @@ function sameTrackOrder(previous, next) {
   ));
 }
 
+// Keep the prepared list (and its consumers) untouched if no tracks changed.
+function mapChangedTracks(tracks, update) {
+  let result = tracks;
+  tracks.forEach((track, index) => {
+    const updated = update(track);
+    if (updated === track) return;
+    if (result === tracks) result = tracks.slice();
+    result[index] = updated;
+  });
+  return result;
+}
+
+// Keep manual edits in place. A run of newly available playlist positions
+// belongs immediately before its next surviving entry, or at the very end.
+function insertPlaylistPositions(tracks, before, tail) {
+  const pending = new Map(before);
+  const result = [];
+  for (const track of tracks) {
+    const id = track.playlist_entry_id;
+    const group = pending.get(id);
+    if (group) {
+      for (const item of group) result.push(item);
+      pending.delete(id);
+    }
+    result.push(track);
+  }
+  for (const item of tail) result.push(item);
+  return result.length === tracks.length ? tracks : result;
+}
+
 function capIds(ids, limit = MAX_EXCLUDE_IDS) {
   const valid = (ids || []).map(getTrackId).filter((id) => id !== null);
   const unique = [...new Set(valid.map((id) => String(id).trim()))];
@@ -253,16 +283,10 @@ export default function usePlayerController({ setTracks }) {
     const liked = trackIsLiked(track, favoriteIdsRef.current, ratingOverlayRef.current);
     return liked === !!track.is_liked ? track : carryQueueIdentity(track, { ...track, is_liked: liked });
   }, []);
-  const projectTrackRatings = useCallback((tracks) => {
-    let result = tracks;
-    tracks.forEach((track, index) => {
-      const updated = projectRating(track);
-      if (updated === track) return;
-      if (result === tracks) result = tracks.slice();
-      result[index] = updated;
-    });
-    return result;
-  }, [projectRating]);
+  const projectTrackRatings = useCallback(
+    (tracks) => mapChangedTracks(tracks, projectRating),
+    [projectRating],
+  );
   const [currentTrack, commitCurrentTrack] = useState(null);
   const currentTrackRef = useRef(null);
   const setCurrentTrack = useCallback((update) => {
@@ -272,7 +296,7 @@ export default function usePlayerController({ setTracks }) {
     );
     if (previous && next && previous !== next && areTrackIdsEqual(previous, next)) {
       carryQueueIdentity(previous, next);
-      cycleTracksRef.current = cycleTracksRef.current.map((track) =>
+      cycleTracksRef.current = mapChangedTracks(cycleTracksRef.current, (track) =>
         track === previous ? next : track,
       );
     }
@@ -333,6 +357,10 @@ export default function usePlayerController({ setTracks }) {
     next.forEach(queueKey);
     commitPreparedQueue(next);
   }, [commitPreparedQueue, projectTrackRatings]);
+  const patchQueuedTracks = useCallback((merge) => {
+    const next = mapChangedTracks(queueRef.current, merge);
+    if (next !== queueRef.current) setUpNextQueue(next);
+  }, [setUpNextQueue]);
   const [history, commitHistory] = useState([]);
   const historyRef = useRef([]);
   const setHistory = useCallback((update) => {
@@ -356,26 +384,27 @@ export default function usePlayerController({ setTracks }) {
       const position = refreshed.findIndex((track) => track.playlist_entry_id === current);
       if (position < 0) return;
       const ready = new Set(added.map((track) => track.playlist_entry_id));
-      const queue = [...queueRef.current];
-      const cycle = [...cycleTracksRef.current];
-      for (let index = refreshed.length - 1; index > position; index--) {
+      for (const track of queueRef.current) ready.delete(track.playlist_entry_id);
+      if (!ready.size) return;
+      const before = new Map();
+      let group = [];
+      for (let index = position + 1; index < refreshed.length; index++) {
         const item = refreshed[index];
-        if (!ready.has(item.playlist_entry_id) ||
-            queue.some((track) => track.playlist_entry_id === item.playlist_entry_id)) continue;
-        const next = refreshed[index + 1];
-        const insert = (list) => {
-          const anchor = list.findIndex((track) => track.playlist_entry_id === next?.playlist_entry_id);
-          if (next && anchor >= 0) list.splice(anchor, 0, item);
-          else if (!next) list.push(item);
-        };
-        insert(queue);
-        insert(cycle);
+        const id = item.playlist_entry_id;
+        if (ready.delete(id)) {
+          group.push(projectRating(item));
+        } else if (group.length) {
+          before.set(id, group);
+          group = [];
+        }
       }
-      cycleTracksRef.current = cycle;
-      if (queue.length !== queueRef.current.length) setUpNextQueue(queue);
+      if (!before.size && !group.length) return;
+      cycleTracksRef.current = insertPlaylistPositions(cycleTracksRef.current, before, group);
+      const queue = insertPlaylistPositions(queueRef.current, before, group);
+      if (queue !== queueRef.current) commitPreparedQueue(queue);
     });
     return () => subscription.remove();
-  }, [setUpNextQueue, shuffleEnabled]);
+  }, [commitPreparedQueue, projectRating, shuffleEnabled]);
   const durableWaveRef = useRef(false);
   const reconnectPendingRef = useRef(false);
   const waveRetryAtRef = useRef(0);
@@ -1045,9 +1074,9 @@ export default function usePlayerController({ setTracks }) {
         if (updated !== previous) currentTrackRef.current = updated;
         return updated;
       });
-      setUpNextQueue((previous) => previous.map(merge));
-      setHistory((previous) => previous.map(merge));
-      creditSetTracksRef.current?.((previous) => previous.map(merge));
+      patchQueuedTracks(merge);
+      setHistory((previous) => mapChangedTracks(previous, merge));
+      creditSetTracksRef.current?.((previous) => mapChangedTracks(previous, merge));
     };
     const pump = () => {
       while (active && running < 4 && pending.size) {
@@ -1136,7 +1165,7 @@ export default function usePlayerController({ setTracks }) {
       pending.clear();
       unsubscribe();
     };
-  }, []);
+  }, [patchQueuedTracks, setCurrentTrack, setHistory]);
 
   const requestExpandPlayer = useCallback(() => {
     setIsPlayerVisible(true);
@@ -1179,16 +1208,14 @@ export default function usePlayerController({ setTracks }) {
           setCurrentTrack(updated);
         }
 
-        setUpNextQueue((prev) =>
-          prev.map((t) =>
-            areTrackIdsEqual(t, trackId) ? { ...t, ...patch } : t,
-          ),
+        patchQueuedTracks((track) =>
+          areTrackIdsEqual(track, trackId) ? { ...track, ...patch } : track,
         );
       } catch {
         // Метаданные громкости не критичны для непрерывности воспроизведения
       }
     },
-    [player],
+    [player, patchQueuedTracks, setCurrentTrack],
   );
 
   const lastPlayedTrackIdRef = useRef(null);
@@ -2351,15 +2378,15 @@ export default function usePlayerController({ setTracks }) {
           replacements.set(track, carryQueueIdentity(track, { ...track, ...patch }));
         return replacements.get(track);
       };
-      cycleTracksRef.current = cycleTracksRef.current.map(merge);
+      cycleTracksRef.current = mapChangedTracks(cycleTracksRef.current, merge);
       if (unshuffledRef.current)
-        unshuffledRef.current = unshuffledRef.current.map(merge);
+        unshuffledRef.current = mapChangedTracks(unshuffledRef.current, merge);
       setCurrentTrack(merge);
-      setUpNextQueue((queue) => queue.map(merge));
-      setHistory((previous) => previous.map(merge));
+      patchQueuedTracks(merge);
+      setHistory((previous) => mapChangedTracks(previous, merge));
     });
     return () => subscription.remove();
-  }, [setCurrentTrack, setUpNextQueue, setHistory]);
+  }, [setCurrentTrack, patchQueuedTracks, setHistory]);
 
   useEffect(() => {
     const subscription = DeviceEventEmitter.addListener('PUUK_TRACK_REPLACED', (updated) => {
@@ -2608,6 +2635,7 @@ export default function usePlayerController({ setTracks }) {
     setTracks(projectTrackRatings);
     setHistory((tracks) => tracks);
     setUpNextQueue((tracks) => {
+      if (!recommendationsRef.current.size || !dislikes.size) return tracks;
       const candidates = tracks.filter((track) =>
         !recommendationsRef.current.has(queueKey(track)) ||
         !dislikes.has(String(getTrackId(track))),
