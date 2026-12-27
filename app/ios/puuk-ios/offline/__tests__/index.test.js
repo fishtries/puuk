@@ -1251,6 +1251,18 @@ test('a saved Wave keeps manual occurrences in order across an offline transitio
     .toEqual(['playing', 'a']);
 });
 
+test('offline removal keeps the other queued copy and blocks automatic re-adds', async () => {
+  const session = await login('remove-copy', { ...owner, userId: 'local-keep' });
+  const [current, copy, other, deleted] = ['now', 'copy', 'other', 'deleted'].map(id => ({ id }));
+  for (const song of [current, copy, other, deleted]) await publishTrack(session, song);
+  const removedIds = new Set([copy.id, deleted.id]);
+  const future = [{ ...copy, queueOrigin: 'manual' }, other];
+  const local = await selectLocalWaveTracks(session, { current, future, removedIds });
+  expect(local.tracks).toEqual(future);
+  const remaining = await selectLocalWaveTracks(session, { current: other, removedIds });
+  expect(remaining.tracks.map(track => track.id)).toEqual(['now']);
+});
+
 test('Wave checks a bounded batch of files and fills holes from the remaining ranking', async () => {
   const session = await login('fast-start', { ...owner, userId: 'batch' });
   const songs = Array.from({ length: 40 }, (_, i) => ({ id: 'song-' + i }));

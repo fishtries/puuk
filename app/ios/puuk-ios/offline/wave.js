@@ -277,7 +277,7 @@ async function preparedOpening(session, preferred, choices) {
 
 export async function selectLocalWaveTracks(
   session,
-  { current, future = [], history = [], exclude = [], probes = [] },
+  { current, future = [], history = [], exclude = [], probes = [], removedIds = [] },
 ) {
   const [library, ratings, retained, snapshot, plan] = await Promise.all([
     listIndexedTracks(session),
@@ -297,6 +297,9 @@ export async function selectLocalWaveTracks(
   // only when picking additional tracks, so manual repeats keep their place.
   const tracks = future.filter((track) => playable.has(id(track)));
   playable.delete(id(current));
+  // A removal suppresses automatic re-adds, not other queued copies or a
+  // later explicit addition of the same song.
+  for (const key of removedIds) playable.delete(key);
   for (const track of tracks) playable.delete(id(track));
   const lastPlayed = new Map(history.map((track, index) => [id(track), index]));
   const remaining = [...playable].map(([key, track]) => ({

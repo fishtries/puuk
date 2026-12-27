@@ -1784,7 +1784,7 @@ export default function usePlayerController({ setTracks }) {
           preparedQueueRef.current?.tracks === future || !awaitingRecommendationsRef.current) return;
       const epoch = queueEpochRef.current;
       const ready = await selectLocalWaveTracks(session, {
-        current, future, history: historyRef.current, exclude: [...removedQueueIdsRef.current],
+        current, future, history: historyRef.current, removedIds: removedQueueIdsRef.current,
       }).catch(() => null);
       if (!ready?.tracks.length || !mountedRef.current || !isOfflineSessionCurrent(session) ||
           !awaitingRecommendationsRef.current || isAdvancingRef.current || epoch !== queueEpochRef.current ||
@@ -1812,7 +1812,7 @@ export default function usePlayerController({ setTracks }) {
     const { tracks, reserveIds } = readyReserve ?? (reuse ? prepared : await selectLocalWaveTracks(session, {
       current: restart ? null : current,
       probes: restart ? waveSearch.restartProbes(playbackEpisodeRef.current) : [],
-      future, history: previous, exclude: restart ? exclude : [...exclude, ...removedQueueIdsRef.current],
+      future, history: previous, exclude, removedIds: restart ? [] : removedQueueIdsRef.current,
     }));
     for (const [index, track] of tracks.entries()) {
       if (!valid()) return false;
@@ -1870,7 +1870,7 @@ export default function usePlayerController({ setTracks }) {
       const ready = await selectLocalWaveTracks(session, {
         current: opening ? null : current, future, history: previous,
         probes: opening ? waveSearch.probes : [],
-        exclude: [current, ...removedQueueIdsRef.current],
+        exclude: [current], removedIds: removedQueueIdsRef.current,
       }).catch(() => null);
       if (!ready?.tracks.length || !pending() || epoch !== queueEpochRef.current) return;
       // Supersede the stalled selection just as a manual skip would.

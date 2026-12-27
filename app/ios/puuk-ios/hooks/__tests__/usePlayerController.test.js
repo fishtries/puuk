@@ -1664,6 +1664,29 @@ describe('usePlayerController', () => {
     expect(defaultPlaybackCoordinator.play.mock.lastCall[2]).not.toHaveProperty('offlineOnly');
   });
 
+  test('deleting a single occurrence does not blacklist the other copy when going offline', async () => {
+    const songs = ['now', 'copy', 'later'].map(id => ({ id, duration: 3600 }));
+    authFetch.mockResolvedValue({ ok: true, json: async () => songs });
+    await act(async () => controller.startWave());
+    const original = queueKey(controller.upNextQueue[0]);
+    await act(async () => controller.queueControls.enqueue(songs[1], 'next'));
+    await act(async () => controller.queueControls.remove(original));
+    const manual = queueKey(controller.upNextQueue[0]);
+    selectLocalWaveTracks.mockImplementation(async (_, { future }) => ({
+      tracks: future, reserveIds: new Set(['copy', 'later']),
+    }));
+    getNetworkStateAsync.mockResolvedValue({ isConnected: false, type: 'NONE' });
+    await act(async () => getNetworkPolicy());
+    const preparation = selectLocalWaveTracks.mock.lastCall[1];
+    expect(preparation.removedIds).toEqual(new Set(['copy']));
+    expect(preparation.exclude ?? []).not.toContain('copy');
+    expect(queueKey(controller.upNextQueue[0])).toBe(manual);
+    await act(async () => controller.fetchNextTrack());
+    expect(selectLocalWaveTracks.mock.lastCall[1].exclude).not.toContain('copy');
+    expect(controller.currentTrack).toMatchObject({ id: 'copy', queueOrigin: 'manual' });
+    expect(queueIds()).toEqual(['later']);
+  });
+
   test('disconnect prepares a verified continuation before Next and keeps the current track playing', async () => {
     authFetch.mockResolvedValue({ ok: true, json: async () => [
       { id: 'heard' }, { id: 'remote', duration: 3600 }, { id: 'local' },
