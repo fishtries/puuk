@@ -17,6 +17,7 @@ from repositories.wave import (
     get_recent_artist_counts, recent_wave_exposure, wave_input_versions, wave_profile_metadata,
 )
 from config import QDRANT_CONNECTION, COLLECTION_NAME, WAVE_PERSONALIZATION_WEIGHT
+from services import wave_transition
 from user_profile import embedding_needs_refresh, get_or_compute_user_embedding
 
 qdrant_client = QdrantClient(**QDRANT_CONNECTION)
@@ -348,6 +349,7 @@ def get_smart_recommendations(
     personal_mix: bool = False,
     *,
     inputs: Optional[WaveInputs] = None,
+    continuation: bool = False,
 ) -> list:
     """
     Гибридные векторные рекомендации:
@@ -491,10 +493,17 @@ def get_smart_recommendations(
     else:
         scored_points.sort(key=lambda x: x.score, reverse=True)
 
+    compare_edges = continuation and wave_transition.FIELD in payload
     selected = select_diverse_recommendations(
-        scored_points, limit, resolver=resolver, band_score_eps=SELECT_BAND_SCORE_EPS, seed_artists=seed_artists,
+        scored_points, max(wave_transition.SHORTLIST, limit) if compare_edges else limit,
+        resolver=resolver, band_score_eps=SELECT_BAND_SCORE_EPS, seed_artists=seed_artists,
         rank_uncredited=personal_mix
     )
+    if compare_edges:
+        wave_transition.prefer_continuation(
+            payload, selected, seed_artists, resolver, score_margin=2 * SELECT_BAND_SCORE_EPS,
+        )
+        del selected[limit:]
 
     # 6. Мягкое ослабление исключений, строго по уровням:
     #    6a. сначала недавно проигранное (exclude_ids);

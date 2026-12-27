@@ -82,16 +82,16 @@ def mixed_queue(user_id, previous, restart, limit, hard, recent, queued, *, trac
     if previous is not None:
         excluded.add(str(previous.id))
 
-    def nearby(anchor, size):
+    def nearby(anchor, size, *, continuation=False):
         return reco.get_smart_recommendations(
             str(anchor.id), size, anchor, dislike_ids=excluded, exclude_ids=recent,
-            queued_ids=queued, user_id=user_id, personal_mix=True, inputs=inputs,
+            queued_ids=queued, user_id=user_id, personal_mix=True, inputs=inputs, continuation=continuation,
         )
 
     run = 4 if restart else _run_length(snapshot['events'])
     if inputs is None and limit > run and candidates:
         inputs = reco.WaveInputs(user_id, snapshot.get('revision'))
-    primary = nearby(first, limit)
+    primary = nearby(first, limit, continuation=first_source == 'current')
     groups = [(primary, first, first_source)]
     if limit > run and primary:
         second = _anchor(candidates, first, weights)

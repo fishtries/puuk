@@ -27,6 +27,7 @@ if str(BASE_DIR) not in sys.path:
     sys.path.insert(0, str(BASE_DIR))
 
 import db
+from services import wave_transition
 from config import QDRANT_CONNECTION, QDRANT_URL
 from repositories.tracks import get_existing_track_ids
 from services.embedding_queue_service import coerce_point_id, recording_filter, retrieve_existing_keys
@@ -856,13 +857,16 @@ def process_audio_file(
     local_path: Path,
     extractor,
     genre_classifier: Optional[AudioGenreClassifier],
+    wave_fields: Optional[dict] = None,
 ) -> Tuple[list[float], Optional[list[dict]], Optional[str], Optional[str]]:
     """Загружает аудио, получает исходный 400-мерный вектор и авто-жанры.
 
     Гарантирует 100% обратную совместимость векторного пространства:
     new_vector вычисляется напрямую из выхода исторического extractor(audio).
     """
-    audio = es.MonoLoader(filename=str(local_path), sampleRate=16000)()
+    audio = es.MonoLoader(filename=str(local_path), sampleRate=wave_transition.RATE)()
+    if wave_fields is not None:
+        wave_fields[wave_transition.FIELD] = wave_transition.measure(audio, audio)
 
     # 1. Исторический 400-d вектор (PartitionedCall)
     frame_predictions = extractor(audio)
@@ -916,6 +920,7 @@ def update_database_records(
     auto_genre_updated_at: Optional[str] = None,
     *,
     genre_only: bool = False,
+    wave_edges=None,
 ) -> bool:
     """Обновляет запись в SQLite и Qdrant.
 
@@ -984,6 +989,11 @@ def update_database_records(
         if queued and _UPDATE_ONLY:
             options["update_mode"] = qdrant_models.UpdateMode.UPDATE_ONLY
         payload["needs_embedding"] = False
+        # Never inherit the previous recording's transition data on replacement.
+        if wave_edges is None:
+            payload.pop(wave_transition.FIELD, None)
+        else:
+            payload[wave_transition.FIELD] = wave_edges
         payload.update(genre_fields)
         for key in keys_to_remove:
             payload.pop(key, None)
@@ -1596,13 +1606,15 @@ def main():
                     try:
                         # ML-анализ и предсказание жанров
                         logger.info(f"Файл скачан: {file_path}, начинаю ML-анализ...")
+                        wave_fields = {}
                         new_vector, auto_genres, auto_genre_model, auto_genre_updated_at = process_audio_file(
-                            local_path, extractor, genre_classifier
+                            local_path, extractor, genre_classifier, wave_fields
                         )
 
                         # Обновление Qdrant и SQLite
                         if not update_database_records(
-                            qdrant_client, point_id, new_vector, payload, auto_genres, auto_genre_model, auto_genre_updated_at
+                            qdrant_client, point_id, new_vector, payload, auto_genres, auto_genre_model, auto_genre_updated_at,
+                            wave_edges=wave_fields.get(wave_transition.FIELD),
                         ):
                             continue
                         logger.info(f"Вектор и метаданные для {file_path} успешно обновлены.")

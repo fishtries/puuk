@@ -79,7 +79,7 @@ def _group_queue(catalog, inputs, limit, hard, recent, queued, probes, preview, 
         try:
             neighbours = get_smart_recommendations(
                 tid, limit - 1, first, dislike_ids=hard | probes, exclude_ids=recent,
-                queued_ids=queued, user_id=user_id, personal_mix=True, inputs=inputs,
+                queued_ids=queued, user_id=user_id, personal_mix=True, inputs=inputs, continuation=True,
             )
             result.extend(catalog.defer_repeats(neighbours, probes))
         except (ApiException, OSError):
@@ -228,7 +228,7 @@ def get_wave_queue_endpoint(
             recommendations = get_smart_recommendations(
                 current_track_id=current_track_id, limit=limit, existing_track=existing,
                 dislike_ids=hard, exclude_ids=recent, queued_ids=queued, user_id=user_id,
-                personalization_weight=WAVE_PERSONALIZATION_WEIGHT, personal_mix=mix,
+                personalization_weight=WAVE_PERSONALIZATION_WEIGHT, personal_mix=mix, continuation=mix,
             )
             if explain:
                 trace = {str(p.id): dict(anchor_id=current_track_id, source='current', mix_position=i)
