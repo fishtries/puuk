@@ -1248,8 +1248,15 @@ describe('usePlayerController', () => {
     expect(queueIds()).toEqual(['c']);
   });
 
-  test('sync after a restart carries the dismissed opening but keeps the new one as the seed', async () => {
-    const batches = [[{ id: 'house' }], [{ id: 'vacations' }, { id: 'old', duration: 3600 }]];
+  const drainWave = () => act(async () => {
+    notifyOfflineIndex({ type: 'interactions-drained', session: mockSession });
+  });
+  const waveQueries = () => authFetch.mock.calls
+    .filter(([path]) => path.includes('/wave/queue'))
+    .map(([path]) => new URL(path, 'https://puuk.app').searchParams);
+
+  test('a restart keeps the announced continuation and sends dismissed openings on the next refill', async () => {
+    const batches = [[{ id: 'house' }], [{ id: 'vacations' }, { id: 'planned', duration: 3600 }]];
     authFetch.mockImplementation(async url => ({
       ok: true, json: async () => isWaveStart(url) ? batches.shift() : [{ id: 'indie', duration: 3600 }],
     }));
@@ -1257,10 +1264,14 @@ describe('usePlayerController', () => {
       await act(async () => controller.startWave());
       await act(async () => confirmWaveStart());
     }
-    await act(async () => notifyOfflineIndex({ type: 'interactions-drained', session: mockSession }));
-    const query = new URL(authFetch.mock.lastCall[0], 'https://puuk.app').searchParams;
-    expect(query.get('current_track_id')).toBe('vacations');
-    expect(query.getAll('probe_track_ids')).toEqual(['house']);
+    await drainWave();
+    expect(waveQueries()).toHaveLength(2);
+    expect(controller.currentTrack.id).toBe('vacations');
+    expect(queueIds()).toEqual(['planned']);
+    await act(async () => controller.fetchNextTrack({ finished: true }));
+    expect(controller.currentTrack.id).toBe('planned');
+    expect(waveQueries().at(-1).get('current_track_id')).toBe('planned');
+    expect(waveQueries().at(-1).getAll('probe_track_ids')).toEqual(['house']);
     expect(queueIds()).toEqual(['indie']);
   });
 
@@ -1276,23 +1287,25 @@ describe('usePlayerController', () => {
     }
   };
 
-  test('two early Next presses steer sync without replacing the selected song or launching another Wave', async () => {
-    const songs = ['house1', 'house2', 'vacations', 'indie', 'more'].map(id => ({ id, duration: 240 }));
-    let response = songs;
-    authFetch.mockImplementation(async () => ({ ok: true, json: async () => response }));
+  test('two early skips steer the refill without replacing the next songs', async () => {
+    const songs = ['house1', 'house2', 'vacations', 'indie', 'more'].map(id => ({ id, duration: 1200 }));
+    authFetch.mockImplementation(async url => ({
+      ok: true,
+      json: async () => isWaveStart(url) ? songs : [songs[0], songs[3], { id: 'new', duration: 1200 }],
+    }));
     await act(async () => controller.startWave());
     for (const n of [1, 2]) {
       await act(playBriefly);
       await act(async () => controller.fetchNextTrack());
-      response = songs.slice(n + 1);
-      await act(async () => notifyOfflineIndex({ type: 'interactions-drained', session: mockSession }));
-      const query = new URL(authFetch.mock.lastCall[0], 'https://puuk.app').searchParams;
-      expect(query.get('current_track_id')).toBe(songs[n].id);
-      expect(query.getAll('probe_track_ids')).toEqual(n === 1 ? [] : ['house1', 'house2']);
+      expect(controller.currentTrack.id).toBe(songs[n].id);
+      await drainWave();
+      expect(waveQueries()).toHaveLength(n);
     }
-    expect(authFetch.mock.calls.filter(([url]) => isWaveStart(url))).toHaveLength(1);
-    expect(controller.currentTrack.id).toBe('vacations');
-    expect(queueIds()).toEqual(['indie', 'more']);
+    const refill = waveQueries()[1];
+    expect(refill.get('current_track_id')).toBe('vacations');
+    expect(refill.getAll('probe_track_ids')).toEqual(['house1', 'house2']);
+    expect(refill.getAll('queued_track_ids')).toEqual(['indie', 'more']);
+    expect(queueIds()).toEqual(['indie', 'more', 'new']);
   });
 
   test('without prefetch, audible restarts and normal skips share a search but send different outcomes', async () => {
@@ -1429,7 +1442,8 @@ describe('usePlayerController', () => {
       authFetch.mockResolvedValue({ ok: true, json: async () => [{ id: 'fresh', duration: 3600 }] });
       await act(async () => jest.advanceTimersByTimeAsync(30001));
       expect(controller.currentTrack.id).toBe('b');
-      expect(queueIds()).toEqual(['fresh']);
+      expect(queueIds()).toEqual(['c', 'd', 'fresh']);
+      expect(waveQueries().at(-1).getAll('queued_track_ids')).toEqual(['c', 'd']);
       expect(defaultPlaybackCoordinator.play).toHaveBeenCalledTimes(2);
     });
 
@@ -1480,7 +1494,8 @@ describe('usePlayerController', () => {
       expect(query.get('current_track_id')).toBe('ready');
       expect(query.getAll('exclude_track_ids')).toContain('recent');
       expect(controller.currentTrack.id).toBe('ready');
-      expect(queueIds()).toEqual([state === 'ok' ? 'local-neighbour' : 'also-ready']);
+      expect(query.getAll('queued_track_ids')).toEqual(['also-ready']);
+      expect(queueIds()).toEqual(state === 'ok' ? ['also-ready', 'local-neighbour'] : ['also-ready']);
     });
 
     test.each(['play', 'switch'])('slow recommendations arrive after local playback (%s)', async action => {
@@ -1498,15 +1513,18 @@ describe('usePlayerController', () => {
       await act(async () => { reply(); });
       expect(defaultPlaybackCoordinator.play).toHaveBeenCalledTimes(plays);
       expect(controller.currentTrack.id).toBe(action === 'switch' ? 'manual' : 'ready');
-      expect(queueIds()).toEqual(action === 'switch' ? ['next'] : ['fresh']);
+      expect(queueIds()).toEqual(action === 'switch' ? ['next'] : ['also-ready', 'fresh']);
       expect(authFetch.mock.calls.filter(([url]) => url.includes('/wave/queue'))).toHaveLength(1);
       if (action === 'play') {
-        expect(controller.upNextQueue[0].wave_trace.action).toBe('after_reserve');
+        expect(controller.upNextQueue[1].wave_trace.action).toBe('after_reserve');
         await act(async () => controller.queueControls.cycleRepeatMode());
         await act(async () => controller.fetchNextTrack());
+        expect(controller.currentTrack.id).toBe('also-ready');
+        await act(async () => controller.fetchNextTrack());
+        expect(controller.currentTrack.id).toBe('fresh');
         await act(async () => controller.fetchNextTrack());
         expect(controller.currentTrack.id).toBe('ready');
-        expect(queueIds()).toEqual(['fresh']);
+        expect(queueIds()).toEqual(['also-ready', 'fresh']);
       }
     });
 
@@ -1549,27 +1567,67 @@ describe('usePlayerController', () => {
     expect(queueIds()).toEqual([8]);
   });
 
-  test('drain replaces only recommendations and never restarts the current audio', async () => {
-    let candidates = [{ id: 'old' }];
+  test('repeated drains preserve the planned order, manual edits and current audio', async () => {
+    const opening = ['now', 'first', 'removed', 'moved'].map(id => ({ id, duration: 3600 }));
     authFetch.mockImplementation(async (url) => ({
       ok: true,
-      json: async () => isWaveStart(url) ? [{ id: 'now' }, ...candidates] : candidates,
+      json: async () => isWaveStart(url) ? opening : [
+        { id: 'removed' }, { id: 'unavailable' }, { id: 'first' }, { id: 'manual' },
+        { id: 'fresh', wave_trace: { source: 'alternate', anchor_id: 'seed' } },
+      ],
     }));
     await act(async () => controller.startWave());
     expect(controller.currentTrack.wave_trace).toMatchObject({ action: 'start', start_position: 1 });
+    const [first, removed, moved] = controller.upNextQueue.map(queueKey);
+    await act(async () => controller.queueControls.move(moved, first));
+    await act(async () => controller.queueControls.remove(removed));
     await act(async () => controller.queueControls.enqueue({ id: 'manual', wave_trace: { action: 'start' } }));
-    expect(queueIds()).toEqual(['old', 'manual']);
+    expect(queueIds()).toEqual(['moved', 'first', 'manual']);
     await act(async () => controller.handleToggleDislike({ id: 'unavailable' }));
-    candidates = [{ id: 'unavailable' }, { id: 'fresh', wave_trace: { source: 'alternate', anchor_id: 'seed' } }];
     const plays = defaultPlaybackCoordinator.play.mock.calls.length;
     const token = selection();
-    await act(async () => notifyOfflineIndex({ type: 'interactions-drained', session: mockSession }));
-    expect(queueIds()).toEqual(['manual', 'fresh']);
-    expect(controller.upNextQueue[0].wave_trace).toBeUndefined();
-    expect(controller.upNextQueue[1].wave_trace).toEqual({ action: 'sync', source: 'alternate', anchor_id: 'seed' });
+    const keys = controller.upNextQueue.map(queueKey);
+    await drainWave();
+    await drainWave();
+    expect(waveQueries()).toHaveLength(1);
+    expect(controller.upNextQueue.map(queueKey)).toEqual(keys);
+    expect(controller.upNextQueue[2].wave_trace).toBeUndefined();
     expect(controller.currentTrack.id).toBe('now');
     expect(defaultPlaybackCoordinator.play).toHaveBeenCalledTimes(plays);
     expect(selection()).toBe(token);
+    await act(async () => controller.fetchNextTrack({ finished: true }));
+    expect(controller.currentTrack.id).toBe('moved');
+    expect(queueIds()).toEqual(['first', 'manual', 'fresh']);
+    expect(controller.upNextQueue[2].wave_trace).toEqual({
+      action: 'append', source: 'alternate', anchor_id: 'seed',
+    });
+  });
+
+  test('recovery appends to the reserve, keeping duplicate manual entries and excluding removals', async () => {
+    const tracks = ['now', 'local', 'removed'].map(id => ({ id, duration: 3600 }));
+    authFetch.mockResolvedValue({ ok: true, json: async () => tracks });
+    await act(async () => controller.startWave());
+    selectLocalWaveTracks.mockResolvedValue({ tracks: tracks.slice(1), reserveIds: new Set(['local', 'removed']) });
+    getNetworkStateAsync.mockResolvedValue({ isConnected: false, type: 'NONE' });
+    await act(async () => getNetworkPolicy());
+    await act(async () => controller.queueControls.remove(queueKey(controller.upNextQueue[1])));
+    await act(async () => controller.queueControls.enqueue({ id: 'local' }, 'next'));
+    await act(async () => controller.queueControls.enqueue({ id: 'last' }));
+    const keys = controller.upNextQueue.map(queueKey);
+    expect(new Set(keys).size).toBe(3);
+    authFetch.mockResolvedValue({ ok: true, json: async () => [
+      ...tracks, { id: 'fresh' }, { id: 'fresh' }, { id: 'last' },
+    ] });
+    getNetworkStateAsync.mockResolvedValue({ isConnected: true, type: 'WIFI' });
+    await act(async () => getNetworkPolicy());
+    expect(waveQueries()).toHaveLength(1);
+    await drainWave();
+    await drainWave();
+    expect(waveQueries()).toHaveLength(2);
+    expect(queueIds()).toEqual(['local', 'local', 'last', 'fresh']);
+    expect(controller.upNextQueue.slice(0, 3).map(queueKey)).toEqual(keys);
+    expect(controller.upNextQueue.at(-1).wave_trace.action).toBe('sync');
+    expect(defaultPlaybackCoordinator.play).toHaveBeenCalledTimes(1);
   });
 
   test('brain failure plays the verified reserve then a downloaded collection and reconnect refreshes at the boundary', async () => {
@@ -1662,6 +1720,58 @@ describe('usePlayerController', () => {
     expect(controller.currentTrack.id).toBe(fresh.id);
     expect(defaultPlaybackCoordinator.play).toHaveBeenCalledTimes(plays + 2);
   });
+
+  test.each(['continue', 'pause', 'switch', 'error', 'empty', 'offline'])(
+    'the last downloaded track finishes during a refill (%s)',
+    async (action) => {
+      const ready = { id: 'download' };
+      getNetworkStateAsync.mockResolvedValue({ isConnected: false, type: 'NONE' });
+      await act(async () => getNetworkPolicy());
+      selectLocalWaveTracks.mockResolvedValueOnce({ tracks: [ready], reserveIds: new Set([ready.id]) });
+      await act(async () => controller.startWave());
+      expect(controller.currentTrack.id).toBe(ready.id);
+      expect(queueIds()).toEqual([]);
+
+      let reply;
+      authFetch.mockImplementation(() => new Promise(resolve => {
+        reply = () => resolve({
+          ok: action !== 'error', status: action === 'error' ? 503 : 200,
+          json: async () => action === 'empty' ? [] : ['X', 'Y', 'Z', 'W'].map(id => ({ id, duration: 1200 })),
+        });
+      }));
+      getNetworkStateAsync.mockResolvedValue({ isConnected: true, type: 'WIFI' });
+      await act(async () => getNetworkPolicy());
+      await drainWave();
+      await drainWave();
+      expect(waveQueries()).toHaveLength(1);
+      let pending;
+      await act(async () => { pending = controller.fetchNextTrack({ finished: true }); });
+      expect(controller.currentTrack.id).toBe(ready.id);
+      if (action === 'pause') await act(async () => controller.togglePlayPause());
+      if (action === 'switch')
+        await act(async () => controller.playTrackList([{ id: 'album' }, { id: 'album2' }]));
+      if (action === 'offline') {
+        getNetworkStateAsync.mockResolvedValue({ isConnected: false, type: 'NONE' });
+        await act(async () => getNetworkPolicy());
+      }
+      await act(async () => { reply(); await pending; });
+      expect(waveQueries()).toHaveLength(1);
+      expect(controller.isLoading).toBe(false);
+      if (action === 'continue') {
+        expect(controller.currentTrack.id).toBe('X');
+        expect(queueIds()).toEqual(['Y', 'Z', 'W']);
+        expect(defaultPlaybackCoordinator.play).toHaveBeenCalledTimes(2);
+      } else if (action === 'switch') {
+        expect(controller.currentTrack.id).toBe('album');
+        expect(queueIds()).toEqual(['album2']);
+      } else {
+        expect(controller.currentTrack.id).toBe(ready.id);
+        expect(defaultPlaybackCoordinator.play).toHaveBeenCalledTimes(1);
+        expect(defaultPlaybackCoordinator.setIntent.mock.lastCall[1].type).toBe('pause');
+        expect(queueIds()).toEqual(action === 'pause' ? ['X', 'Y', 'Z', 'W'] : []);
+      }
+    },
+  );
 
   test('late initial wave response cannot replace a collection', async () => {
     let resolveWave;

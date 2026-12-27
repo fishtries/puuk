@@ -1236,6 +1236,21 @@ test('the last synced recommendations lead the offline queue before the neighbou
   expect(tracks.map(track => track.id)).toEqual(['b', 'c', 'a', 'library']);
 });
 
+test('a saved Wave keeps manual occurrences in order across an offline transition', async () => {
+  const session = await login('repeat', { ...owner, userId: 'local-repeat' });
+  const [current, a, b, extra] = ['playing', 'a', 'b', 'extra'].map(id => ({ id, artist: id }));
+  for (const song of [current, a, b, extra]) await publishTrack(session, song);
+  const future = [
+    a, { id: 'unavailable' }, { ...current, queueOrigin: 'manual' }, b, { ...a, queueOrigin: 'manual' },
+  ];
+  await saveWaveQueue(session, { current, history: [], future });
+  const saved = await readWaveQueue(session);
+  const { tracks } = await selectLocalWaveTracks(session, saved);
+  expect(tracks.map(track => track.id)).toEqual(['a', 'playing', 'b', 'a', 'extra']);
+  expect(tracks.filter(track => track.queueOrigin === 'manual').map(track => track.id))
+    .toEqual(['playing', 'a']);
+});
+
 test('Wave checks a bounded batch of files and fills holes from the remaining ranking', async () => {
   const session = await login('fast-start', { ...owner, userId: 'batch' });
   const songs = Array.from({ length: 40 }, (_, i) => ({ id: 'song-' + i }));

@@ -92,6 +92,7 @@ export async function readWaveQueue(session = getOfflineSession()) {
 // Recommendation provenance belongs to this occurrence, not to the catalog entry.
 function waveSnapshotTrack(track) {
   const dto = displayTrack(track);
+  if (dto && track.queueOrigin === 'manual') dto.queueOrigin = 'manual';
   if (dto && track.wave_trace) {
     const { action, source, anchor_id, anchor_title, mix_position, server_position, start_position } = track.wave_trace;
     dto.wave_trace = { action, source, anchor_id, anchor_title, mix_position, server_position, start_position };
@@ -288,11 +289,15 @@ export async function selectLocalWaveTracks(
   if (!isOfflineSessionCurrent(session)) return { tracks: [], reserveIds: new Set() };
   const positions = new Map((snapshot?.reserve ?? []).map((track, index) => [id(track), index]));
   const reserveIds = new Set([...retained, ...positions.keys()]);
-  const excluded = new Set([...exclude.map(id), ...probes, id(current), ...ratings.dislikes, ...(plan?.blocked || [])]);
+  const excluded = new Set([...exclude.map(id), ...probes, ...ratings.dislikes, ...(plan?.blocked || [])]);
   const playable = new Map(
     library.filter((track) => !excluded.has(id(track))).map((track) => [id(track), track]),
   );
-  const tracks = future.filter((track) => playable.delete(id(track)));
+  // Preserve every playable occurrence already in the queue. Remove IDs
+  // only when picking additional tracks, so manual repeats keep their place.
+  const tracks = future.filter((track) => playable.has(id(track)));
+  playable.delete(id(current));
+  for (const track of tracks) playable.delete(id(track));
   const lastPlayed = new Map(history.map((track, index) => [id(track), index]));
   const remaining = [...playable].map(([key, track]) => ({
     track,

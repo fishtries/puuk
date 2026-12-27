@@ -3,9 +3,8 @@ export const TRANSLATIONS = {
     waveActionStart: 'Requested when My Wave started.',
     waveActionAppend: 'Added when the queue was replenished.',
     waveActionSync:
-      'Added when the queue was rebuilt after syncing your listening activity.',
-    waveActionResume:
-      'Added when the queue was refreshed after offline playback.',
+      'Added to the end of the queue after syncing your listening activity.',
+    waveActionResume: 'Added to the end of the queue after offline playback.',
     waveActionAfterReserve:
       'Arrived in response to starting My Wave after an offline track had already started.',
     waveActionLocalStart: 'Selected on this device to start My Wave.',
@@ -683,9 +682,8 @@ export const TRANSLATIONS = {
     waveActionStart: 'Запрошен при запуске Волны.',
     waveActionAppend: 'Добавлен при пополнении очереди.',
     waveActionSync:
-      'Добавлен при пересборке очереди после синхронизации действий слушателя.',
-    waveActionResume:
-      'Добавлен при обновлении очереди после локального воспроизведения.',
+      'Добавлен в конец очереди после синхронизации прослушиваний.',
+    waveActionResume: 'Добавлен в конец очереди после прослушивания офлайн.',
     waveActionAfterReserve:
       'Пришёл в ответ на запуск Волны, когда уже заиграл скачанный трек.',
     waveActionLocalStart: 'Подобран на устройстве при запуске Волны.',

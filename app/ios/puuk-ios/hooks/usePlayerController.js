@@ -1305,7 +1305,14 @@ export default function usePlayerController({ setTracks }) {
     }).catch(() => {});
   }, [canRequestWave]);
 
-  const fetchQueue = useCallback((trackId, exclusions = {}, { replaceRecommendations = false, startingRequest, action = 'append' } = {}) => {
+  const pendingQueueResponse = useCallback(() => {
+    const request = queueRequestRef.current;
+    if (request?.epoch === queueEpochRef.current &&
+        request.selection === currentRequestIdRef.current && !request.controller.signal.aborted)
+      return request.promise;
+  }, []);
+
+  const fetchQueue = useCallback((trackId, exclusions = {}, { startingRequest, action = 'append' } = {}) => {
     const epoch = queueEpochRef.current;
     const selection = currentRequestIdRef.current;
     const session = getOfflineSession();
@@ -1313,11 +1320,9 @@ export default function usePlayerController({ setTracks }) {
     const isCurrent = () => mountedRef.current && epoch === queueEpochRef.current &&
       selection === currentRequestIdRef.current && (!session || isOfflineSessionCurrent(session));
     if (!isCurrent() || (durable && !canRequestWave())) return Promise.resolve([]);
-    const pending = queueRequestRef.current;
-    if (pending?.epoch === epoch && pending.selection === selection && !pending.controller.signal.aborted) {
-      return pending.promise;
-    }
-    if (pending !== startingRequest) pending?.controller.abort();
+    const pending = pendingQueueResponse();
+    if (pending) return pending;
+    if (queueRequestRef.current !== startingRequest) queueRequestRef.current?.controller.abort();
     const hardExclusions = [
       ...collectionTracksRef.current.map(getTrackId),
       ...removedQueueIdsRef.current,
@@ -1326,8 +1331,7 @@ export default function usePlayerController({ setTracks }) {
     const excludeIds = [...(exclusions.excludeIds || []), ...hardExclusions];
     const probes = durable ? waveSearch.dismissed.filter(id => id !== String(trackId)) : [];
     const excluded = new Set(
-      [trackId, ...probes, ...(durable && replaceRecommendations ? hardExclusions : excludeIds),
-        ...(exclusions.queuedIds || [])]
+      [trackId, ...probes, ...excludeIds, ...(exclusions.queuedIds || [])]
         .filter((id) => id !== null && id !== undefined)
         .map(String),
     );
@@ -1361,28 +1365,24 @@ export default function usePlayerController({ setTracks }) {
               (track) => track && !excluded.has(String(getTrackId(track))) && !dislikeIdsRef.current.has(String(getTrackId(track))),
             ),
         );
-        if (durable && replaceRecommendations && !normalizedQueue.length) {
-          if (awaitingRecommendationsRef.current)
-            deferWave();
+        if (!normalizedQueue.length) {
+          if (durable && awaitingRecommendationsRef.current) deferWave();
           return [];
         }
-        const previousRecommendations = recommendationsRef.current;
-        const existing = replaceRecommendations
-          ? queueRef.current.filter((track) => !previousRecommendations.has(queueKey(track)))
-          : queueRef.current;
+        // Only an explicit Wave start selects a new plan. Keep the live order
+        // and occurrence identities, including edits and duplicate manual adds.
+        const existing = queueRef.current;
         const next = mergeUniqueQueue(existing, normalizedQueue);
+        const previousRecommendations = recommendationsRef.current;
         recommendationsRef.current = new Set(next.filter(
-          (track) => normalizedQueue.includes(track) ||
-            (!replaceRecommendations && previousRecommendations.has(queueKey(track))),
+          (track, index) => index >= existing.length || previousRecommendations.has(queueKey(track)),
         ).map(queueKey));
         setUpNextQueue(next);
         if (startingRequest) cycleTracksRef.current = [currentTrackRef.current, ...queueRef.current];
-        if (durable && normalizedQueue.length) {
+        if (durable) {
           waveRetryAtRef.current = 0;
           awaitingRecommendationsRef.current = false;
           saveCurrentWave();
-        } else if (durable && awaitingRecommendationsRef.current) {
-          deferWave();
         }
         return normalizedQueue;
       } catch (error) {
@@ -1401,11 +1401,12 @@ export default function usePlayerController({ setTracks }) {
       }
     })();
     return request.promise;
-  }, [setUpNextQueue, setWaveMode, canRequestWave, saveCurrentWave, deferWave, waveSearch]);
+  }, [setUpNextQueue, setWaveMode, canRequestWave, saveCurrentWave, deferWave, waveSearch, pendingQueueResponse]);
 
   const refreshFutureWave = useCallback((action = 'resume') => {
     const trackId = getTrackId(currentTrackRef.current);
-    if (!isWaveSessionRef.current || trackId === null) {
+    if (!isWaveSessionRef.current || trackId === null ||
+        (!awaitingRecommendationsRef.current && queueRef.current.length)) {
       refreshWaveAfterAdvanceRef.current = false;
       return;
     }
@@ -1414,13 +1415,10 @@ export default function usePlayerController({ setTracks }) {
       return;
     }
     refreshWaveAfterAdvanceRef.current = false;
-    queueEpochRef.current += 1;
-    fetchQueue(trackId, {
+    void fetchQueue(trackId, {
       excludeIds: historyRef.current.map(getTrackId),
-      queuedIds: queueRef.current.filter((track) =>
-        !recommendationsRef.current.has(queueKey(track)),
-      ).map(getTrackId),
-    }, { replaceRecommendations: true, action });
+      queuedIds: queueRef.current.map(getTrackId),
+    }, { action });
   }, [fetchQueue]);
 
   // A reachable Wi-Fi interface can outlive a server outage. Refill while
@@ -1462,7 +1460,7 @@ export default function usePlayerController({ setTracks }) {
     setCurrentTrack(current);
     setUpNextQueue(future);
     setHistory(previous);
-    recommendationsRef.current = new Set(future.map(queueKey));
+    recommendationsRef.current = new Set(queueRef.current.filter(track => track.queueOrigin !== 'manual').map(queueKey));
     cycleTracksRef.current = [current, ...future];
     return current;
   }, [setCurrentTrack, setUpNextQueue, setHistory]);
@@ -1767,18 +1765,12 @@ export default function usePlayerController({ setTracks }) {
     }
   }, [requestGenreBatch, queueTransition, loadAndPlay, setCurrentTrack, setHistory, setUpNextQueue, setGenreContinuation, setGenreError]);
 
-  const manualTrackIds = useCallback(tracks => new Set(tracks
-    .filter(track => !recommendationsRef.current.has(queueKey(track)))
-    .map(track => String(getTrackId(track)))), []);
-
-  const commitLocalQueue = useCallback((session, tracks, reserveIds, manualIds) => {
+  const commitLocalQueue = useCallback((session, tracks, reserveIds) => {
     const queue = tracks.filter(track => !dislikeIdsRef.current.has(String(getTrackId(track))))
       .map(normalizeTrackDto).filter(Boolean);
     setUpNextQueue(queue);
     preparedQueueRef.current = { session, tracks: queueRef.current, reserveIds };
-    recommendationsRef.current = new Set(queueRef.current.filter(item =>
-      !manualIds.has(String(getTrackId(item))),
-    ).map(queueKey));
+    recommendationsRef.current = new Set(queueRef.current.filter(track => track.queueOrigin !== 'manual').map(queueKey));
   }, [setUpNextQueue]);
 
   // While the current audio continues, replace unreachable recommendations
@@ -1791,22 +1783,22 @@ export default function usePlayerController({ setTracks }) {
       if (!session || !current || !currentRequestIdRef.current || !durableWaveRef.current || isAdvancingRef.current ||
           preparedQueueRef.current?.tracks === future || !awaitingRecommendationsRef.current) return;
       const epoch = queueEpochRef.current;
-      const manualIds = manualTrackIds(future);
       const ready = await selectLocalWaveTracks(session, {
         current, future, history: historyRef.current, exclude: [...removedQueueIdsRef.current],
       }).catch(() => null);
       if (!ready?.tracks.length || !mountedRef.current || !isOfflineSessionCurrent(session) ||
           !awaitingRecommendationsRef.current || isAdvancingRef.current || epoch !== queueEpochRef.current ||
           current !== currentTrackRef.current || future !== queueRef.current) return;
-      if ([...manualIds].some(id => !ready.tracks.some(track => String(getTrackId(track)) === id))) return;
-      commitLocalQueue(session, ready.tracks, ready.reserveIds, manualIds);
+      const available = new Set(ready.tracks.map(track => String(getTrackId(track))));
+      if (future.some(track => track.queueOrigin === 'manual' && !available.has(String(getTrackId(track))))) return;
+      commitLocalQueue(session, ready.tracks, ready.reserveIds);
       saveCurrentWave();
     };
     if (retryAt && retryAt === waveRetryAtRef.current) void prepare();
     return subscribeNetworkPolicy(policy => {
       if (policy?.isConnected === false) void prepare();
     });
-  }, [retryAt, manualTrackIds, commitLocalQueue, saveCurrentWave]);
+  }, [retryAt, commitLocalQueue, saveCurrentWave]);
 
   const advanceLocalWave = useCallback(async ({
     session, transition, current, future = [], previous, exclude = [], restart = false, readyReserve, startingRequest,
@@ -1822,7 +1814,6 @@ export default function usePlayerController({ setTracks }) {
       probes: restart ? waveSearch.restartProbes(playbackEpisodeRef.current) : [],
       future, history: previous, exclude: restart ? exclude : [...exclude, ...removedQueueIdsRef.current],
     }));
-    const manualIds = manualTrackIds(future);
     for (const [index, track] of tracks.entries()) {
       if (!valid()) return false;
       const trackId = String(getTrackId(track));
@@ -1837,7 +1828,7 @@ export default function usePlayerController({ setTracks }) {
       awaitingRecommendationsRef.current = true;
       const mode = reserveIds.has(trackId) ? 'reserve' : 'library';
       setWaveMode(mode);
-      commitLocalQueue(session, tracks.slice(index + 1), reserveIds, manualIds);
+      commitLocalQueue(session, tracks.slice(index + 1), reserveIds);
       if (restart) cycleTracksRef.current = [next, ...queueRef.current];
       setHistory(!restart && current ? [...previous, current].slice(-MAX_HISTORY) : previous);
       saveCurrentWave(restart);
@@ -1848,7 +1839,7 @@ export default function usePlayerController({ setTracks }) {
       setWaveMode('empty');
     }
     return false;
-  }, [beginWaveSession, tryWaveTrack, saveCurrentWave, setCurrentTrack, manualTrackIds, commitLocalQueue, setHistory, setWaveMode]);
+  }, [beginWaveSession, tryWaveTrack, saveCurrentWave, setCurrentTrack, commitLocalQueue, setHistory, setWaveMode]);
 
   // play() can resolve before AVPlayer receives any audio. Guard both a
   // stalled ticket and initial buffering, but never switch a heard track.
@@ -1903,7 +1894,7 @@ export default function usePlayerController({ setTracks }) {
   const fetchNextTrack = useCallback(
     async ({ finished = false, forceLocal = false, retryGenre = false } = {}) => {
       const currentTrack = currentTrackRef.current;
-      const upNextQueue = queueRef.current;
+      let upNextQueue = queueRef.current;
       const history = historyRef.current;
       if (!mountedRef.current || !currentTrack || !currentRequestIdRef.current)
         return;
@@ -1926,6 +1917,17 @@ export default function usePlayerController({ setTracks }) {
 
       try {
         setIsLoading(true);
+        // The last download can finish just before its refill arrives. Join
+        // that bounded request without interrupting an available local track.
+        if (durableWaveRef.current && !forceLocal && !upNextQueue.length &&
+            awaitingRecommendationsRef.current && canRequestWave()) {
+          const pending = pendingQueueResponse();
+          if (pending) {
+            await pending;
+            if (!valid() || (finished && intentRef.current !== 'play')) return;
+            upNextQueue = queueRef.current;
+          }
+        }
         if (durableWaveRef.current && (forceLocal || !canRequestWave() || awaitingRecommendationsRef.current)) {
           if (canRequestWave()) refreshWaveAfterAdvanceRef.current ||= 'resume';
           if (await advanceLocal(forceLocal ? [currentTrack] : [])) return;
@@ -2150,7 +2152,7 @@ export default function usePlayerController({ setTracks }) {
         }
       }
     },
-    [player, loadAndPlay, queueTransition, fetchQueue, refreshFutureWave, setHistory, setCurrentTrack, setUpNextQueue, commitPreparedQueue, advanceLocalWave, canRequestWave, setWaveMode, deferWave, waveSearch],
+    [player, loadAndPlay, queueTransition, fetchQueue, pendingQueueResponse, refreshFutureWave, setHistory, setCurrentTrack, setUpNextQueue, commitPreparedQueue, advanceLocalWave, canRequestWave, setWaveMode, deferWave, waveSearch],
   );
 
   const fetchNextTrackRef = useRef(fetchNextTrack);
@@ -2642,6 +2644,10 @@ export default function usePlayerController({ setTracks }) {
       }
     } else if (type === 'interactions-drained') {
       reconnectPendingRef.current = false;
+      // Feedback affects the next refill. A drain can also signal that the
+      // connection is usable again after playing from the local reserve.
+      if (!awaitingRecommendationsRef.current &&
+          (queueRef.current.length || !autoplayAfterQueueRef.current || undoRef.current)) return;
       waveRetryAtRef.current = 0;
       refreshFutureWave('sync');
       return;
@@ -2855,9 +2861,10 @@ export default function usePlayerController({ setTracks }) {
             });
             if (started && valid()) {
               waveRetryAtRef.current = 0;
-              void fetchQueue(getTrackId(currentTrackRef.current), { excludeIds: played.map(getTrackId) }, {
-                replaceRecommendations: true, startingRequest: request, action: 'after_reserve',
-              });
+              void fetchQueue(getTrackId(currentTrackRef.current), {
+                excludeIds: played.map(getTrackId),
+                queuedIds: queueRef.current.map(getTrackId),
+              }, { startingRequest: request, action: 'after_reserve' });
               return;
             }
             if (!valid()) return;
