@@ -9,6 +9,7 @@ import {
   readCollectionHeader,
   withMediaKeyReader,
   readCollectionPlayableIds,
+  readPlayableIds,
   readDownloadStates,
   cancellableDownloadJobId,
   cleanupUnretainedMedia,
@@ -54,9 +55,9 @@ function reasonTrackIds(db, owner, kind, id) {
   ).map(row => row.track_id);
 }
 
-function reconcile(session, db, owner, ids) {
+function reconcile(session, db, owner, ids, files) {
   return batchBackgroundDownloads(() =>
-    withMediaKeyReader(read => reconcileTracks(session, db, owner, ids, read)),
+    withMediaKeyReader(read => reconcileTracks(session, db, owner, ids, read, files)),
   );
 }
 
@@ -84,11 +85,34 @@ function readReasons(db, owner, ids) {
   return new Map(rows.map(row => [row.track_id, row]));
 }
 
-async function reconcileTracks(session, db, owner, ids, readMediaKey) {
+async function reconcileTracks(session, db, owner, ids, readMediaKey, files) {
   // Most operations below resume as microtasks around synchronous SQLite/file reads.
   // Give queued touches a turn while restoring a large library.
   const excluded = await excludedDownloads(session);
   const all = Array.isArray(ids) ? ids : [...ids];
+  if (files) {
+    // The remote snapshots, local overlay and final repair pass can overlap.
+    // Only reuse verified paths for this one refresh, never across activations.
+    const check = all.filter(id => !excluded.has(id) &&
+      (!files.rows.has(id) || files.dirty.has(id)));
+    if (check.length) {
+      for (const id of check) {
+        files.watched.add(id);
+        files.rows.delete(id);
+        files.dirty.delete(id);
+      }
+      files.checking = new Set(check);
+      try {
+        // readPlayableIds clears the supplied batch. Keep previously checked
+        // collections and concurrent invalidations in the outer watcher.
+        const batch = { current: files.current, rows: new Map(), dirty: new Set() };
+        await readPlayableIds(session, check, batch);
+        for (const [id, row] of batch.rows) files.rows.set(id, row);
+      } finally {
+        files.checking = null;
+      }
+    }
+  }
   let reasons, revision, end = 0;
   let sliceStarted = Date.now();
   for (let i = 0; i < all.length; i++) {
@@ -106,6 +130,7 @@ async function reconcileTracks(session, db, owner, ids, readMediaKey) {
     }
     const reason = reasons.get(id);
     if (reason) {
+      if (files?.rows.has(id) && !files.dirty.has(id)) continue;
       if (!(await readMediaKey(session, id))) {
         await enqueueBackgroundDownload(
           session,
@@ -198,6 +223,7 @@ export function saveOfflineCollection(
     initializeSnapshot = false,
     requireSaved = false,
     guard = () => true,
+    files,
   } = {},
 ) {
   return serial(async () => {
@@ -284,7 +310,7 @@ export function saveOfflineCollection(
       collectionId: id,
       snapshotChanged,
     });
-    await reconcile(session, db, owner, affected);
+    await reconcile(session, db, owner, affected, files);
     return isOfflineSessionCurrent(session);
   });
 }
@@ -413,11 +439,15 @@ export async function collectionProgress(session, tracks) {
     tracks: states,
   };
 }
-export function reconcileRetention(session) {
+export function reconcileRetention(session, { files, trackId } = {}) {
   return serial(async () => {
     const db = await database(session);
     if (!db) return false;
     const owner = ownerKey(session.owner);
+    if (trackId != null) {
+      await reconcile(session, db, owner, [String(trackId)]);
+      return isOfflineSessionCurrent(session);
+    }
     await retryMediaCleanup(session);
     if (!isOfflineSessionCurrent(session)) return false;
     const ids = db
@@ -426,7 +456,12 @@ export function reconcileRetention(session) {
         owner,
       )
       .map((r) => r.track_id);
-    await reconcile(session, db, owner, ids);
+    // Removed tracks were handled by saveOfflineCollection. Every ID here
+    // still has a reason and only needs a readiness/repair check.
+    const remaining = files
+      ? ids.filter(id => !files.rows.has(id) || files.dirty.has(id))
+      : ids;
+    if (remaining.length) await reconcile(session, db, owner, remaining, files);
     return isOfflineSessionCurrent(session);
   });
 }

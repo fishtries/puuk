@@ -1,6 +1,7 @@
-import { probeReadyVersions } from './versionProbe';
+import { invalidateVersionProbe, probeReadyVersions } from './versionProbe';
 import { AppState } from 'react-native';
-import { subscribeNetworkPolicy } from '../../utils/networkPolicy';
+import { getCurrentNetworkPolicy, subscribeNetworkPolicy } from '../../utils/networkPolicy';
+import { watchPlayableFiles } from '../playableFiles';
 import {
   getOfflineSession,
   isOfflineSessionCurrent,
@@ -45,7 +46,7 @@ export function overlayFavorites(tracks, ratings) {
   return result;
 }
 
-async function applyFavoritesOverlay(session) {
+async function applyFavoritesOverlay(session, files) {
   const guard = captureFavoritesSnapshotGuard(session);
   let snapshot;
   try {
@@ -57,7 +58,7 @@ async function applyFavoritesOverlay(session) {
   const overlay = await getRatingOverlay(session);
   if (!isOfflineSessionCurrent(session)) return;
   const tracks = snapshot?.tracks || [];
-  await saveOfflineCollection(
+  const saved = await saveOfflineCollection(
     session,
     FAVORITES_COLLECTION,
     {
@@ -68,40 +69,98 @@ async function applyFavoritesOverlay(session) {
       snapshotTracks: tracks,
       expectedUpdatedAt: snapshot?.updatedAt ?? null,
       guard,
+      files,
     },
   );
+  if (saved) return tracks;
+}
+
+// Recheck externally removed files during very long sessions too. A regular
+// feedback receipt with identical ratings need not repair the whole library.
+const REPAIR_INTERVAL = 30 * 60 * 1000;
+
+// Version probes are bounded to three requests and can outlive this refresh.
+// Keep one watcher until the final queued capture, or invalidate it on stop.
+function watchRefresh(session, open) {
+  const watched = new Set();
+  const watcher = watchPlayableFiles(session, watched);
+  let readers = 1;
+  function close() {
+    watcher.close();
+    watched.clear();
+    open.delete(close);
+  }
+  open.add(close);
+  return {
+    ...watcher,
+    session,
+    watched,
+    retain() { readers++; },
+    release() {
+      readers--;
+      if (readers === 0) close();
+    },
+  };
 }
 
 let running;
 export function startCollectionSync() {
   if (running) return () => {};
   let stopped = false,
-    requested = 0,
+    requested = false,
     busy = false,
     needsNetwork = false;
+  let connected = getCurrentNetworkPolicy()?.isConnected !== false;
+  let lastRepair = -Infinity;
+  let files;
+  const watchers = new Set();
   const refresh = async (networkRefresh = false) => {
     needsNetwork ||= networkRefresh;
-    requested += 1;
+    requested = true;
     if (busy) return;
     busy = true;
     try {
       while (!stopped && requested) {
-        requested = 0;
-        const fetchRemote = needsNetwork;
+        files?.release();
+        files = null;
+        requested = false;
+        const fetchRemote = needsNetwork && connected;
         needsNetwork = false;
         const session = getOfflineSession();
         if (!session) continue;
+        lastRepair = -Infinity;
+        files = watchRefresh(session, watchers);
+        let sharedFavorites = false;
+        let favoritesReady = false;
         if (fetchRemote) {
-          await waitForOutboxDrain(session);
+          // Let the outbox receive the same activation/reconnect event even
+          // when this listener happens to run first.
+          await Promise.resolve();
+          const snapshot = await waitForOutboxDrain(session);
           if (stopped || !isOfflineSessionCurrent(session)) continue;
+          sharedFavorites = Boolean(snapshot?.isCurrent());
+          if (sharedFavorites) {
+            // Apply the authoritative base before slow playlist requests. A
+            // later rating commit will request a fresh overlay below.
+            if (connected) needsNetwork = false;
+            requested = needsNetwork;
+            // A failed overlay must not starve the remaining saved playlists.
+            const tracks = await applyFavoritesOverlay(session, files).catch(() => null);
+            if (stopped || !isOfflineSessionCurrent(session)) continue;
+            favoritesReady = Boolean(tracks);
+            if (tracks && connected) {
+              const source = snapshot.isCurrent() ? snapshot.favorites : tracks;
+              probeReadyVersions(session, source, files);
+            }
+          }
           const keys = [
-            FAVORITES_COLLECTION,
+            ...(sharedFavorites ? [] : [FAVORITES_COLLECTION]),
             ...(await listSavedCollections(session)).filter(
               (key) => key.kind === 'album' || key.kind === 'playlist',
             ),
           ];
           for (const key of keys) {
-            if (stopped || !isOfflineSessionCurrent(session)) break;
+            if (stopped || !connected || !isOfflineSessionCurrent(session)) break;
             try {
               const before = await readCollectionHeader(session, key);
               const guard =
@@ -147,23 +206,49 @@ export function startCollectionSync() {
                   replaceSnapshot: true,
                   requireSaved: key !== FAVORITES_COLLECTION,
                   guard,
+                  files,
                 },
               );
               if (saved && !stopped && isOfflineSessionCurrent(session))
-                probeReadyVersions(session, tracks);
+                probeReadyVersions(session, tracks, files);
             } catch {
               /* A damaged snapshot or failed request only affects this collection. */
             }
           }
         }
-        await applyFavoritesOverlay(session);
-        if (isOfflineSessionCurrent(session)) await reconcileRetention(session);
+        if (stopped || !isOfflineSessionCurrent(session)) continue;
+        // This read includes all rating and overlay events delivered during
+        // the drain, including commits made while playlists were in flight.
+        if (!sharedFavorites || requested) {
+          requested = needsNetwork;
+          favoritesReady = Boolean(await applyFavoritesOverlay(session, files).catch(() => null));
+        }
+        if (stopped || !isOfflineSessionCurrent(session)) continue;
+        const repaired = await reconcileRetention(session, { files });
+        if (repaired && favoritesReady && isOfflineSessionCurrent(session)) lastRepair = Date.now();
       }
     } finally {
+      files?.release();
+      files = null;
       busy = false;
+      // An exception can exit the loop with another activation already queued.
+      if (!stopped && requested) void refresh().catch(() => {});
     }
   };
   const unsub = subscribeOfflineIndex((event) => {
+    if (event.type === 'closed') for (const close of watchers) close();
+    if (event.type === 'opened') lastRepair = -Infinity;
+    if (['missing', 'published', 'version'].includes(event.type)) {
+      const id = event.mediaKey?.trackId ?? event.trackId;
+      if (id != null && isOfflineSessionCurrent(event.session)) {
+        invalidateVersionProbe(event.session, id);
+        if (event.type === 'missing' && event.mediaKey && !files?.checking?.has(String(id)))
+          void reconcileRetention(event.session, { trackId: id }).catch(() => {});
+      }
+    }
+    const elapsed = Date.now() - lastRepair;
+    if (!busy && event.type === 'ratings-refreshed' && event.unchangedPlayback &&
+        elapsed >= 0 && elapsed < REPAIR_INTERVAL) return;
     if (
       ['opened', 'rating', 'rating-overlay', 'ratings-refreshed'].includes(
         event.type,
@@ -174,14 +259,19 @@ export function startCollectionSync() {
   const downloadStatus = subscribeBackgroundDownloadStatus(() => {
     void refresh().catch(() => {});
   });
-  const network = subscribeNetworkPolicy(() => {
-    void refresh(true).catch(() => {});
+  const network = subscribeNetworkPolicy((policy) => {
+    const reconnect = !connected && policy?.isConnected !== false;
+    connected = policy?.isConnected !== false;
+    // A new transport is not a new catalog. Repair local files on a switch,
+    // but only refetch saved collections and probe versions on reconnect.
+    if (connected) void refresh(reconnect).catch(() => {});
   });
   const app = AppState.addEventListener('change', (state) => {
     if (state === 'active') void refresh(true).catch(() => {});
   });
   running = () => {
     stopped = true;
+    for (const close of watchers) close();
     unsub();
     network();
     downloadStatus();

@@ -13,7 +13,7 @@ import {
   cancelBackgroundDownload,
 } from '../../downloads/runtime';
 import { overlayFavorites } from '../runtime';
-import { cleanupUnretainedMedia, displayTrack, readMediaKey } from '../..';
+import { cleanupUnretainedMedia, displayTrack, readPlayableIds, readMediaKey } from '../..';
 import { notePlayableChange } from '../../playableFiles';
 import { notifyOfflineIndex, ownerKey } from '../../session';
 
@@ -46,6 +46,9 @@ jest.mock('../..', () => ({
   cleanupUnretainedMedia: jest.fn(async () => true),
   retryMediaCleanup: jest.fn(async () => {}),
   readCollectionPlayableIds: async (_session, ids) => new Set(ids.filter(id => mockReady.has(id))),
+  readPlayableIds: jest.fn(async (_session, ids, files) => {
+    for (const id of ids) if (mockReady.has(id)) files.rows.set(id, { track_id: id });
+  }),
   withMediaKeyReader: work => work(jest.requireMock('../..').readMediaKey),
   readMediaKey: jest.fn(async (_session, id) =>
     mockReady.has(String(id)) ? { trackId: id } : null),
@@ -254,6 +257,39 @@ test('equal snapshots advance the revision and still recover a lost file', async
   });
   expect(enqueueBackgroundDownload).toHaveBeenCalledTimes(1);
   expect(enqueueBackgroundDownload).toHaveBeenCalledWith(session, two, 'playlist:a');
+});
+
+test('one refresh shares verified paths, still repairs changed files and cleans released tracks', async () => {
+  mockReady = new Set(['1', '2']);
+  const files = { rows: new Map(), watched: new Set(), dirty: new Set() };
+  await saveOfflineCollection(session, a, { tracks: [one, two] }, { files });
+  await saveOfflineCollection(session, b, { tracks: [two] }, { files });
+  await reconcileRetention(session, { files });
+  expect(readPlayableIds.mock.calls).toEqual([[session, ['1', '2'], expect.anything()]]);
+  expect(readMediaKey).not.toHaveBeenCalled();
+  mockReady.delete('2');
+  files.dirty.add('2');
+  await reconcileRetention(session, { files });
+  expect(readPlayableIds).toHaveBeenLastCalledWith(session, ['2'], expect.anything());
+  expect(enqueueBackgroundDownload).toHaveBeenCalledWith(session, two, 'album:b');
+  await saveOfflineCollection(session, a, { tracks: [] }, { files });
+  expect(cleanupUnretainedMedia).toHaveBeenCalledWith(session, '1');
+  expect(cleanupUnretainedMedia).not.toHaveBeenCalledWith(session, '2');
+});
+
+test('a replacement arriving during a batch makes the current media row authoritative', async () => {
+  const files = { rows: new Map(), watched: new Set(), dirty: new Set() };
+  readPlayableIds.mockImplementationOnce(async (_, ids, batch) => {
+    files.dirty.add('1');
+    for (const id of ids) batch.rows.set(id, { track_id: id });
+  });
+  await saveOfflineCollection(session, a, { tracks: [one, two] }, { files });
+  expect(readMediaKey.mock.calls).toEqual([[session, '1']]);
+  expect(enqueueBackgroundDownload).toHaveBeenCalledTimes(1);
+  expect(enqueueBackgroundDownload).toHaveBeenCalledWith(session, one, 'playlist:a');
+  enqueueBackgroundDownload.mockClear();
+  await reconcileRetention(session, { trackId: '2' });
+  expect(enqueueBackgroundDownload.mock.calls).toEqual([[session, two, 'playlist:a']]);
 });
 
 test('a local overlay validates the separate snapshot and can change only reasons', async () => {

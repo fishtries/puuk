@@ -256,28 +256,32 @@ test('an owner switch cancels the old request, keeps its overlay private and hon
 });
 
 jest.mock('../../collections', () => ({
-  listSavedCollections: async () => [],
+  listSavedCollections: jest.fn().mockResolvedValue([]),
   saveOfflineCollection: jest.fn().mockResolvedValue(true),
-  reconcileRetention: async () => {},
+  reconcileRetention: jest.fn().mockResolvedValue(true),
 }));
 jest.mock('../../downloads/runtime', () => ({
   subscribeBackgroundDownloadStatus: () => () => {},
 }));
-jest.mock('../../collections/versionProbe', () => ({ probeReadyVersions: jest.fn() }));
+jest.mock('../../collections/versionProbe', () => ({
+  invalidateVersionProbe: jest.fn(), probeReadyVersions: jest.fn(),
+}));
 
-test('integrated reconnect holds Favorites GET until the PUT completes', async () => {
+test('integrated reconnect shares the fresh Favorites GET after the PUT completes', async () => {
   const { startCollectionSync } = require('../../collections/runtime');
   const { saveOfflineCollection } = require('../../collections');
   const { probeReadyVersions } = require('../../collections/versionProbe');
   require('../..').getOfflineSession = () => mockActive;
   require('../..').isOfflineSessionCurrent = session => session === mockActive;
-  require('../..').readCollection = async () => null;
+  let saved;
+  require('../..').readCollection = async () => saved;
   require('../..').readCollectionHeader = async () => null;
   require('../..').subscribeOfflineIndex = listener => {
     mockSessionListeners.add(listener);
     return () => mockSessionListeners.delete(listener);
   };
   const track = { id: 'one', title: 'One' };
+  const remote = { ...track, content_version: 'b'.repeat(64) };
   await setLocalRating(ownerA, track, 'like');
   stop = startOutboxSync();
   const stopCollections = startCollectionSync();
@@ -289,6 +293,13 @@ test('integrated reconnect holds Favorites GET until the PUT completes', async (
     });
     authFetch.mockImplementation(async () => snapshot([], beforeTag));
     await flush();
+    expect(authFetch).not.toHaveBeenCalled();
+    // Simulate an existing conditional response from a previous online read.
+    await require('../../../shared/api/conditionalJson').fetchFavorites(ownerA.owner, {});
+    saveCollection.mockImplementation(async (_session, _key, data) => {
+      saved = { ...data, tracks: data.tracks.map(require('../..').displayTrack), updatedAt: 100 };
+      return true;
+    });
     authFetch.mockClear();
     saveOfflineCollection.mockClear();
     probeReadyVersions.mockClear();
@@ -301,7 +312,7 @@ test('integrated reconnect holds Favorites GET until the PUT completes', async (
       if (url.endsWith('/dislikes')) return response(['other']);
       if (headers?.['If-None-Match'] === afterTag)
         return { status: 304, ok: false, headers: { get: () => afterTag } };
-      return snapshot([track], afterTag);
+      return snapshot([remote], afterTag);
     });
     reconnect();
     await flush();
@@ -310,14 +321,147 @@ test('integrated reconnect holds Favorites GET until the PUT completes', async (
     await flush();
     expect(before.filter(([url, method]) => url.endsWith('/favorites') && method === 'GET')).toEqual([]);
     const favorites = authFetch.mock.calls.filter(([url]) => url.endsWith('/favorites'));
-    expect(favorites.map(([, options]) => options.headers['If-None-Match'])).toEqual([beforeTag, afterTag]);
+    expect(favorites.map(([, options]) => options.headers['If-None-Match'])).toEqual([beforeTag]);
     expect(await getRatingOverlay(ownerA)).toEqual([]);
     expect(await getLocalDislikeIds(ownerA)).toEqual(new Set(['other']));
     expect(saveOfflineCollection).toHaveBeenCalledWith(
       ownerA, expect.anything(), expect.objectContaining({ tracks: [track] }),
+      expect.objectContaining({ snapshotTracks: [track], expectedUpdatedAt: 100 }),
+    );
+    expect(saveOfflineCollection).toHaveBeenCalledTimes(1);
+    expect(probeReadyVersions).toHaveBeenCalledWith(ownerA, [remote], expect.objectContaining({ session: ownerA }));
+  } finally {
+    stopCollections();
+  }
+});
+
+test('a failed outbox refresh does not prevent the independent collection request', async () => {
+  const { startCollectionSync } = require('../../collections/runtime');
+  const index = require('../..');
+  index.getOfflineSession = () => mockActive;
+  index.isOfflineSessionCurrent = session => session === mockActive;
+  index.readCollection = async () => null;
+  index.readCollectionHeader = async () => null;
+  index.subscribeOfflineIndex = require('../../session').subscribeOfflineIndex;
+  const track = { id: 'one', title: 'Fallback' };
+  authFetch.mockImplementation(async url => {
+    if (url.endsWith('/dislikes')) return { ok: false, status: 503 };
+    return response([track]);
+  });
+  const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+  const stopCollections = startCollectionSync();
+  stop = startOutboxSync();
+  try {
+    await flush();
+    reconnect();
+    await flush();
+    expect(authFetch.mock.calls.filter(([url]) => url.endsWith('/favorites'))).toHaveLength(2);
+    expect(require('../../collections').saveOfflineCollection).toHaveBeenCalledWith(
+      ownerA, expect.anything(), expect.objectContaining({ tracks: [track] }),
       expect.objectContaining({ snapshotTracks: [track], replaceSnapshot: true }),
     );
-    expect(probeReadyVersions).toHaveBeenCalledWith(ownerA, [track]);
+  } finally {
+    stopCollections();
+    warn.mockRestore();
+  }
+});
+
+test('a failed shared overlay still refreshes playlists and leaves local repair due', async () => {
+  const { startCollectionSync } = require('../../collections/runtime');
+  const { reconcileRetention, saveOfflineCollection, listSavedCollections } = require('../../collections');
+  const { notifyOfflineIndex, subscribeOfflineIndex } = require('../../session');
+  const index = require('../..');
+  index.getOfflineSession = () => mockActive;
+  index.isOfflineSessionCurrent = session => session === mockActive;
+  index.readCollection = async () => ({ tracks: [{ id: 'one' }], updatedAt: 1 });
+  index.readCollectionHeader = async () => null;
+  index.subscribeOfflineIndex = subscribeOfflineIndex;
+  const playlist = { kind: 'playlist', collectionId: 'other' };
+  authFetch.mockImplementation(async url =>
+    response(url.endsWith('/playlists/other') ? { tracks: [{ id: 'two' }] } : []));
+  stop = startOutboxSync();
+  const stopCollections = startCollectionSync();
+  try {
+    await flush();
+    listSavedCollections.mockResolvedValueOnce([playlist]);
+    saveOfflineCollection.mockClear().mockRejectedValueOnce(new Error('overlay failed'));
+    reconnect();
+    await flush();
+    expect(saveOfflineCollection).toHaveBeenCalledWith(ownerA, playlist,
+      expect.objectContaining({ tracks: [{ id: 'two' }] }), expect.anything());
+    reconcileRetention.mockClear();
+    notifyOfflineIndex({ session: ownerA, type: 'ratings-refreshed', unchangedPlayback: true });
+    await flush();
+    expect(reconcileRetention).toHaveBeenCalledTimes(1);
+  } finally {
+    stopCollections();
+  }
+});
+
+test('a queued session opening survives failure in the previous repair', async () => {
+  const { startCollectionSync } = require('../../collections/runtime');
+  const { reconcileRetention } = require('../../collections');
+  const index = require('../..');
+  index.getOfflineSession = () => mockActive;
+  index.isOfflineSessionCurrent = session => session === mockActive;
+  index.readCollection = async () => ({ tracks: [], updatedAt: 1 });
+  index.subscribeOfflineIndex = require('../../session').subscribeOfflineIndex;
+  let rejectRepair;
+  reconcileRetention.mockImplementationOnce(() => new Promise((_, reject) => { rejectRepair = reject; }));
+  const stopCollections = startCollectionSync();
+  try {
+    await flush();
+    activate(ownerB);
+    rejectRepair(new Error('previous database closed'));
+    await flush();
+    expect(reconcileRetention.mock.calls.map(([session]) => session)).toEqual([ownerA, ownerB]);
+  } finally {
+    stopCollections();
+  }
+});
+
+test('unchanged playback defers repair, while missing files, ratings, network switches and long sessions still repair', async () => {
+  const { startCollectionSync } = require('../../collections/runtime');
+  const { reconcileRetention, saveOfflineCollection } = require('../../collections');
+  const { probeReadyVersions, invalidateVersionProbe } = require('../../collections/versionProbe');
+  const { notifyOfflineIndex, subscribeOfflineIndex } = require('../../session');
+  const index = require('../..');
+  index.getOfflineSession = () => mockActive;
+  index.isOfflineSessionCurrent = session => session === mockActive;
+  index.readCollection = async () => ({ tracks: [{ id: 'one' }], updatedAt: 1 });
+  index.readCollectionHeader = async () => null;
+  index.subscribeOfflineIndex = subscribeOfflineIndex;
+  authFetch.mockResolvedValue(response([]));
+  const emit = async event => {
+    notifyOfflineIndex({ session: ownerA, ...event });
+    await flush();
+  };
+  const same = { type: 'ratings-refreshed', unchangedPlayback: true };
+  const stopCollections = startCollectionSync();
+  stop = startOutboxSync();
+  try {
+    await flush();
+    reconnect();
+    await flush();
+    expect(probeReadyVersions).toHaveBeenCalledTimes(1);
+    for (const fn of [authFetch, probeReadyVersions, saveOfflineCollection, reconcileRetention])
+      fn.mockClear();
+    await emit(same);
+    expect(reconcileRetention).not.toHaveBeenCalled();
+    expect(saveOfflineCollection).not.toHaveBeenCalled();
+    jest.setSystemTime(Date.now() + 30 * 60_000);
+    await emit(same);
+    expect(reconcileRetention).toHaveBeenCalledTimes(1);
+    await emit({ type: 'missing', mediaKey: { trackId: 'one' } });
+    expect(invalidateVersionProbe).toHaveBeenCalledWith(ownerA, 'one');
+    expect(reconcileRetention).toHaveBeenLastCalledWith(ownerA, { trackId: 'one' });
+    await emit({ type: 'rating' });
+    expect(reconcileRetention).toHaveBeenCalledTimes(3);
+    mockNetworkListeners.forEach(listener => listener({ isConnected: true, type: 'cellular' }));
+    await flush();
+    expect(reconcileRetention).toHaveBeenCalledTimes(4);
+    expect(probeReadyVersions).not.toHaveBeenCalled();
+    expect(authFetch).not.toHaveBeenCalled();
   } finally {
     stopCollections();
   }

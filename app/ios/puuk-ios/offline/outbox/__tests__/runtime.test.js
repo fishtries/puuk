@@ -5,6 +5,7 @@ import {
   getLocalDislikeIds,
   getRatingOverlay,
   projectFavoriteTracks,
+  recordOutcome,
   setLocalRating,
   startOutboxSync,
 } from '../runtime';
@@ -106,6 +107,7 @@ beforeAll(() => {
   mockDb.exec(
     'CREATE TABLE activation (singleton INTEGER PRIMARY KEY, owner TEXT, activation_id TEXT)',
   );
+  mockDb.exec('CREATE TABLE collection (owner TEXT, kind TEXT, id TEXT, tracks TEXT, PRIMARY KEY(owner, kind, id))');
 });
 
 beforeEach(() => {
@@ -122,12 +124,62 @@ afterEach(() => {
   stop?.();
   stop = null;
   mockDb.exec(
-    'DELETE FROM outbox_entry; DELETE FROM outbox_rating; DELETE FROM outbox_rating_projection; DELETE FROM outbox_rating_snapshot',
+    'DELETE FROM outbox_entry; DELETE FROM outbox_rating; DELETE FROM outbox_rating_projection; DELETE FROM outbox_rating_snapshot; DELETE FROM collection',
   );
   jest.useRealTimers();
 });
 
 afterAll(() => mockDb.close());
+
+test('unchanged playback still checks both ratings and publishes ordered events without duplicate writes', async () => {
+  let tracks = [{ id: 'one', title: 'A' }];
+  let dislikes = [];
+  saveCollection.mockImplementation(async ({ owner }, { kind, collectionId }, data) => {
+    mockDb.prepare('INSERT OR REPLACE INTO collection VALUES (?,?,?,?)').run(
+      JSON.stringify([owner.origin, owner.userId]), kind, collectionId, JSON.stringify(data.tracks),
+    );
+    return true;
+  });
+  authFetch.mockImplementation(async (url, { method, body }) =>
+    method === 'PUT'
+      ? response({ ...body, status: 'ok' })
+      : response(url.endsWith('/favorites') ? tracks : dislikes),
+  );
+  const play = async id => {
+    mockChanges.length = 0;
+    authFetch.mockClear();
+    await recordOutcome(ownerA, {
+      trackId: 'one', playbackId: id, context: 'manual', outcome: 'finish',
+      occurredAt: new Date().toISOString(), listenDurationMs: 2000, trackDurationMs: 2000,
+    });
+    await flush();
+    expect(authFetch.mock.calls.map(([url]) => url.replace(ownerA.owner.origin, ''))).toEqual([
+      '/api/wave/feedback', '/api/favorites', '/api/dislikes',
+    ]);
+    expect(mockChanges.map(event => event.type)).toEqual([
+      'outbox-settled', 'ratings-refreshed', 'interactions-drained',
+    ]);
+    expect(mockChanges[1].unchangedPlayback).toBe(mockChanges[2].unchangedPlayback);
+    return mockChanges[1].unchangedPlayback;
+  };
+  stop = startOutboxSync();
+  reconnect();
+  await flush();
+  expect(saveCollection).toHaveBeenCalledTimes(1);
+  const guard = captureFavoritesSnapshotGuard(ownerA);
+  expect(await play('same')).toBe(true);
+  expect(guard()).toBe(false);
+  expect(saveCollection).toHaveBeenCalledTimes(1);
+  tracks = [{ id: 'one', title: 'New title' }];
+  expect(await play('new-metadata')).toBe(false);
+  dislikes = ['other'];
+  expect(await play('dislike-on-another-device')).toBe(false);
+  expect(await getLocalDislikeIds(ownerA)).toEqual(new Set(['other']));
+  tracks = [];
+  expect(await play('removed-elsewhere')).toBe(false);
+  expect(await play('same-again')).toBe(true);
+  expect(saveCollection).toHaveBeenCalledTimes(4);
+});
 
 test('a single-track rating check returns only its active overlay', async () => {
   await setLocalRating(ownerA, { id: 'one' }, 'like');

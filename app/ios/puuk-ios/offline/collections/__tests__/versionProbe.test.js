@@ -1,4 +1,4 @@
-import { probeReadyVersions } from '../versionProbe';
+import { invalidateVersionProbe, probeReadyVersions } from '../versionProbe';
 import { authFetch } from '../../../shared/api/api';
 import {
   confirmDesiredVersion,
@@ -61,7 +61,49 @@ test('deduplicates ready files, validates new version and requests requeue', asy
     expected,
     version,
   );
-  expect(reconcileRetention).toHaveBeenCalledWith(session);
+  expect(reconcileRetention).toHaveBeenCalledWith(session, { trackId: 'a/b' });
+});
+
+test('only a validated unchanged revision can skip another request for two minutes', async () => {
+  const now = jest.spyOn(Date, 'now').mockReturnValue(1000);
+  const track = { id: 'stable' };
+  const check = async () => {
+    probeReadyVersions(session, [track]);
+    await tick();
+  };
+  authFetch.mockResolvedValue({
+    ok: true,
+    json: async () => ({ content_version: expected.version }),
+  });
+  try {
+    await check();
+    now.mockReturnValue(120999);
+    await check();
+    expect(authFetch).toHaveBeenCalledTimes(1);
+    expect(reader.capture).toHaveBeenCalledTimes(2);
+    now.mockReturnValue(121000);
+    await check();
+    expect(authFetch).toHaveBeenCalledTimes(2);
+    reader.capture.mockImplementation((owner, id) => ({
+      ...ready(owner, id),
+      expected: { ...expected, revision: 9 },
+    }));
+    await check();
+    expect(authFetch).toHaveBeenCalledTimes(3);
+    invalidateVersionProbe(session, track.id);
+    await check();
+    expect(authFetch).toHaveBeenCalledTimes(4);
+    reader.capture.mockResolvedValueOnce(null);
+    await check();
+    await check();
+    expect(authFetch).toHaveBeenCalledTimes(5);
+    probeReadyVersions(session, [{ ...track, content_version: version }]);
+    await tick();
+    expect(authFetch).toHaveBeenCalledTimes(6);
+    expect(reconcileRetention).not.toHaveBeenCalled();
+  } finally {
+    now.mockRestore();
+  }
 });
 
 test('only a captured, still current version can trigger a download', async () => {
@@ -142,6 +184,104 @@ test('late replies cannot invalidate a new login or suppress its check', async (
     expected,
     version,
   );
+});
+
+test('a replaced file cannot be invalidated by an old reply and a new request gets a fresh capture', async () => {
+  let release;
+  authFetch.mockImplementationOnce(
+    () =>
+      new Promise((resolve) => {
+        release = resolve;
+      }),
+  );
+  const track = { id: 'replaced' };
+  probeReadyVersions(session, [track]);
+  await tick();
+  invalidateVersionProbe(session, track.id);
+  probeReadyVersions(session, [track]);
+  release(blocked);
+  await tick();
+  expect(markMissing).not.toHaveBeenCalled();
+  expect(reader.capture).toHaveBeenCalledTimes(2);
+  expect(authFetch).toHaveBeenCalledTimes(2);
+  expect(confirmDesiredVersion).toHaveBeenCalledTimes(1);
+});
+
+test('a hint arriving during an old GET is rechecked once and cannot directly change a version', async () => {
+  let release;
+  const stable = {
+    ok: true,
+    json: async () => ({ content_version: expected.version }),
+  };
+  authFetch
+    .mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          release = resolve;
+        }),
+    )
+    .mockResolvedValue(stable);
+  const id = 'new-hint';
+  const hint = { id, content_version: version };
+  probeReadyVersions(session, [{ id }]);
+  await tick();
+  for (let i = 0; i < 10; i++) probeReadyVersions(session, [hint]);
+  expect(authFetch).toHaveBeenCalledTimes(1);
+  expect(confirmDesiredVersion).not.toHaveBeenCalled();
+  release(stable);
+  await tick();
+  expect(authFetch).toHaveBeenCalledTimes(2);
+  expect(reader.capture).toHaveBeenCalledTimes(2);
+  for (let i = 0; i < 3; i++) {
+    probeReadyVersions(session, [hint]);
+    await tick();
+  }
+  expect(authFetch).toHaveBeenCalledTimes(2);
+  expect(confirmDesiredVersion).not.toHaveBeenCalled();
+  const next = 'c'.repeat(64);
+  authFetch.mockResolvedValueOnce({
+    ok: true,
+    json: async () => ({ content_version: next }),
+  });
+  probeReadyVersions(session, [{ id, content_version: next }]);
+  await tick();
+  expect(authFetch).toHaveBeenCalledTimes(3);
+  expect(confirmDesiredVersion).toHaveBeenCalledWith(
+    session,
+    id,
+    expected,
+    next,
+  );
+});
+
+test('a new watcher for the same activation replaces a stopped in-flight probe', async () => {
+  const old = {
+    retain: jest.fn(),
+    release: jest.fn(),
+    current: jest.fn(() => true),
+  };
+  const next = { retain: jest.fn(), release: jest.fn(), current: () => true };
+  const tracks = [{ id: 'restarted' }];
+  let release;
+  authFetch.mockImplementationOnce(
+    () =>
+      new Promise((resolve) => {
+        release = resolve;
+      }),
+  );
+  probeReadyVersions(session, tracks, old);
+  await tick();
+  old.current.mockReturnValue(false);
+  probeReadyVersions(session, tracks, next);
+  probeReadyVersions(session, tracks, next);
+  release(blocked);
+  await tick();
+  expect(authFetch).toHaveBeenCalledTimes(2);
+  expect(reader.capture).toHaveBeenLastCalledWith(session, 'restarted', next);
+  expect(markMissing).not.toHaveBeenCalled();
+  expect(old.release).toHaveBeenCalledTimes(1);
+  expect(next.retain).toHaveBeenCalledTimes(1);
+  expect(next.release).toHaveBeenCalledTimes(1);
 });
 
 test('three slots span overlapping collections and release IDs after completion', async () => {

@@ -170,7 +170,23 @@ async function fetchRatings(job) {
   }
 }
 
-async function refreshRatings(job) {
+// A feedback receipt does not say whether another device edited the library.
+// Compare both durable projections after the GETs, including ordering and track
+// metadata. A 304 by itself is insufficient if a local snapshot was replaced.
+async function matchesSavedRatings(session, favorites, favoriteIds, dislikes) {
+  const tracks = favorites.map(displayTrack);
+  if (tracks.some((track) => !track)) return false;
+  const { kind, collectionId } = FAVORITES_COLLECTION;
+  return transaction(session, (db) => Boolean(db.getFirstSync(
+    `SELECT 1 FROM collection c JOIN outbox_rating_snapshot r USING (owner)
+     WHERE c.owner=? AND c.kind=? AND c.id=? AND c.tracks=?
+       AND r.favorites=? AND r.dislikes=?`,
+    ownerKey(session.owner), kind, collectionId, JSON.stringify(tracks),
+    JSON.stringify(favoriteIds), JSON.stringify(dislikes),
+  )));
+}
+
+async function refreshRatings(job, feedbackOnly) {
   const { session } = job;
   // Only operations that had settled before the GETs may be reconciled by their results.
   const before = await getRatingOverlay(session);
@@ -180,28 +196,40 @@ async function refreshRatings(job) {
     throw new Error('Invalid dislike snapshot');
   if (!current(job)) return;
   const reconciled = before.filter((rating) => rating.state !== 'pending');
+  const favoriteIds = favorites.map(getTrackId).map(String);
+  const unchanged = feedbackOnly && job.hasRefreshed && !before.length &&
+    await matchesSavedRatings(session, favorites, favoriteIds, dislikes);
+  if (!current(job)) return;
   // Persist the authoritative base. Readers reapply the durable overlay even after restart.
   favoritesSnapshotRevision += 1;
-  const saved = await saveCollection(session, FAVORITES_COLLECTION, {
-    title: 'Favorites',
-    tracks: favorites,
-  });
-  if (!current(job)) return;
-  if (!saved) throw new Error('Could not save rating snapshot');
-  const favoriteIds = favorites.map(getTrackId).map(String);
-  await outbox.reconcileRatings(session, reconciled, favoriteIds, dislikes);
-  if (!current(job)) return;
+  if (!unchanged) {
+    const saved = await saveCollection(session, FAVORITES_COLLECTION, {
+      title: 'Favorites',
+      tracks: favorites,
+    });
+    if (!current(job)) return;
+    if (!saved) throw new Error('Could not save rating snapshot');
+    await outbox.reconcileRatings(session, reconciled, favoriteIds, dislikes);
+    if (!current(job)) return;
+  }
   // A rating commit during SQLite reconciliation also belongs in this projection.
   const ratings = await getRatingOverlay(session);
+  if (!current(job)) return;
+  const unchangedPlayback = Boolean(unchanged && !ratings.length);
+  const isCurrent = captureFavoritesSnapshotGuard(session);
   job.hasRefreshed = true;
   notify(job, {
     type: 'ratings-refreshed',
+    unchangedPlayback,
     favorites,
     favoriteIds,
     dislikes,
     overlay: ratings,
     reconciled: new Set(reconciled.map((entry) => entry.operationId)),
   });
+  // Keep version hints for the collection pass sharing this drain. The
+  // durable display DTO deliberately does not contain content_version.
+  return { unchangedPlayback, isCurrent, favorites };
 }
 
 function schedule(job, dueAt) {
@@ -218,6 +246,7 @@ async function drainAttempt(job) {
   if (!current(job) || job.draining || !online()) return;
   job.draining = true;
   let dueAt = null;
+  let snapshot;
   try {
     do {
       job.requested = false;
@@ -232,8 +261,11 @@ async function drainAttempt(job) {
           (kind === 'rating' || kind === 'feedback') &&
           ['synced', 'missing'].includes(state),
       );
-      job.refresh ||=
-        changed || result.settled.some(({ kind }) => kind === 'rating');
+      const rating = result.settled.some(({ kind }) => kind === 'rating');
+      job.refresh ||= changed || rating;
+      job.fullRefresh ||= rating || result.settled.some(
+        ({ kind, state }) => kind === 'feedback' && state === 'missing',
+      );
       job.refreshWave ||= changed;
       if (
         job.refresh &&
@@ -242,19 +274,23 @@ async function drainAttempt(job) {
         !(dueAt != null && dueAt <= Date.now())
       ) {
         const refreshWave = job.refreshWave;
+        const fullRefresh = job.fullRefresh;
         job.refresh = false;
         job.refreshWave = false;
+        job.fullRefresh = false;
         try {
-          await refreshRatings(job);
+          snapshot = await refreshRatings(job, !fullRefresh);
           job.refreshFailures = 0;
           job.refreshDueAt = 0;
           if (refreshWave)
             notify(job, {
               type: 'interactions-drained',
               settled: result.settled,
+              unchangedPlayback: snapshot?.unchangedPlayback,
             });
         } catch (error) {
           job.refresh = true;
+          job.fullRefresh ||= fullRefresh;
           job.refreshWave ||= refreshWave;
           job.refreshDueAt =
             Date.now() +
@@ -277,6 +313,7 @@ async function drainAttempt(job) {
       job.refreshDueAt || Date.now() + RETRY_REFRESH_MS,
     );
   if (dueAt != null) schedule(job, dueAt);
+  if (!job.refresh && current(job)) return snapshot;
 }
 
 function drain(job) {
@@ -294,14 +331,15 @@ function drain(job) {
 export async function waitForOutboxDrain(session) {
   const job = run;
   if (!job || job.session !== session || !current(job) || !online()) return;
-  requestDrain(job);
-  await job.drainPromise;
+  if (!job.drainPromise) requestDrain(job);
+  return job.drainPromise;
 }
 
 function requestDrain(job, refresh = false) {
   if (!job || !current(job)) return;
   job.requested = true;
   job.refresh ||= refresh;
+  job.fullRefresh ||= refresh;
   job.refreshWave ||= refresh;
   if (refresh) job.refreshDueAt = 0;
   clearTimeout(job.timer);
@@ -342,8 +380,11 @@ export function startOutboxSync() {
     if (type === 'closed' && run?.session === session) close();
     if (type === 'opened') open(session);
   });
+  let connected = online();
   const unsubNetwork = subscribeNetworkPolicy((policy) => {
-    if (policy?.isConnected !== false) requestDrain(run, true);
+    const reconnect = !connected;
+    connected = policy?.isConnected !== false;
+    if (connected) requestDrain(run, reconnect || Boolean(run?.refresh));
     else if (run) clearTimeout(run.timer);
   });
   const appState = AppState.addEventListener('change', (state) => {
