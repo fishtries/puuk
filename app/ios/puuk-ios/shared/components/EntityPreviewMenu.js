@@ -28,6 +28,8 @@ const EntityPreviewMenu = React.memo(function EntityPreviewMenu({
   onPressIn,
   accessibilityActionLabel,
   accessibilityActionName = 'menu_actions',
+  accessibilityActions,
+  onAccessibilityAction,
   openTitle,
   shareType,
   shareEntity,
@@ -104,15 +106,16 @@ const EntityPreviewMenu = React.memo(function EntityPreviewMenu({
                 name: accessibilityActionName,
                 label: accessibilityActionLabel ?? translate('actions'),
               },
+              ...(accessibilityActions ?? []),
             ],
-            onAccessibilityAction: ({ nativeEvent }) => {
-              if (nativeEvent.actionName === accessibilityActionName) {
+            onAccessibilityAction: (event) => {
+              if (event.nativeEvent.actionName === accessibilityActionName) {
                 onOpenFallback();
-              }
+              } else onAccessibilityAction?.(event);
             },
           }
-        : undefined,
-    [onOpenFallback, accessibilityActionName, accessibilityActionLabel, translate],
+        : { accessibilityActions, onAccessibilityAction },
+    [onOpenFallback, accessibilityActionName, accessibilityActionLabel, accessibilityActions, onAccessibilityAction, translate],
   );
 
   const handleRowPress = useCallback(

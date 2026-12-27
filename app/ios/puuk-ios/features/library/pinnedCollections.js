@@ -106,6 +106,20 @@ export function togglePinnedCollection(account, key) {
   return updatePins(account, (order) => togglePinInOrder(order, key));
 }
 
+// A drop adds a card exactly once. Re-read the target by identity in the
+// serialized write, since the grid can omit pins that are unavailable offline.
+export function insertPin(order, key, beforeKey) {
+  if (typeof key !== 'string' || !validKey.test(key))
+    throw new Error('Invalid library pin');
+  const index = beforeKey == null ? order.length : order.indexOf(beforeKey);
+  if (index < 0 || order.includes(key)) return order;
+  return [...order.slice(0, index), key, ...order.slice(index)];
+}
+
+export function insertPinnedCollection(account, key, beforeKey) {
+  return updatePins(account, (order) => insertPin(order, key, beforeKey));
+}
+
 export function removePinnedCollection(account, key) {
   return updatePins(account, (order) =>
     order.includes(key) ? order.filter((pin) => pin !== key) : order,

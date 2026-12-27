@@ -1,5 +1,6 @@
 import { File } from 'expo-file-system';
 import {
+  insertPinnedCollection,
   loadPinnedCollections,
   movePinnedCollection,
   removePinnedCollection,
@@ -40,6 +41,7 @@ const account = { serverUrl: 'https://one.test', userId: 1 };
 const defaults = ['favorites', 'downloaded'];
 const load = () => loadPinnedCollections(account);
 const toggle = (key) => togglePinnedCollection(account, key);
+const insert = (key, before) => insertPinnedCollection(account, key, before);
 const move = (key, target) => movePinnedCollection(account, key, target);
 
 beforeEach(() => File.files.clear());
@@ -58,6 +60,32 @@ it('adds newer pins first after the defaults and removes just one key', async ()
   ]);
   await toggle('playlist-1');
   expect(await load()).toEqual([...defaults, 'artist-1', 'album-1']);
+});
+
+it('inserts at the chosen key even with unavailable pins, and can append', async () => {
+  await toggle('album-offline');
+  await move('album-offline', 'downloaded');
+  await insert('playlist-1', 'downloaded');
+  await insert('playlist-2', null);
+  expect(await load()).toEqual([
+    'favorites',
+    'album-offline',
+    'playlist-1',
+    'downloaded',
+    'playlist-2',
+  ]);
+});
+
+it('ignores repeated drops and stale targets while writes are queued', async () => {
+  const write = jest.spyOn(File.prototype, 'write');
+  await Promise.all([
+    insert('playlist-1', 'favorites'),
+    insert('playlist-1', 'downloaded'),
+    toggle('favorites'),
+    insert('artist-1', 'favorites'),
+  ]);
+  expect(await load()).toEqual(['playlist-1', 'downloaded']);
+  expect(write).toHaveBeenCalledTimes(2);
 });
 
 it('keeps the chosen order of leading built-ins when pinning a new playlist', async () => {

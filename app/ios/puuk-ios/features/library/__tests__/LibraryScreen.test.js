@@ -36,6 +36,8 @@ import { SymbolView } from 'expo-symbols';
 import { presentShareEntity } from '../../../utils/shareLinks';
 import {
   defaultLibraryPins,
+  insertPin,
+  insertPinnedCollection,
   loadPinnedCollections,
   movePin,
   movePinnedCollection,
@@ -45,9 +47,11 @@ import {
 } from '../pinnedCollections';
 
 jest.mock('../pinnedCollections', () => {
-  const { defaultLibraryPins, movePin, togglePinInOrder } = jest.requireActual('../pinnedCollections');
+  const { defaultLibraryPins, insertPin, movePin, togglePinInOrder } = jest.requireActual('../pinnedCollections');
   return {
     defaultLibraryPins,
+    insertPin,
+    insertPinnedCollection: jest.fn(),
     movePin,
     togglePinInOrder,
     movePinnedCollection: jest.fn(),
@@ -237,7 +241,7 @@ describe('LibraryScreen', () => {
     for (const [width, side] of [[390, 169], [432, 190]]) {
       act(() => container.props.onLayout({ nativeEvent: { layout: { width } } }));
       const cards = renderer.root.findAllByType('CoverImage');
-      expect(cards.slice(0, 2).map(card => card.props.previewWidth)).toEqual([48, 48]);
+      expect(cards.slice(0, 2).map(card => card.props.previewWidth)).toEqual([60, 60]);
       expect(cards.length).toBeGreaterThan(2);
       for (const card of cards.slice(2)) expect(card.props.previewWidth).toBe(side);
     }
@@ -322,15 +326,27 @@ describe('LibraryScreen', () => {
       .find(node => node.props.accessibilityLabel === label).props.onPress());
     const sort = event => act(() => renderer.root.findAllByType(MenuView)
       .find(node => node.props.shouldOpenOnLongPress === false).props.onPressAction({ nativeEvent: { event } }));
-    const handle = key => shortcuts().findByProps({ testID: `pin-handle-${key}` });
-    function startDrag(index) {
-      const cells = shortcuts().findAll(node => node.type === View && node.props.testID?.startsWith('pin-cell-'));
+    const viewport = () => renderer.root.findByProps({ testID: 'library-viewport' });
+    const source = key => renderer.root.findByProps({ testID: key });
+    const panHandlers = () => renderer.root.findAllByType(GestureDetector)
+      .find(node => node.props.gesture.handlers.onTouchesDown).props.gesture.handlers;
+    function startDrag(index, height = 660) {
+      viewport().props.onLayout({ nativeEvent: { layout: { width: 388, height } } });
+      const cells = renderer.root.findAll(node => node.type === View && node.props.testID?.startsWith('pin-cell-'));
       cells.forEach((node, i) => {
         const layout = { x: (i % 2) * 180, y: Math.floor(i / 2) * 84, width: 180, height: 72 };
         node.props.onLayout({ nativeEvent: { layout } });
       });
-      const pan = shortcuts().findAllByType(GestureDetector)[index].props.gesture.handlers;
-      act(() => pan.onStart({}));
+      const saved = typeof index === 'string';
+      const cell = saved ? source('saved-cell-' + index) : cells[index];
+      const point = saved ? { x: 110, y: 340 } : { x: 104 + index % 2 * 180, y: 44 + Math.floor(index / 2) * 84 };
+      const pan = panHandlers();
+      act(() => {
+        viewport().props.onTouchStartCapture();
+        cell.props.onTouchStartCapture();
+        pan.onTouchesDown({ changedTouches: [point], numberOfTouches: 1 }, { fail: jest.fn() });
+        pan.onStart(point);
+      });
       return pan;
     }
 
@@ -338,6 +354,10 @@ describe('LibraryScreen', () => {
       let state = [...defaultLibraryPins];
       togglePinnedCollection.mockImplementation(async (_, key) => {
         state = togglePinInOrder(state, key);
+        return state;
+      });
+      insertPinnedCollection.mockImplementation(async (_, key, beforeKey) => {
+        state = insertPin(state, key, beforeKey);
         return state;
       });
       movePinnedCollection.mockImplementation(async (_, key, target) => {
@@ -362,7 +382,7 @@ describe('LibraryScreen', () => {
       await select('Z list', 'pin');
       const saved = keys();
       const pan = startDrag(3);
-      const drop = { translationX: -180, translationY: -84 };
+      const drop = { x: 104, y: 44 };
       act(() => pan.onUpdate(drop));
       expect(movePinnedCollection).not.toHaveBeenCalled();
       const firstCell = shortcuts().findByProps({ testID: 'pin-cell-favorites' });
@@ -385,13 +405,13 @@ describe('LibraryScreen', () => {
     it('cancels an interrupted drag or one invalidated by a change to the grid', async () => {
       await act(async () => { renderer = renderLibrary(screen(1)); });
       const pan = startDrag(0);
-      const drop = { translationX: 180, translationY: 0 };
+      const drop = { x: 284, y: 44 };
       act(() => pan.onUpdate(drop));
       act(() => pan.onFinalize(drop, false));
       expect(shortcutTitles()).toEqual(['Favorites', 'Downloaded']);
       const next = startDrag(1);
       await select('A list', 'pin');
-      act(() => next.onFinalize({ translationX: -180, translationY: 0 }, true));
+      act(() => next.onFinalize({ x: 104, y: 44 }, true));
       expect(shortcutTitles()).toEqual(['Favorites', 'Downloaded', 'A list']);
       expect(movePinnedCollection).not.toHaveBeenCalled();
     });
@@ -405,12 +425,10 @@ describe('LibraryScreen', () => {
       });
       const list = renderer.root.findByType(FlatList);
       const scroll = jest.spyOn(list.instance, 'scrollToOffset').mockImplementation(() => {});
-      list.props.onLayout({ nativeEvent: { layout: { height: 190 } } });
-      shortcuts().props.onLayout({ nativeEvent: { layout: { height: 240 } } });
       jest.useFakeTimers();
       try {
-        const pan = startDrag(0);
-        const position = { translationX: 0, translationY: 72 };
+        const pan = startDrag(0, 190);
+        const position = { x: 104, y: 116 };
         act(() => pan.onUpdate(position));
         act(() => { jest.advanceTimersByTime(100); });
         expect(scroll).toHaveBeenCalledWith({ offset: expect.any(Number), animated: false });
@@ -430,7 +448,7 @@ describe('LibraryScreen', () => {
       await act(async () => { renderer = renderLibrary(screen(1)); });
       const writes = [];
       movePinnedCollection.mockImplementation(() => new Promise(resolve => writes.push(resolve)));
-      const drop = { translationX: 180, translationY: 0 };
+      const drop = { x: 284, y: 44 };
       const first = startDrag(0);
       act(() => first.onFinalize(drop, true));
       expect(shortcutTitles()).toEqual(['Downloaded', 'Favorites']);
@@ -451,12 +469,12 @@ describe('LibraryScreen', () => {
         await act(async () => { renderer = renderLibrary(screen(1)); });
         await select('A list', 'pin');
         const pan = startDrag(1);
-        await act(async () => pan.onFinalize({ translationX: 0, translationY: 84 }, true));
+        await act(async () => pan.onFinalize({ x: 284, y: 128 }, true));
         expect(shortcutTitles()).toEqual(['Favorites', 'A list', 'Downloaded']);
         movePinnedCollection.mockRejectedValueOnce(new Error('disk full'));
         loadPinnedCollections.mockResolvedValueOnce(['favorites', 'playlist-1', 'downloaded']);
         const retry = startDrag(0);
-        await act(async () => retry.onFinalize({ translationX: 180, translationY: 0 }, true));
+        await act(async () => retry.onFinalize({ x: 284, y: 44 }, true));
         expect(alert).toHaveBeenCalledWith('Could not save');
         expect(shortcutTitles()).toEqual(['Favorites', 'A list', 'Downloaded']);
       } finally {
@@ -464,23 +482,108 @@ describe('LibraryScreen', () => {
       }
     });
 
-    it('offers adjacent positions by tap and adjustable accessibility actions only with multiple pins', async () => {
-      const sheet = jest.spyOn(ActionSheetIOS, 'showActionSheetWithOptions').mockImplementation(() => {});
+    it('moves pins through the card menu and accessibility actions without a separate handle', async () => {
+      await act(async () => { renderer = renderLibrary(screen(1)); });
+      const card = () => menu('Favorites').findByType(TouchableOpacity);
+      expect(shortcuts().findAllByProps({ testID: 'pin-handle-favorites' })).toHaveLength(0);
+      expect(card().props.accessibilityValue.text).toBe('1 of 2');
+      expect(card().props.accessibilityActions.map(a => a.name)).toEqual(['menu_actions', 'pinLater']);
+      await select('Favorites', 'pinLater');
+      expect(shortcutTitles()).toEqual(['Downloaded', 'Favorites']);
+      expect(card().props.accessibilityValue.text).toBe('2 of 2');
+      await act(async () => card().props.onAccessibilityAction({ nativeEvent: { actionName: 'pinEarlier' } }));
+      expect(shortcutTitles()).toEqual(['Favorites', 'Downloaded']);
+      await select('Downloaded', 'unpin');
+      expect(menu('Favorites').props.actions.map(a => a.id)).toEqual(['open', 'unpin']);
+    });
+
+    it('leaves immediate swipes for the list and only lifts a card after holding and moving', async () => {
+      await act(async () => { renderer = renderLibrary(screen(1)); });
+      const time = jest.spyOn(Date, 'now').mockReturnValue(1000);
+      try {
+        const pan = panHandlers();
+        const manager = { fail: jest.fn(), activate: jest.fn() };
+        const touch = y => ({ numberOfTouches: 1, changedTouches: [{ x: 90, y }] });
+        source('pin-cell-favorites').props.onTouchStartCapture();
+        pan.onTouchesDown(touch(46), manager);
+        pan.onTouchesMove(touch(63), manager);
+        expect(manager.fail).toHaveBeenCalledTimes(1);
+        pan.onTouchesDown(touch(46), manager);
+        time.mockReturnValue(1240);
+        pan.onTouchesMove(touch(48), manager);
+        expect(manager.activate).not.toHaveBeenCalled();
+        pan.onTouchesMove(touch(60), manager);
+        expect(manager.activate).toHaveBeenCalledTimes(1);
+      } finally {
+        time.mockRestore();
+      }
+    });
+
+    it('pins a saved card at its exact drop position, including the final free slot', async () => {
+      await act(async () => { renderer = renderLibrary(screen(1)); });
+      filter('Playlists');
+      const pan = startDrag('playlist-1');
+      const position = { x: 285, y: 44 };
+      act(() => pan.onUpdate(position));
+      expect(StyleSheet.flatten(source('pin-cell-downloaded').props.style).transform)
+        .toEqual([{ translateX: -180 }, { translateY: 84 }]);
+      expect(keys()).toContain('playlist-1');
+      expect(insertPinnedCollection).not.toHaveBeenCalled();
+      await act(async () => pan.onFinalize(position, true));
+      expect(shortcutTitles()).toEqual(['Favorites', 'A list', 'Downloaded']);
+      expect(keys()).toEqual(['playlist-2']);
+      expect(insertPinnedCollection).toHaveBeenCalledWith(
+        { serverUrl: 'https://puuk.app', userId: 1 }, 'playlist-1', 'downloaded',
+      );
+      const next = startDrag('playlist-2');
+      await act(async () => next.onFinalize({ x: 282, y: 130 }, true));
+      expect(shortcutTitles()).toEqual(['Favorites', 'A list', 'Downloaded', 'Z list']);
+      expect(keys()).toEqual([]);
+      expect(mockNavigation.navigate).not.toHaveBeenCalled();
+    });
+
+    it('reveals an empty drop target, cancels outside it, and restores a built-in by dropping it', async () => {
+      await act(async () => { renderer = renderLibrary(screen(1)); });
+      await select('Favorites', 'unpin');
+      await select('Downloaded', 'unpin');
+      const first = startDrag('favorites');
+      expect(source('pin-drop-target')).toBeTruthy();
+      act(() => first.onUpdate({ x: 52, y: 50 }));
+      act(() => first.onFinalize({ x: 52, y: 242 }, true));
+      expect(renderer.root.findAllByProps({ testID: 'library-featured' })).toHaveLength(0);
+      expect(insertPinnedCollection).not.toHaveBeenCalled();
+      const retry = startDrag('downloaded');
+      await act(async () => retry.onFinalize({ x: 295, y: 42 }, true));
+      expect(shortcutTitles()).toEqual(['Downloaded']);
+      expect(keys()).not.toContain('downloaded');
+      expect(keys()).toContain('favorites');
+    });
+
+    it('restores Saved and the original pins when writing a new drop fails', async () => {
+      const alert = jest.spyOn(Alert, 'alert').mockImplementation(() => {});
       try {
         await act(async () => { renderer = renderLibrary(screen(1)); });
-        act(() => handle('favorites').props.onPress());
-        const [config, choose] = sheet.mock.calls[0];
-        expect(config.options).toEqual(['Move later', 'Cancel']);
-        await act(async () => choose(0));
-        expect(shortcutTitles()).toEqual(['Downloaded', 'Favorites']);
-        expect(handle('favorites').props.accessibilityValue).toEqual({ min: 1, now: 2, max: 2 });
-        await act(async () => handle('favorites').props.onAccessibilityAction({ nativeEvent: { actionName: 'decrement' } }));
+        const saved = keys();
+        insertPinnedCollection.mockRejectedValueOnce(new Error('disk full'));
+        const drag = startDrag('playlist-1');
+        await act(async () => drag.onFinalize({ x: 100, y: 46 }, true));
+        expect(alert).toHaveBeenCalledWith('Could not save');
         expect(shortcutTitles()).toEqual(['Favorites', 'Downloaded']);
-        await select('Favorites', 'unpin');
-        expect(shortcuts().findAllByProps({ testID: 'pin-handle-downloaded' })).toHaveLength(0);
+        expect(keys()).toEqual(saved);
+        expect(renderer.root.findAllByProps({ testID: 'pin-drop-target' })).toHaveLength(0);
       } finally {
-        sheet.mockRestore();
+        alert.mockRestore();
       }
+    });
+
+    it('cancels a drop if the dragged item is no longer in the saved grid', async () => {
+      await act(async () => { renderer = renderLibrary(screen(1)); });
+      const drag = startDrag('album-1');
+      filter('Playlists');
+      expect(renderer.root.findAllByProps({ testID: 'pin-drop-target' })).toHaveLength(0);
+      act(() => drag.onFinalize({ x: 100, y: 46 }, true));
+      expect(insertPinnedCollection).not.toHaveBeenCalled();
+      expect(shortcutTitles()).toEqual(['Favorites', 'Downloaded']);
     });
 
     it('moves pinned items out of Saved across all filters and sorts and returns them on unpin', async () => {
@@ -543,7 +646,7 @@ describe('LibraryScreen', () => {
         .filter(node => node.props.puukPreview?.title === 'A list');
       expect(matches()).toHaveLength(1);
       const shortcut = menu('A list');
-      expect(shortcut.findByType('CoverImage').props.previewWidth).toBe(48);
+      expect(shortcut.findByType('CoverImage').props.previewWidth).toBe(60);
       const title = shortcut.findAllByType(Text).find(node => node.props.children === 'A list');
       expect(title.props.numberOfLines).toBe(2);
       expect(title.props.adjustsFontSizeToFit).toBeFalsy();
@@ -552,15 +655,15 @@ describe('LibraryScreen', () => {
       await select('A list', 'unpin');
       expect(shortcutTitles()).toEqual(['Favorites', 'Downloaded']);
       expect(matches()).toHaveLength(1);
-      expect(menu('A list').findByType('CoverImage').props.previewWidth).toBeGreaterThan(48);
+      expect(menu('A list').findByType('CoverImage').props.previewWidth).toBeGreaterThan(60);
       expect(menu('A list').props.actions.map(action => action.id)).toContain('pin');
     });
 
     it('unpins both built-ins into Saved and restores either from Playlists or search', async () => {
       await act(async () => { renderer = renderLibrary(screen(1)); });
       const actions = title => menu(title).props.actions.map(action => action.id);
-      expect(actions('Favorites')).toEqual(['open', 'unpin']);
-      expect(actions('Downloaded')).toEqual(['open', 'unpin']);
+      expect(actions('Favorites')).toEqual(['open', 'unpin', 'pinLater']);
+      expect(actions('Downloaded')).toEqual(['open', 'unpin', 'pinEarlier']);
       await select('Favorites', 'unpin');
       expect(shortcutTitles()).toEqual(['Downloaded']);
       expect(keys()[0]).toBe('favorites');
@@ -888,7 +991,7 @@ describe('LibraryScreen', () => {
       expect(StyleSheet.flatten(card.props.style)).toMatchObject({
         flexDirection: 'row', minHeight: 72, backgroundColor: '#1C1C1E', borderCurve: 'continuous',
       });
-      expect(card.findByType('CoverImage').props.previewWidth).toBe(48);
+      expect(card.findByType('CoverImage').props.previewWidth).toBe(60);
     }
     act(() => favoritesCard.props.onPress());
     expect(mockNavigation.navigate).toHaveBeenCalledWith('Playlist', {

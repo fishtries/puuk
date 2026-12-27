@@ -33,7 +33,6 @@ import {
   PlatformColor,
   UIManager,
   TouchableOpacity,
-  FlatList,
   useWindowDimensions,
   Alert,
   ActionSheetIOS,
@@ -44,7 +43,6 @@ import { Ionicons } from '@expo/vector-icons';
 import { SymbolView } from 'expo-symbols';
 import { BlurView } from 'expo-blur';
 import { MenuView } from '@react-native-menu/menu';
-import { Gesture, GestureDetector } from 'react-native-gesture-handler';
 import NativeSegmentedControl from '@react-native-segmented-control/segmented-control';
 
 import CoverImage from '../../shared/media/CoverImage';
@@ -64,12 +62,14 @@ import * as Haptics from 'expo-haptics';
 import { getSettings } from '../../shared/storage/settings';
 import {
   defaultLibraryPins,
+  insertPin,
+  insertPinnedCollection,
   loadPinnedCollections,
   movePin,
   movePinnedCollection,
   togglePinnedCollection,
 } from './pinnedCollections';
-import PinnedGrid from './PinnedGrid';
+import LibraryGrid, { GridCell, gridGap, pinnedCardHeight } from './PinnedGrid';
 
 const libraryFilters = [
   { value: 'all', label: 'libraryAll', emptyLabel: 'libraryEmpty' },
@@ -78,14 +78,13 @@ const libraryFilters = [
   { value: 'artist', label: 'artists', emptyLabel: 'libraryNoArtists' },
 ];
 const gridInset = 20;
-const gridGap = 12;
 const collectionKey = item => item.key;
 const collectionMenus = {
   album: AlbumPreviewMenu,
   artist: ArtistPreviewMenu,
   playlist: PlaylistPreviewMenu,
 };
-const featuredCoverSize = 48;
+const featuredCoverSize = 60;
 const librarySortLabels = ['librarySortByDate', 'librarySortByName'];
 const controlLabel = Platform.OS === 'ios' ? PlatformColor('label') : libraryColors.text;
 const secondaryControlLabel = Platform.OS === 'ios' ? PlatformColor('secondaryLabel') : libraryColors.secondaryText;
@@ -124,11 +123,10 @@ function LibrarySymbol({ name, fallback, size, color = libraryColors.secondaryTe
 
 function LibraryCollectionCard({
   type, menuProps, title, detail, cover, coverWidth, symbol, fallback,
-  accentColor, pinnedLabel, compact, hasHandle, onPress,
+  accentColor, pinnedLabel, compact, floating, onPress,
 }) {
   const Menu = collectionMenus[type] ?? EntityPreviewMenu;
   const singleLineTitle = compact && !type;
-  const narrow = hasHandle && coverWidth < 180;
   const label = detail || pinnedLabel;
   const image = cover || type === 'album' ? (
     <CoverImage
@@ -140,7 +138,7 @@ function LibraryCollectionCard({
     <LibrarySymbol
       name={symbol}
       fallback={fallback}
-      size={compact ? 26 : 32}
+      size={32}
       color={!compact && type === 'playlist' ? libraryColors.secondaryText : accentColor}
     />
   );
@@ -148,24 +146,17 @@ function LibraryCollectionCard({
     <Text
       style={compact ? styles.featuredDetail : styles.playlistCardSubtitle}
       numberOfLines={type || !detail ? 1 : 2}
-      adjustsFontSizeToFit={hasHandle && (!detail || type === 'artist')}
+      adjustsFontSizeToFit={compact && (!detail || type === 'artist')}
       minimumFontScale={0.85}
     >
       {label}
     </Text>
   );
-  return (
-    <Menu
-      {...menuProps}
-      accessibilityRole="button"
-      accessibilityLabel={[title, pinnedLabel, detail].filter(Boolean).join(', ')}
-      activeOpacity={0.7}
-      onPress={onPress}
-      style={compact && [styles.groupedSurface, styles.featuredCard, hasHandle && styles.withHandle]}
-    >
+  const style = compact && [styles.groupedSurface, styles.featuredCard];
+  const content = (
+    <>
       <View style={[
         compact ? styles.featuredCover : styles.playlistCardCover,
-        narrow && styles.narrowFeaturedCover,
         type === 'artist' && styles.artistCoverFrame,
       ]}>
         {image}
@@ -186,14 +177,22 @@ function LibraryCollectionCard({
           </View>
         ) : subtitle}
       </View>
+    </>
+  );
+  if (floating) return <View style={style}>{content}</View>;
+  return (
+    <Menu
+      {...menuProps}
+      accessibilityRole="button"
+      accessibilityLabel={[title, pinnedLabel, detail].filter(Boolean).join(', ')}
+      activeOpacity={0.7}
+      onPress={onPress}
+      style={style}
+    >
+      {content}
     </Menu>
   );
 }
-
-// Multi-column FlatList creates a new array for each pair on header updates.
-const GridCell = React.memo(function GridCell({ item, renderCollection }) {
-  return <View style={styles.gridCell}>{renderCollection(item)}</View>;
-});
 
 // Normalize track items: ensures canonical identity, coverArt URI fallback, and preserved fields
 const normalizeTracks = (data) => {
@@ -247,13 +246,6 @@ export default function LibraryScreen({
     markTabTrace(isLoading ? 'library-placeholder-commit' : 'library-content-commit');
   }, [isLoading]);
   const listRef = useRef(null);
-  const listViewport = useRef({ offset: 0, height: 0, bottomInset });
-  const showGrid = !searchTerm && !isLoading;
-  React.useLayoutEffect(() => {
-    listViewport.current.bottomInset = bottomInset;
-    if (!showGrid) listViewport.current.offset = 0;
-  }, [showGrid, bottomInset]);
-  const scrollGesture = useMemo(() => Gesture.Native(), []);
   const libraryAbortRef = useRef(null);
   const userGenerationRef = useRef(0);
   const wasActiveRef = useRef(isActive);
@@ -326,7 +318,13 @@ export default function LibraryScreen({
     return savePins(scope => movePinnedCollection(scope, key, targetKey), next);
   }, [order, savePins]);
 
-  const { featured, saved } = useMemo(() => {
+  const pinAt = useCallback((key, beforeKey) => {
+    const next = insertPin(order, key, beforeKey);
+    if (next === order) return;
+    return savePins(scope => insertPinnedCollection(scope, key, beforeKey), next);
+  }, [order, savePins]);
+
+  const { featured, unsorted } = useMemo(() => {
     const builtIns = [
       { type: 'playlist', key: 'favorites', title: translate('favorites') },
       { type: 'playlist', key: 'downloaded', title: translate('downloaded') },
@@ -353,20 +351,21 @@ export default function LibraryScreen({
       date: libraryDate(playlist.created_at),
     }));
     const pinned = new Map();
-    const saved = [];
+    const unsorted = [];
     for (const item of [...builtIns, ...albums, ...artists, ...lists]) {
       if (pins.has(item.key)) pinned.set(item.key, item);
-      else saved.push(item);
+      else unsorted.push(item);
     }
-    const featured = order.map(key => pinned.get(key)).filter(Boolean);
+    return { featured: order.map(key => pinned.get(key)).filter(Boolean), unsorted };
+  }, [savedAlbums, savedArtists, playlists, pins, order, translate]);
+  const saved = useMemo(() => {
     const sort = sortIndex === 1
       ? (a, b) => (a.title ?? '').localeCompare(b.title ?? '', language, { sensitivity: 'base' })
       : (a, b) => (b.date ?? Number.MAX_SAFE_INTEGER) - (a.date ?? Number.MAX_SAFE_INTEGER);
-    saved.sort((a, b) =>
+    return [...unsorted].sort((a, b) =>
       Number(a.entity?.is_saved === false) - Number(b.entity?.is_saved === false) || sort(a, b)
     );
-    return { featured, saved };
-  }, [savedAlbums, savedArtists, playlists, pins, order, sortIndex, language, translate]);
+  }, [unsorted, sortIndex, language]);
   const gridItems = useMemo(() => filter === 'all' ? saved
     : saved.filter(item => item.type === filter), [saved, filter]);
   const allPinned = !gridItems.length && featured.some(item =>
@@ -717,21 +716,33 @@ export default function LibraryScreen({
     });
   };
 
-  const renderCollection = useCallback((item, compact = false, hasHandle = false) => {
+  const renderCollection = useCallback((item, { pinIndex, floating = false } = {}) => {
+    const compact = pinIndex != null || floating;
     const { key, type, entity, title } = item;
     const pinned = pins.has(key);
     const id = pinned ? 'unpin' : 'pin';
     const extraActions = [{ id, title: translate(id), image: pinned ? 'pin.slash' : 'pin' }];
-    const menuProps = {
-      extraActions,
-      onSelect: action => {
-        if (action === id) togglePin(key);
-        else if (entity && type === 'playlist') selectPlaylistAction(entity, action);
-      },
+    const moves = [];
+    if (pinIndex != null) {
+      if (pinIndex > 0) moves.push({ id: 'pinEarlier', image: 'arrow.up', target: featured[pinIndex - 1].key });
+      if (pinIndex + 1 < featured.length) moves.push({ id: 'pinLater', image: 'arrow.down', target: featured[pinIndex + 1].key });
+    }
+    const onSelect = action => {
+      const move = moves.find(entry => entry.id === action);
+      if (move) movePinned(key, move.target);
+      else if (action === id) togglePin(key);
+      else if (entity && type === 'playlist') selectPlaylistAction(entity, action);
     };
+    const menuProps = { extraActions, onSelect };
+    if (moves.length) {
+      extraActions.push(...moves.map(({ id, image }) => ({ id, image, title: translate(id) })));
+      menuProps.accessibilityValue = { text: translate('pinPosition', { position: pinIndex + 1, count: featured.length }) };
+      menuProps.accessibilityActions = moves.map(({ id }) => ({ name: id, label: translate(id) }));
+      menuProps.onAccessibilityAction = event => onSelect(event.nativeEvent.actionName);
+    }
     const card = {
       compact,
-      hasHandle,
+      floating,
       coverWidth,
       accentColor: actionColor,
       type: entity ? type : undefined,
@@ -798,11 +809,8 @@ export default function LibraryScreen({
         onPress={() => navigation.navigate('Playlist', { playlistId: entity.id, playlistName: entity.name })}
       />
     );
-  }, [coverWidth, translate, actionColor, navigation, pins, togglePin, selectPlaylistAction,
+  }, [coverWidth, translate, actionColor, navigation, pins, togglePin, movePinned, featured, selectPlaylistAction,
     favorites.length, offline?.count, favoritesCover, downloadsCover]);
-  const renderGridCell = useCallback(({ item }) => (
-    <GridCell item={item} renderCollection={renderCollection} />
-  ), [renderCollection]);
   const renderCollectionPair = (pair) => (
     <View style={[styles.gridRow, styles.searchRow]}>
       {pair.map((item) => <GridCell key={item.key} item={item} renderCollection={renderCollection} />)}
@@ -906,59 +914,42 @@ export default function LibraryScreen({
           <TabContentPlaceholder library="full" />
         </View>
       ) : (
-        <GestureDetector gesture={scrollGesture}>
-          <FlatList
-            ref={listRef}
-            onLayout={({ nativeEvent }) => { listViewport.current.height = nativeEvent.layout.height; }}
-            onScroll={({ nativeEvent }) => { listViewport.current.offset = nativeEvent.contentOffset.y; }}
-            scrollEventThrottle={16}
-            data={gridItems}
-            numColumns={2}
-            keyExtractor={collectionKey}
-            columnWrapperStyle={styles.gridRow}
-            renderItem={renderGridCell}
-            contentContainerStyle={[
-              styles.scrollContent,
-              { paddingBottom: bottomInset + 16 },
-            ]}
-            showsVerticalScrollIndicator={false}
-            refreshControl={
-              <RefreshControl
-                refreshing={isRefreshing}
-                onRefresh={onRefresh}
-                tintColor={actionColor}
-              />
-            }
-            ListHeaderComponent={
-              <>
-                {featured.length > 0 && (
-                  <PinnedGrid
-                    key={JSON.stringify([serverUrl, userId])}
-                    items={featured}
-                    active={isActive}
-                    renderCollection={renderCollection}
-                    onMove={movePinned}
-                    gap={gridGap}
-                    listRef={listRef}
-                    viewport={listViewport}
-                    scrollGesture={scrollGesture}
-                  />
-                )}
-                <Text accessibilityRole="header" style={[styles.sectionTitle, styles.savedTitle]}>
-                  {translate('librarySaved')}
-                </Text>
-                {savedFilters}
-              </>
-            }
-            ListEmptyComponent={currentUser && collectionStatus === 'loading' ? (
-              <TabContentPlaceholder library="grid" />
-            ) : (
-              <Text style={styles.emptyText}>
-                {translate(allPinned ? 'libraryAllPinned' : libraryFilters.find(({ value }) => value === filter).emptyLabel)}
+        <LibraryGrid
+          key={JSON.stringify([serverUrl, userId])}
+          listRef={listRef}
+          data={gridItems}
+          featured={featured}
+          active={isActive}
+          onMove={movePinned}
+          onPin={pinAt}
+          renderCollection={renderCollection}
+          inset={gridInset}
+          bottomInset={bottomInset}
+          keyExtractor={collectionKey}
+          columnWrapperStyle={styles.gridRow}
+          refreshControl={
+            <RefreshControl
+              refreshing={isRefreshing}
+              onRefresh={onRefresh}
+              tintColor={actionColor}
+            />
+          }
+          savedHeader={
+            <>
+              <Text accessibilityRole="header" style={[styles.sectionTitle, styles.savedTitle]}>
+                {translate('librarySaved')}
               </Text>
-            )}
-          />
-        </GestureDetector>
+              {savedFilters}
+            </>
+          }
+          ListEmptyComponent={currentUser && collectionStatus === 'loading' ? (
+            <TabContentPlaceholder library="grid" />
+          ) : (
+            <Text style={styles.emptyText}>
+              {translate(allPinned ? 'libraryAllPinned' : libraryFilters.find(({ value }) => value === filter).emptyLabel)}
+            </Text>
+          )}
+        />
       )}
     </View>
   );
@@ -1062,15 +1053,12 @@ const styles = StyleSheet.create({
   searchRow: {
     flexDirection: 'row',
   },
-  withHandle: {
-    paddingRight: 28,
-    gap: 6,
-  },
   featuredCard: {
     flexDirection: 'row',
     alignItems: 'center',
-    minHeight: 72,
-    padding: 8,
+    minHeight: pinnedCardHeight,
+    padding: 6,
+    paddingRight: 8,
     gap: 8,
   },
   featuredCover: {
@@ -1081,10 +1069,6 @@ const styles = StyleSheet.create({
     overflow: 'hidden',
     alignItems: 'center',
     justifyContent: 'center',
-  },
-  narrowFeaturedCover: {
-    width: 40,
-    height: 40,
   },
   featuredText: {
     flex: 1,
@@ -1102,11 +1086,6 @@ const styles = StyleSheet.create({
     flexShrink: 1,
     color: libraryColors.secondaryText,
     fontSize: 12,
-  },
-  gridCell: {
-    width: '50%',
-    paddingHorizontal: gridGap / 2,
-    paddingBottom: 18,
   },
   playlistCardCover: {
     aspectRatio: 1,

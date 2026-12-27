@@ -6,8 +6,7 @@ import React, {
   useRef,
   useState,
 } from 'react';
-import { ActionSheetIOS, Pressable, StyleSheet, View } from 'react-native';
-import { Ionicons } from '@expo/vector-icons';
+import { FlatList, StyleSheet, Text, View } from 'react-native';
 import { Gesture, GestureDetector } from 'react-native-gesture-handler';
 import Animated, {
   ReduceMotion,
@@ -17,22 +16,38 @@ import Animated, {
   withSpring,
 } from 'react-native-reanimated';
 import * as Haptics from 'expo-haptics';
-import { musicLabel } from '../../shared/localization/musicLabel';
+import { SymbolView } from 'expo-symbols';
 import { useTranslation } from '../../shared/localization/useLanguage';
 import { getSettings } from '../../shared/storage/settings';
-import { libraryColors } from './libraryTheme';
+import { libraryColors, useLibraryAccent } from './libraryTheme';
 
 const spring = {
   damping: 24,
   stiffness: 260,
   reduceMotion: ReduceMotion.System,
 };
+const topInset = 8;
+export const pinnedCardHeight = 72;
+export const gridGap = 12;
+const holdMs = 160;
 
-// Use measured row boundaries: large text can make individual rows taller.
-function destination(slots, from, dx, dy) {
-  const origin = slots[from];
-  const x = origin.x + origin.width / 2 + dx;
-  const y = origin.y + origin.height / 2 + dy;
+// Dynamic Type can change the height of each row. For a new pin reserve
+// one extra slot, including when all the previous cards were unpinned.
+function nextSlot(slots, width) {
+  const last = slots.at(-1);
+  if (!last) return { x: 0, y: 0, width, height: pinnedCardHeight };
+  if (slots.length % 2) return { ...last, x: last.width };
+  return {
+    x: 0,
+    y: last.y + last.height + gridGap,
+    width: last.width,
+    height: pinnedCardHeight,
+  };
+}
+
+function destination(slots, x, y) {
+  const last = slots.at(-1);
+  if (y < -44 || y > last.y + last.height + 12) return null;
   let row = 0;
   while (
     row + 2 < slots.length &&
@@ -43,28 +58,68 @@ function destination(slots, from, dx, dy) {
   return row + 1 < slots.length && x >= slots[row + 1].x ? row + 1 : row;
 }
 
-function PinCell({
-  item,
-  index,
-  count,
-  gap,
-  children,
+// Recognize only a hold followed by movement. A swipe can scroll immediately,
+// and holding still leaves the system preview menu in control.
+function useCardPan(
+  active,
   scrollGesture,
-  scrollDelta,
-  preview,
-  onLayout,
-  onStart,
-  onUpdate,
-  onFinish,
-  onStep,
-}) {
-  const translate = useTranslation();
-  const key = item.key;
-  const dx = useSharedValue(0);
-  const dy = useSharedValue(0);
+  source,
+  finger,
+  start,
+  update,
+  finish,
+) {
+  const touch = useSharedValue(null);
+  return useMemo(
+    () =>
+      Gesture.Pan()
+        .enabled(active)
+        .maxPointers(1)
+        .manualActivation(true)
+        .blocksExternalGesture(scrollGesture)
+        .onTouchesDown((event, manager) => {
+          const first = event.changedTouches[0];
+          if (event.numberOfTouches !== 1 || !first) {
+            manager.fail();
+            return;
+          }
+          touch.value = { x: first.x, y: first.y, time: Date.now() };
+        })
+        .onTouchesMove((event, manager) => {
+          const initial = touch.value;
+          const point = event.changedTouches[0];
+          if (!initial || !point) return;
+          if (Math.hypot(point.x - initial.x, point.y - initial.y) < 6) return;
+          if (!source.value || Date.now() - initial.time < holdMs) {
+            manager.fail();
+            return;
+          }
+          manager.activate();
+        })
+        .onStart(({ x, y }) => {
+          const initial = touch.value;
+          touch.value = null;
+          if (!initial || !source.value) return;
+          finger.value = { x, y };
+          runOnJS(start)(source.value, initial.x, initial.y);
+        })
+        .onUpdate(({ x, y }) => {
+          finger.value = { x, y };
+          runOnJS(update)(x, y);
+        })
+        .onFinalize(({ x, y }, success) => {
+          touch.value = null;
+          source.value = null;
+          runOnJS(finish)(success, x, y);
+        }),
+    [active, scrollGesture, source, finger, touch, start, update, finish],
+  );
+}
+
+function PinCell({ item, index, children, preview, onLayout, source }) {
   const dragging = preview?.from === index;
   let target = index;
-  if (preview) {
+  if (preview?.to != null) {
     const { from, to } = preview;
     if (from < index && index <= to) target--;
     if (from > index && index >= to) target++;
@@ -74,138 +129,139 @@ function PinCell({
   const moving = !!preview;
   const position = useAnimatedStyle(() => ({
     transform: [
-      {
-        translateX: dragging
-          ? dx.value
-          : moving
-            ? withSpring(shiftX, spring)
-            : 0,
-      },
-      {
-        translateY: dragging
-          ? dy.value + scrollDelta.value
-          : moving
-            ? withSpring(shiftY, spring)
-            : 0,
-      },
+      { translateX: moving ? withSpring(shiftX, spring) : 0 },
+      { translateY: moving ? withSpring(shiftY, spring) : 0 },
     ],
   }));
-  const drag = useMemo(
-    () =>
-      Gesture.Pan()
-        .maxPointers(1)
-        .minDistance(4)
-        .blocksExternalGesture(scrollGesture)
-        .onStart(() => {
-          dx.value = 0;
-          dy.value = 0;
-          runOnJS(onStart)(key);
-        })
-        .onUpdate(({ translationX, translationY }) => {
-          dx.value = translationX;
-          dy.value = translationY;
-          runOnJS(onUpdate)(key, translationX, translationY);
-        })
-        .onFinalize(({ translationX, translationY }, success) => {
-          runOnJS(onFinish)(key, success, translationX, translationY);
-        }),
-    [dx, dy, key, onStart, onUpdate, onFinish, scrollGesture],
-  );
-
-  const title =
-    item.type === 'playlist' ? item.title : musicLabel(item.title, translate);
-  const steps = [
-    ...(index > 0
-      ? [{ name: 'decrement', label: translate('pinEarlier'), offset: -1 }]
-      : []),
-    ...(index + 1 < count
-      ? [{ name: 'increment', label: translate('pinLater'), offset: 1 }]
-      : []),
-  ];
-  const showMoves = () => {
-    ActionSheetIOS.showActionSheetWithOptions(
-      {
-        title,
-        options: [...steps.map((step) => step.label), translate('cancel')],
-        cancelButtonIndex: steps.length,
-      },
-      (selected) => {
-        if (steps[selected]) onStep(key, steps[selected].offset);
-      },
-    );
-  };
-
   return (
     <Animated.View
-      testID={`pin-cell-${key}`}
-      style={[
-        styles.cell,
-        { paddingHorizontal: gap / 2 },
-        dragging && styles.dragging,
-        position,
-      ]}
+      testID={`pin-cell-${item.key}`}
+      style={[styles.cell, dragging && styles.hidden, position]}
       onLayout={({ nativeEvent }) => onLayout(index, nativeEvent.layout)}
+      onTouchStartCapture={
+        source
+          ? () => {
+              source.value = item.key;
+            }
+          : undefined
+      }
     >
       {children}
-      {count > 1 && (
-        <GestureDetector gesture={drag}>
-          <Pressable
-            collapsable={false}
-            style={[styles.handle, { right: gap / 2 }]}
-            testID={`pin-handle-${key}`}
-            accessibilityRole="adjustable"
-            accessibilityLabel={translate('pinPosition', { title })}
-            accessibilityHint={translate('reorderOrOpenMenu')}
-            accessibilityValue={{ min: 1, now: index + 1, max: count }}
-            accessibilityActions={steps.map(({ name, label }) => ({
-              name,
-              label,
-            }))}
-            onAccessibilityAction={({ nativeEvent }) => {
-              const step = steps.find(
-                (action) => action.name === nativeEvent.actionName,
-              );
-              if (step) onStep(key, step.offset);
-            }}
-            onPress={showMoves}
-          >
-            <Ionicons
-              name="reorder-three-outline"
-              size={21}
-              color={libraryColors.secondaryText}
-            />
-          </Pressable>
-        </GestureDetector>
-      )}
     </Animated.View>
   );
 }
 
-export default function PinnedGrid({
-  items,
+// Multi-column FlatList creates a new array for each pair on header updates.
+// Search uses the same cards with no drag source.
+export const GridCell = React.memo(function GridCell({
+  item,
+  renderCollection,
+  source,
+  dragging,
+}) {
+  return (
+    <View
+      testID={source ? `saved-cell-${item.key}` : undefined}
+      style={[styles.cell, styles.saved, dragging && styles.dimmed]}
+      onTouchStartCapture={
+        source
+          ? () => {
+              source.value = item.key;
+            }
+          : undefined
+      }
+    >
+      {renderCollection(item)}
+    </View>
+  );
+});
+
+function DropSlot({ preview }) {
+  const translate = useTranslation();
+  const accent = useLibraryAccent();
+  const { slots, to, from } = preview;
+  const slot = slots[to ?? from];
+  return (
+    <View
+      pointerEvents="none"
+      style={{
+        width: slots.length === 1 ? '100%' : '50%',
+        height: slots[from].height,
+      }}
+    >
+      <View
+        testID="pin-drop-target"
+        style={[
+          styles.drop,
+          {
+            borderColor: to == null ? libraryColors.secondaryText : accent,
+            width: slot.width - gridGap,
+            height: slot.height,
+            left: slot.x - slots[from].x + gridGap / 2,
+            top: slot.y - slots[from].y,
+          },
+        ]}
+      >
+        <SymbolView name="pin.fill" size={16} tintColor={accent} />
+        <Text style={styles.dropLabel}>{translate('pin')}</Text>
+      </View>
+    </View>
+  );
+}
+
+function FloatingCard({ preview, finger, renderCollection }) {
+  const { offsetX, offsetY, width, item } = preview;
+  const position = useAnimatedStyle(() => ({
+    transform: [
+      { translateX: finger.value.x - offsetX },
+      { translateY: finger.value.y - offsetY },
+    ],
+  }));
+  return (
+    <Animated.View
+      pointerEvents="none"
+      accessibilityElementsHidden
+      importantForAccessibility="no-hide-descendants"
+      style={[styles.floating, { width }, position]}
+    >
+      {renderCollection(item, { floating: true })}
+    </Animated.View>
+  );
+}
+
+// Keep one recognizer and the floating card outside the virtualized list.
+// Scrolling to the pinned section can unmount the original saved cell.
+export default function LibraryGrid({
+  data,
+  featured,
   active,
   renderCollection,
   onMove,
-  gap,
+  onPin,
+  inset,
   listRef,
-  viewport,
-  scrollGesture,
+  bottomInset,
+  savedHeader,
+  ...listProps
 }) {
   const layouts = useRef([]);
+  const viewport = useRef({ offset: 0, height: 0, width: 0 });
   const drag = useRef(null);
-  const scrollDelta = useSharedValue(0);
+  const source = useSharedValue(null);
+  const finger = useSharedValue({ x: 0, y: 0 });
+  const scrollGesture = useMemo(() => Gesture.Native(), []);
   const [pendingPreview, setPreview] = useState(null);
-  const keys = items.map((item) => item.key);
-  const signature = JSON.stringify(keys);
+  const signature = JSON.stringify(featured.map((item) => item.key));
   const preview =
     active && pendingPreview?.signature === signature ? pendingPreview : null;
+  const adding = preview?.from === featured.length;
   const cards = useMemo(
-    () => items.map((item) => renderCollection(item, true, items.length > 1)),
-    [items, renderCollection],
+    () =>
+      featured.map((item, pinIndex) => renderCollection(item, { pinIndex })),
+    [featured, renderCollection],
   );
-  const gridHeight = useRef(0);
+  const left = inset - gridGap / 2;
 
-  // A reload, tab switch or unmount must never commit a stale drag.
   useLayoutEffect(() => {
     setPreview(null);
     return () => {
@@ -213,136 +269,235 @@ export default function PinnedGrid({
     };
   }, [signature, active]);
 
+  useLayoutEffect(() => {
+    const current = drag.current;
+    if (
+      current?.adding &&
+      !data.some((item) => item.key === current.item.key)
+    ) {
+      drag.current = null;
+      setPreview(null);
+    }
+  }, [data]);
+
   const start = useCallback(
-    (key) => {
-      const from = items.findIndex((item) => item.key === key);
-      const slots = layouts.current.slice(0, items.length);
-      if (
-        !active ||
-        drag.current ||
-        from < 0 ||
-        items.some((_, i) => !slots[i])
-      )
+    (key, x, y) => {
+      const from = featured.findIndex((item) => item.key === key);
+      const adding = from < 0;
+      const item = adding
+        ? data.find((item) => item.key === key)
+        : featured[from];
+      if (!active || !item || drag.current || (!adding && featured.length < 2))
         return;
-      scrollDelta.value = 0;
-      const scroll = viewport.current.offset;
-      drag.current = {
-        key,
-        from,
-        to: from,
+      const slots = layouts.current.slice(0, featured.length);
+      if (featured.some((_, i) => !slots[i])) return;
+      const { offset, width } = viewport.current;
+      if (adding) slots.push(nextSlot(slots, width - 2 * left));
+      const cardWidth = (width - 2 * left) / 2 - gridGap;
+      const initial = {
+        item,
         slots,
-        scroll,
-        startScroll: scroll,
-        dx: 0,
-        dy: 0,
+        signature,
+        from: adding ? featured.length : from,
+        to: adding ? null : from,
+        width: cardWidth,
+        offsetX: adding ? cardWidth / 2 : x - inset - slots[from].x,
+        offsetY: adding
+          ? pinnedCardHeight / 2
+          : y + offset - topInset - slots[from].y,
       };
-      setPreview({ from, to: from, slots, signature });
+      drag.current = { ...initial, adding, scroll: offset, x, y };
+      setPreview(initial);
       if (getSettings().hapticsEnabled ?? true) {
         Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
       }
     },
-    [active, items, signature, viewport, scrollDelta],
+    [active, data, featured, signature, inset, left],
   );
 
-  const update = useCallback((key, dx, dy) => {
-    const current = drag.current;
-    if (!current || current.key !== key) return;
-    current.dx = dx;
-    current.dy = dy;
-    const { from, slots, scroll, startScroll } = current;
-    const to = destination(slots, from, dx, dy + scroll - startScroll);
-    if (current.to === to) return;
-    current.to = to;
-    setPreview((previous) => previous && { ...previous, to });
-  }, []);
+  const update = useCallback(
+    (x, y) => {
+      const current = drag.current;
+      if (!current) return;
+      current.x = x;
+      current.y = y;
+      const to = destination(
+        current.slots,
+        x - left,
+        y + current.scroll - topInset,
+      );
+      if (current.to === to) return;
+      current.to = to;
+      setPreview((previous) => previous && { ...previous, to });
+    },
+    [left],
+  );
 
   const finish = useCallback(
-    (key, success, dx, dy) => {
+    (success, x, y) => {
       const current = drag.current;
-      if (!current || current.key !== key) return;
-      if (success) update(key, dx, dy);
+      if (!current) return;
+      if (success) update(x, y);
       drag.current = null;
       setPreview(null);
-      if (success && current.from !== current.to)
-        onMove(key, items[current.to].key);
+      const { from, to, item, adding } = current;
+      if (!success || to == null || (to === from && !adding)) return;
+      if (adding) onPin(item.key, featured[to]?.key ?? null);
+      else onMove(item.key, featured[to].key);
     },
-    [update, onMove, items],
+    [update, onMove, onPin, featured],
   );
 
+  const pan = useCardPan(
+    active,
+    scrollGesture,
+    source,
+    finger,
+    start,
+    update,
+    finish,
+  );
   const dragging = !!preview;
   useEffect(() => {
     if (!dragging) return;
     const timer = setInterval(() => {
       const current = drag.current;
-      const height = viewport.current.height - viewport.current.bottomInset;
+      const height = viewport.current.height - bottomInset;
       if (!current || height <= 0) return;
-      const { key, slots, from, dx, dy, scroll, startScroll } = current;
-      const center = slots[from].y + slots[from].height / 2 + dy - startScroll;
-      const step = center < 44 ? -10 : center > height - 44 ? 10 : 0;
-      if (!step) return;
-      const max = Math.max(0, gridHeight.current + 16 - height);
-      if (step > 0 && scroll >= max) return;
+      const { slots, x, y, scroll } = current;
+      const last = slots.at(-1);
+      const max = Math.max(0, last.y + last.height + topInset * 2 - height);
+      const step =
+        y < 48 ? -Math.max(10, (scroll - max) / 12) : y > height - 48 ? 10 : 0;
+      if (!step || (step > 0 && scroll >= max)) return;
       const next =
         step < 0 ? Math.max(0, scroll + step) : Math.min(max, scroll + step);
       if (next === scroll) return;
       current.scroll = next;
-      scrollDelta.value = next - startScroll;
       listRef.current?.scrollToOffset({ offset: next, animated: false });
-      update(key, dx, dy);
+      update(x, y);
     }, 28);
     return () => clearInterval(timer);
-  }, [dragging, viewport, scrollDelta, listRef, update]);
+  }, [dragging, bottomInset, listRef, update]);
 
-  const step = (key, offset) => {
-    const index = keys.indexOf(key);
-    if (!drag.current && index >= 0 && keys[index + offset])
-      onMove(key, keys[index + offset]);
-  };
+  const renderItem = useCallback(
+    ({ item }) => (
+      <GridCell
+        item={item}
+        renderCollection={renderCollection}
+        source={source}
+        dragging={preview?.item.key === item.key}
+      />
+    ),
+    [renderCollection, source, preview?.item.key],
+  );
 
   return (
-    <View
-      testID="library-featured"
-      style={[styles.grid, { marginHorizontal: -gap / 2, rowGap: gap }]}
-      onLayout={({ nativeEvent }) => {
-        gridHeight.current = nativeEvent.layout.height;
-      }}
-    >
-      {items.map((item, index) => (
-        <PinCell
-          key={item.key}
-          item={item}
-          index={index}
-          count={items.length}
-          gap={gap}
-          scrollGesture={scrollGesture}
-          scrollDelta={scrollDelta}
-          preview={preview}
-          onLayout={(slot, layout) => {
-            layouts.current[slot] = layout;
-          }}
-          onStart={start}
-          onUpdate={update}
-          onFinish={finish}
-          onStep={step}
-        >
-          {cards[index]}
-        </PinCell>
-      ))}
-    </View>
+    <GestureDetector gesture={pan}>
+      <View
+        testID="library-viewport"
+        collapsable={false}
+        style={styles.viewport}
+        onTouchStartCapture={() => {
+          source.value = null;
+        }}
+        onLayout={({ nativeEvent: { layout } }) => {
+          viewport.current.height = layout.height;
+          viewport.current.width = layout.width;
+        }}
+      >
+        <GestureDetector gesture={scrollGesture}>
+          <FlatList
+            {...listProps}
+            ref={listRef}
+            onScroll={({ nativeEvent }) => {
+              viewport.current.offset = nativeEvent.contentOffset.y;
+            }}
+            scrollEventThrottle={16}
+            scrollEnabled={!dragging}
+            showsVerticalScrollIndicator={false}
+            contentContainerStyle={{
+              paddingHorizontal: inset,
+              paddingBottom: bottomInset + 16,
+              paddingTop: topInset,
+            }}
+            data={data}
+            numColumns={2}
+            renderItem={renderItem}
+            ListHeaderComponent={
+              <>
+                {(featured.length > 0 || adding) && (
+                  <View testID="library-featured" style={styles.grid}>
+                    {featured.map((item, i) => (
+                      <PinCell
+                        key={item.key}
+                        item={item}
+                        index={i}
+                        source={featured.length > 1 ? source : null}
+                        preview={preview}
+                        onLayout={(slot, layout) => {
+                          layouts.current[slot] = layout;
+                        }}
+                      >
+                        {cards[i]}
+                      </PinCell>
+                    ))}
+                    {adding && <DropSlot preview={preview} />}
+                  </View>
+                )}
+                {savedHeader}
+              </>
+            }
+          />
+        </GestureDetector>
+        {preview && (
+          <FloatingCard
+            preview={preview}
+            finger={finger}
+            renderCollection={renderCollection}
+          />
+        )}
+      </View>
+    </GestureDetector>
   );
 }
 
 const styles = StyleSheet.create({
-  grid: { flexDirection: 'row', flexWrap: 'wrap', marginBottom: 18 },
-  cell: { width: '50%' },
-  dragging: { zIndex: 1, opacity: 0.92 },
-  handle: {
+  viewport: { flex: 1 },
+  grid: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    marginHorizontal: -gridGap / 2,
+    rowGap: gridGap,
+    marginBottom: 18,
+  },
+  cell: { width: '50%', paddingHorizontal: gridGap / 2 },
+  saved: { paddingBottom: 18 },
+  hidden: { opacity: 0 },
+  dimmed: { opacity: 0.35 },
+  drop: {
+    position: 'absolute',
+    borderRadius: 12,
+    borderWidth: 1,
+    borderStyle: 'dashed',
+    flexDirection: 'row',
+    justifyContent: 'center',
+    alignItems: 'center',
+    gap: 6,
+  },
+  dropLabel: {
+    color: libraryColors.text,
+    fontSize: 14,
+    fontWeight: '600',
+    flexShrink: 1,
+  },
+  floating: {
     position: 'absolute',
     top: 0,
-    bottom: 0,
-    width: 44,
-    justifyContent: 'center',
-    alignItems: 'flex-end',
-    paddingRight: 5,
+    left: 0,
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 5 },
+    shadowOpacity: 0.38,
+    shadowRadius: 10,
   },
 });
