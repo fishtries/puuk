@@ -5,6 +5,7 @@ import { normalizeTrack } from '../../shared/domain/trackAdapter';
 import { getBackgroundDownloadStatus } from '../../offline/downloads/runtime';
 import { overlayFavorites } from '../../offline/collections/runtime';
 import { getRatingOverlay } from '../../offline/outbox/runtime';
+import { recheckPlayableFiles } from '../../offline/playableFiles';
 import {
   excludedDownloads,
   FAVORITES_COLLECTION,
@@ -109,6 +110,23 @@ function collectionWithProgress(item, { states, excluded, rows }, section) {
 }
 
 async function updateCollections(session, index, previous, { ids: notified, verify, rebuild }) {
+  const files = index.files;
+  if (verify && previous && !notified.size && !rebuild.size && !index.excluded.size &&
+      files?.initialized && !files.dirty.size &&
+      previous.every(item => item.progress.ready === item.progress.total)) {
+    // This watch only receives IDs from this membership. With no exclusions
+    // every unique track must have a file, including repeated playlist rows.
+    if (files.rows.size === index.membership.size) {
+      await recheckPlayableFiles(files, files.dirty);
+      if (!files.current()) return previous;
+      if (!files.dirty.size && files.rows.size === index.membership.size) return previous;
+    }
+    // A partial watch cannot identify an unreported missing ID. Rebuild it.
+    if (files.rows.size !== index.membership.size) {
+      files.close();
+      index.files = null;
+    }
+  }
   const ids = previous && !verify ? notified : index.membership.keys();
   const visible = [...ids].filter(id => index.membership.has(id) && !index.excluded.has(id));
   let collections = previous;
@@ -204,7 +222,7 @@ export default function useDownloaded(enabled = true, { includeStorageStatus = t
             const excluded = await excludedDownloads(owner);
             if (!current()) continue;
             if (full) index.excluded = excluded;
-            else {
+            else if (excluded.size || index.excluded.size) {
               const ids = changes.verify ? index.membership.keys() : changes.ids;
               for (const id of ids) {
                 if (!index.membership.has(id) || excluded.has(id) === index.excluded.has(id)) continue;
@@ -213,6 +231,7 @@ export default function useDownloaded(enabled = true, { includeStorageStatus = t
                 if (excluded.has(id)) index.excluded.add(id);
                 else index.excluded.delete(id);
               }
+              if (changes.verify) index.excluded = excluded;
             }
           }
           if (checkAll || changes.ids.size) {

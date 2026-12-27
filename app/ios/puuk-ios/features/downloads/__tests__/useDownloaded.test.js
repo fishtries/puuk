@@ -6,6 +6,7 @@ let mockSession = { activationId: 'a' },
   mockStatus = 'available';
 let mockAppActive = true;
 jest.mock('../../../hooks/useAppActive', () => () => mockAppActive);
+jest.mock('../../../offline/playableFiles', () => ({ recheckPlayableFiles: jest.fn() }));
 jest.mock('../../../shared/api/api', () => ({ SERVER_URL: 'https://puuk.app' }));
 jest.mock('../../../offline', () => ({
   excludedDownloads: jest.fn(async () => new Set()),
@@ -250,8 +251,87 @@ describe('playback notifications', () => {
     await act(async () => {
       tree = TestRenderer.create(<Probe includeStorageStatus={includeStorageStatus} render={render} />);
     });
+    const files = collectionProgress.mock.lastCall?.[2];
+    const membership = require('../../../offline').watchPlayableFiles.mock.lastCall?.[1];
     jest.clearAllMocks();
+    return { files, membership };
   }
+
+  describe('fully verified library', () => {
+    const { recheckPlayableFiles } = require('../../../offline/playableFiles');
+    async function verified() {
+      const { files, membership } = await open(true);
+      files.initialized = true;
+      files.rows = new Map([...ready].map(id => [id, { track_id: id }]));
+      return { files, membership };
+    }
+
+    test('history checks all files and storage while retaining the fully ready projection', async () => {
+      const { files, membership } = await verified();
+      const keys = jest.spyOn(membership, 'keys');
+      await emit(history);
+      await emit(lastPlayed);
+      await emit({ type: 'outbox-settled', settled: [{ kind: 'feedback', state: 'synced' }] });
+      expect(recheckPlayableFiles).toHaveBeenCalledTimes(3);
+      expect(recheckPlayableFiles).toHaveBeenCalledWith(files, files.dirty);
+      expect(keys).not.toHaveBeenCalled();
+      expect(collectionProgress).not.toHaveBeenCalled();
+      expect(readStorageBudget).toHaveBeenCalledTimes(3);
+      expect(readOfflineWaveStatus).toHaveBeenCalledTimes(3);
+      expect(render).not.toHaveBeenCalled();
+    });
+
+    test('a mismatch during verification updates every copy of the lost track', async () => {
+      await verified();
+      recheckPlayableFiles.mockImplementationOnce(async (_, dirty) => {
+        ready.delete('b');
+        dirty.add('b');
+      });
+      await emit(history);
+      expect(latest().collections[1].progress.ready).toBe(1);
+      expect(latest().collections[0].progress.ready).toBe(1);
+    });
+
+    test('a row disappearing during verification requires a fresh watch', async () => {
+      const { files } = await verified();
+      recheckPlayableFiles.mockImplementationOnce(async () => { files.rows.delete('0'); });
+      await emit(history);
+      expect(files.close).toHaveBeenCalledTimes(1);
+      expect(collectionProgress.mock.lastCall[2]).not.toBe(files);
+    });
+
+    test('stale file records for excluded tracks cannot cover a missing visible track', async () => {
+      excluded.add('0');
+      const { files } = await verified();
+      files.rows.delete('b');
+      ready.delete('b');
+      await emit(history);
+      expect(recheckPlayableFiles).not.toHaveBeenCalled();
+      expect(collectionProgress).toHaveBeenCalledWith(mockSession, ['b'], files);
+      expect(latest().collections[1].progress).toMatchObject({ ready: 0, total: 2 });
+    });
+
+    test('an already dirty watch bypasses the short path for a silent version change', async () => {
+      const { files } = await verified();
+      files.dirty.add('0');
+      ready.delete('0');
+      await emit(history);
+      expect(recheckPlayableFiles).not.toHaveBeenCalled();
+      expect(latest().collections.map(c => c.progress.ready)).toEqual([0, 2]);
+    });
+
+    test('a closed watch cannot restart collection work after its native reply', async () => {
+      const { files } = await verified();
+      let finish;
+      recheckPlayableFiles.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+      await emit(history);
+      await act(async () => tree.update(<Probe enabled={false} render={render} />));
+      expect(files.close).toHaveBeenCalledTimes(1);
+      await act(async () => finish());
+      expect(collectionProgress).not.toHaveBeenCalled();
+      expect(readStorageBudget).not.toHaveBeenCalled();
+    });
+  });
 
   test.each([false, true])('checks files without reloading or rendering unchanged data (storage %s)', async storage => {
     await open(storage);
