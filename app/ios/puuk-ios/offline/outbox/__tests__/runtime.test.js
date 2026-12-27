@@ -221,7 +221,7 @@ test('startup reads the durable overlay and reconnect drains before publishing t
   expect(saveCollection).toHaveBeenCalledWith(ownerA, expect.anything(), {
     title: 'Favorites',
     tracks: [track],
-  });
+  }, { captureRetention: true, guard: expect.any(Function) });
   expect(mockChanges.slice(-3).map(({ type }) => type)).toEqual([
     'outbox-settled',
     'ratings-refreshed',

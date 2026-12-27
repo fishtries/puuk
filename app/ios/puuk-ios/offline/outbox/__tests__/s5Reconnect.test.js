@@ -165,7 +165,7 @@ test('startup reads the durable overlay and reconnect drains before publishing t
   expect(saveCollection).toHaveBeenCalledWith(ownerA, expect.anything(), {
     title: 'Favorites',
     tracks: [track],
-  });
+  }, { captureRetention: true, guard: expect.any(Function) });
   expect(mockChanges.slice(-3).map(({ type }) => type)).toEqual([
     'outbox-settled',
     'ratings-refreshed',
@@ -329,7 +329,9 @@ test('integrated reconnect shares the fresh Favorites GET after the PUT complete
       expect.objectContaining({ snapshotTracks: [track], expectedUpdatedAt: 100 }),
     );
     expect(saveOfflineCollection).toHaveBeenCalledTimes(1);
-    expect(probeReadyVersions).toHaveBeenCalledWith(ownerA, [remote], expect.objectContaining({ session: ownerA }));
+    expect(probeReadyVersions).toHaveBeenCalledWith(
+      ownerA, [remote], expect.objectContaining({ session: ownerA }), { fresh: true },
+    );
   } finally {
     stopCollections();
   }

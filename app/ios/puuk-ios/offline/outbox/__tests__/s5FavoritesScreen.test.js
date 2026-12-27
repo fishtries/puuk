@@ -161,7 +161,7 @@ test('startup reads the durable overlay and reconnect drains before publishing t
   expect(saveCollection).toHaveBeenCalledWith(ownerA, expect.anything(), {
     title: 'Favorites',
     tracks: [track],
-  });
+  }, { captureRetention: true, guard: expect.any(Function) });
   expect(mockChanges.slice(-3).map(({ type }) => type)).toEqual([
     'outbox-settled',
     'ratings-refreshed',
@@ -359,7 +359,7 @@ function libraryWithListeningProvider(props) {
     React.createElement(LibraryScreen, props));
 }
 
-test('Library shows the saved overlay while the in-flight rating attempt blocks Favorites GET', async () => {
+test('Library shows the saved overlay and shares the outbox Favorites GET after the PUT', async () => {
   jest.useRealTimers();
   const React = require('react');
   const TestRenderer = require('react-test-renderer');
@@ -371,20 +371,23 @@ test('Library shows the saved overlay while the in-flight rating attempt blocks 
   index.subscribeOfflineIndex = () => () => {};
   await setLocalRating(ownerA, { id: 'one', title: 'Local song' }, 'like');
   stop = startOutboxSync();
+  const fresh = [{ id: 'one' }, { id: 'two' }, { id: 'three' }];
   let releasePut;
   authFetch.mockImplementation((url, { method, body } = {}) => method === 'PUT'
     ? new Promise(resolve => { releasePut = () => resolve(response({ ...body, status: 'ok', track_id: 'one', applied: true })); })
-    : Promise.resolve(response([])));
+    : Promise.resolve(response(url.endsWith('/api/favorites') ? fresh : [])));
   reconnect();
   await flush();
   let renderer;
-  const favoritesReads = () => authFetch.mock.calls.filter(([url, options]) => url === '/api/favorites' && (options?.method || 'GET') === 'GET');
+  const favoritesReads = () => authFetch.mock.calls.filter(([url, options]) =>
+    url.endsWith('/api/favorites') && (options?.method || 'GET') === 'GET');
   try {
     await act(async () => { renderer = TestRenderer.create(libraryWithListeningProvider({ currentUser: { id: 1 }, navigation: { navigate() {} } })); });
     expect(renderer.root.findAll(node => node.type === 'Text' && node.props.children === '2 tracks')).toHaveLength(1);
     expect(favoritesReads()).toHaveLength(0);
     await act(async () => { releasePut(); await flush(); });
-    expect(favoritesReads()).toHaveLength(1);
+    expect(favoritesReads().map(([url]) => url)).toEqual([ownerA.owner.origin + '/api/favorites']);
+    expect(renderer.root.findAll(node => node.type === 'Text' && node.props.children === '3 tracks')).toHaveLength(1);
   } finally {
     if (renderer) await act(async () => renderer.unmount());
     releasePut();

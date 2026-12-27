@@ -158,7 +158,7 @@ async function fetchRatings(job) {
     };
     return await Promise.race([
       Promise.all([
-        fetchFavorites(session.owner, options, session.owner.origin + '/api/favorites').then(snapshot),
+        fetchFavorites(session.owner, options, session.owner.origin + '/api/favorites', 'outbox').then(snapshot),
         readDislikes().then(snapshot),
       ]),
       timeout,
@@ -202,13 +202,15 @@ async function refreshRatings(job, feedbackOnly) {
   if (!current(job)) return;
   // Persist the authoritative base. Readers reapply the durable overlay even after restart.
   favoritesSnapshotRevision += 1;
+  const isCurrent = captureFavoritesSnapshotGuard(session);
+  let savedSnapshot;
   if (!unchanged) {
-    const saved = await saveCollection(session, FAVORITES_COLLECTION, {
+    savedSnapshot = await saveCollection(session, FAVORITES_COLLECTION, {
       title: 'Favorites',
       tracks: favorites,
-    });
+    }, { captureRetention: true, guard: () => current(job) && isCurrent() });
     if (!current(job)) return;
-    if (!saved) throw new Error('Could not save rating snapshot');
+    if (!savedSnapshot) throw new Error('Could not save rating snapshot');
     await outbox.reconcileRatings(session, reconciled, favoriteIds, dislikes);
     if (!current(job)) return;
   }
@@ -216,7 +218,6 @@ async function refreshRatings(job, feedbackOnly) {
   const ratings = await getRatingOverlay(session);
   if (!current(job)) return;
   const unchangedPlayback = Boolean(unchanged && !ratings.length);
-  const isCurrent = captureFavoritesSnapshotGuard(session);
   job.hasRefreshed = true;
   notify(job, {
     type: 'ratings-refreshed',
@@ -229,7 +230,7 @@ async function refreshRatings(job, feedbackOnly) {
   });
   // Keep version hints for the collection pass sharing this drain. The
   // durable display DTO deliberately does not contain content_version.
-  return { unchangedPlayback, isCurrent, favorites };
+  return { unchangedPlayback, isCurrent, favorites, savedSnapshot };
 }
 
 function schedule(job, dueAt) {
