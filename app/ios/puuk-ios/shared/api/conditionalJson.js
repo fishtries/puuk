@@ -63,42 +63,131 @@ export async function fetchConditionalJson(endpoint, options, previous = null) {
 // that normalize tracks, apply local ratings or mutate the catalog cache.
 const MAX_FAVORITES_CHARS = 2 * 1024 * 1024;
 let favorites;
+let pendingRatings;
 let sequence = 0;
+// A new request owns the next ETag, but a failed background refresh must
+// not discard a useful response from Home on an otherwise empty device.
+let minimumPreview = 0;
 
 export function clearFavoritesResponse({ serverUrl, userId } = {}) {
   // A targeted catalog clear may belong to a different server or account.
   const profile = activeProfile();
   if (profile && serverUrl && profile.origin !== serverUrl) return;
   if (profile && userId != null && profile.userId !== String(userId).trim()) return;
-  sequence++;
+  minimumPreview = ++sequence;
   favorites = null;
+  pendingRatings = null;
 }
 
 addSessionListener?.(() => clearFavoritesResponse());
 
-export async function fetchFavorites(owner, options, endpoint = FAVORITES) {
+async function readFavorites(endpoint, options, profile, request, share) {
+  const previous = favorites;
+  // A 304 without its matching body retries through the unconditional path.
+  // Require revalidation for that GET and for requests without a profile.
+  const { response, validator, notModified } = await fetchConditionalJson(
+    endpoint, { ...options, headers: { ...options?.headers, 'Cache-Control': 'no-cache' } },
+    previous?.validator,
+  );
+  if (notModified) {
+    assertCurrent(validator, options?.signal);
+    minimumPreview = Math.max(minimumPreview, request);
+    return { tracks: JSON.parse(previous.text), text: previous.text };
+  }
+  if (request === sequence) favorites = null;
+  if (!response.ok) {
+    if (response.status === 401) minimumPreview = Math.max(minimumPreview, request);
+    throw Object.assign(new Error(`HTTP ${response.status}`), { status: response.status });
+  }
+  const text = validator || (share && typeof response.text === 'function') ? await response.text() : null;
+  const tracks = text === null ? await response.json() : JSON.parse(text);
+  assertCurrent(profile, options?.signal);
+  if (Array.isArray(tracks)) {
+    minimumPreview = Math.max(minimumPreview, request);
+    if (validator && request === sequence && text.length <= MAX_FAVORITES_CHARS) {
+      favorites = { validator, text };
+    }
+  }
+  return { tracks, text };
+}
+
+// Home can leave without cancelling a rating refresh. If the refresh itself
+// stops, the still-visible shelf can retry with its own signal and policy.
+async function waitForRatings(pending, signal) {
+  let cancel;
+  const aborted = new Promise(resolve => { cancel = () => resolve(null); });
+  signal?.addEventListener('abort', cancel, { once: true });
+  pending.signal?.addEventListener('abort', cancel, { once: true });
+  try {
+    const result = await Promise.race([pending.promise, aborted]);
+    return result?.text ?? null;
+  } catch (error) {
+    if (error?.status === 401) throw error;
+    return null;
+  } finally {
+    signal?.removeEventListener('abort', cancel);
+    pending.signal?.removeEventListener('abort', cancel);
+  }
+}
+
+function assertPreviewCurrent(profile, signal, request) {
+  assertCurrent(profile, signal);
+  if (request < minimumPreview) {
+    throw Object.assign(new Error('Favorites refresh superseded'), { name: 'AbortError' });
+  }
+}
+
+function checkedProfile(owner) {
   const profile = activeProfile();
   if (profile && (owner.origin !== profile.origin || String(owner.userId) !== profile.userId)) {
     throw Object.assign(new Error('Favorites owner changed'), { name: 'AbortError' });
   }
-  const previous = favorites;
+  return profile;
+}
+
+// The preview can be superseded after the GET, while its catalog file is
+// being written. Keep the same revision guard through the final publication.
+export async function fetchFavoritesPreview(owner, options) {
+  const profile = checkedProfile(owner);
+  const signal = options?.signal;
+  assertCurrent(profile, signal);
+  const pending = pendingRatings;
+  let request;
+  let tracks;
+  if (pending && !pending.signal?.aborted &&
+      pending.request === sequence && sameProfile(pending.profile, profile)) {
+    const text = await waitForRatings(pending, signal);
+    assertPreviewCurrent(profile, signal, pending.request);
+    if (text !== null) {
+      request = pending.request;
+      tracks = JSON.parse(text);
+    }
+  }
+  if (request == null) {
+    request = ++sequence;
+    tracks = (await readFavorites(FAVORITES, options, profile, request, false)).tracks;
+    assertPreviewCurrent(profile, signal, request);
+  }
+  return {
+    tracks,
+    isCurrent: () => request >= minimumPreview && !signal?.aborted &&
+      (!profile || sameProfile(profile, activeProfile())),
+  };
+}
+
+export async function fetchFavorites(owner, options, endpoint = FAVORITES, purpose) {
+  const profile = checkedProfile(owner);
+  const signal = options?.signal;
+  assertCurrent(profile, signal);
+  // Only the outbox can provide a shared read. It always starts a fresh GET
+  // after draining mutations, even if an earlier preview is still loading.
+  const share = purpose === 'outbox' && profile && endpoint === profile.origin + FAVORITES;
   const request = ++sequence;
-  const { response, validator, notModified } = await fetchConditionalJson(
-    endpoint, options, previous?.validator,
-  );
-  if (notModified) {
-    assertCurrent(validator, options?.signal);
-    return JSON.parse(previous.text);
+  const promise = readFavorites(endpoint, options, profile, request, share);
+  if (share) pendingRatings = { request, profile, signal, promise };
+  try {
+    return (await promise).tracks;
+  } finally {
+    if (pendingRatings?.request === request) pendingRatings = null;
   }
-  if (request === sequence) favorites = null;
-  if (!response.ok) {
-    throw Object.assign(new Error(`HTTP ${response.status}`), { status: response.status });
-  }
-  const text = validator ? await response.text() : null;
-  const tracks = validator ? JSON.parse(text) : await response.json();
-  assertCurrent(profile, options?.signal);
-  if (validator && request === sequence && Array.isArray(tracks) && text.length <= MAX_FAVORITES_CHARS) {
-    favorites = { validator, text };
-  }
-  return tracks;
 }

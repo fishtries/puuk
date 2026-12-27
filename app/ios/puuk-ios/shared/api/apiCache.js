@@ -6,7 +6,7 @@
 
 import { File } from 'expo-file-system';
 import { authFetch, SERVER_URL, getSavedUser, addAuthListener } from './api';
-import { clearFavoritesResponse, fetchFavorites } from './conditionalJson';
+import { clearFavoritesResponse, fetchFavorites, fetchFavoritesPreview } from './conditionalJson';
 import { getTrackId, normalizeTrack } from '../domain/trackAdapter';
 import { migrateDocumentCache } from '../storage/cacheDirectory';
 
@@ -42,6 +42,7 @@ const memoryCache = new Map(); // cacheKey => { version, savedAt, serverUrl, use
 const inFlightRequests = new Map(); // cacheKey => Promise
 const inFlightAbortControllers = new Map(); // cacheKey => AbortController
 const requestEpochs = new Map(); // cacheKey => number
+const favoriteMoves = new Map();
 const userClearGenerations = new Map();
 const namespaceGenerations = new Map(); // userId => number
 let globalEpochCounter = 0;
@@ -270,6 +271,7 @@ export const setCachedCatalog = async (key, data, options = {}) => {
 
   const isInvalidated = () => {
     if (options.signal?.aborted) return true;
+    if (options.previewCurrent && !options.previewCurrent()) return true;
     if ((namespaceGenerations.get(namespace) || 0) !== namespaceGeneration) return true;
     if (options.expectedNamespace && (namespaceGenerations.get(options.expectedNamespace) || 0) !== options.expectedNamespaceGeneration) return true;
     if (cacheClearGeneration !== startGlobalGen) return true;
@@ -285,6 +287,11 @@ export const setCachedCatalog = async (key, data, options = {}) => {
     return null;
   }
 
+  // A direct edit (like, metadata, deletion) supersedes any earlier preview.
+  if (key === 'favorites' && options.expectedClearGeneration == null) {
+    clearFavoritesResponse({ serverUrl, userId });
+  }
+
   const cacheKey = getCacheKey(key, serverUrl, userId);
   const entry = {
     version: CATALOG_CACHE_VERSION,
@@ -294,6 +301,8 @@ export const setCachedCatalog = async (key, data, options = {}) => {
     data,
   };
 
+  let move;
+  let releaseMove;
   try {
     ensureCacheDir();
     const targetFile = getCacheFile(cacheKey);
@@ -302,6 +311,15 @@ export const setCachedCatalog = async (key, data, options = {}) => {
 
     const jsonStr = JSON.stringify(entry);
     await tempFile.write(jsonStr);
+
+    // Serialize only the final replacement of this profile's favorites file.
+    // A cancelled move must finish cleanup before a newer edit takes its place.
+    if (key === 'favorites') {
+      const prior = favoriteMoves.get(cacheKey);
+      move = new Promise(resolve => { releaseMove = resolve; });
+      favoriteMoves.set(cacheKey, move);
+      if (prior) await prior;
+    }
 
     // Проверяем актуальность перед перемещением файла в целевой
     if (isInvalidated()) {
@@ -341,6 +359,11 @@ export const setCachedCatalog = async (key, data, options = {}) => {
   } catch (err) {
     console.warn(`[apiCache] Error writing cache for ${key}:`, err?.message);
     return null;
+  } finally {
+    if (move) {
+      if (favoriteMoves.get(cacheKey) === move) favoriteMoves.delete(cacheKey);
+      releaseMove();
+    }
   }
 
   return entry;
@@ -614,7 +637,11 @@ export const fetchCatalogWithCache = async (endpoint, options = {}) => {
 
   if (validCached) {
     if (typeof options.onData === 'function') {
-      options.onData(validCached.data, { fromCache: true, isStale: validCached.isStale });
+      options.onData(validCached.data, {
+        fromCache: true,
+        isStale: validCached.isStale,
+        ...(key === 'favorites' && { savedAt: validCached.savedAt }),
+      });
     }
     if (typeof options.onCachedData === 'function') {
       options.onCachedData(validCached.data);
@@ -730,8 +757,19 @@ export const fetchCatalogWithCache = async (endpoint, options = {}) => {
       }
       const request = { signal: internalAbortController.signal };
       let raw;
+      let previewCurrent;
       if (endpoint === '/api/favorites' && key === 'favorites' && userId != null) {
-        raw = await fetchFavorites({ origin: serverUrl, userId }, request);
+        const owner = { origin: serverUrl, userId };
+        if (options.favoritesPreview && !forceRefresh) {
+          const preview = await fetchFavoritesPreview(owner, request);
+          raw = preview.tracks;
+          previewCurrent = () => requestEpochs.get(cacheKey) === currentEpoch && preview.isCurrent();
+          if (!previewCurrent()) {
+            throw Object.assign(new Error('Favorites preview superseded'), { name: 'AbortError' });
+          }
+        } else {
+          raw = await fetchFavorites(owner, request);
+        }
       } else {
         const response = await authFetch(endpoint, request);
         if (!response.ok) {
@@ -770,7 +808,12 @@ export const fetchCatalogWithCache = async (endpoint, options = {}) => {
         expectedNamespace: namespace,
         expectedNamespaceGeneration: startNamespaceGen,
         signal: internalAbortController.signal,
+        previewCurrent,
       });
+
+      if (previewCurrent && !previewCurrent()) {
+        throw Object.assign(new Error('Favorites preview superseded'), { name: 'AbortError' });
+      }
 
       // Повторно проверяем актуальность ПОСЛЕ завершения асинхронного сохранения в кэш
       if (

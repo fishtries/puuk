@@ -155,6 +155,116 @@ describe('utils/apiCache - Local catalog cache & SWR', () => {
     resetMemoryCache();
   });
 
+  it.each(['preview', 'ordinary', 'forced', 'edit'])('isolates the %s catalog read from rating writes', async mode => {
+    getCachedUser.mockReturnValue({ id: 10 });
+    const owner = { origin: SERVER_URL, userId: 10 };
+    const path = '/api/favorites';
+    const options = { key: 'favorites', userId: 10, serverUrl: SERVER_URL };
+    const response = id => ({
+      ok: true, status: 200, text: async () => JSON.stringify([{ id }]),
+      json: async () => [{ id }],
+    });
+    let release;
+    authFetch.mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
+    if (mode === 'ordinary' || mode === 'forced') authFetch.mockResolvedValueOnce(response('new'));
+    const outbox = fetchFavorites(owner, {}, SERVER_URL + path, 'outbox');
+    const catalog = fetchCatalogWithCache(path, {
+      ...options, favoritesPreview: mode !== 'ordinary', forceRefresh: mode === 'forced',
+    });
+    await Promise.resolve();
+    if (mode === 'edit') await setCachedCatalog('favorites', [{ id: 'edited' }], options);
+    release(response('initial'));
+    if (mode === 'edit') await expect(catalog).rejects.toMatchObject({ name: 'AbortError' });
+    else expect((await catalog).data).toEqual([{ id: mode === 'preview' ? 'initial' : 'new' }]);
+    expect(await outbox).toEqual([{ id: 'initial' }]);
+    expect(authFetch).toHaveBeenCalledTimes(['preview', 'edit'].includes(mode) ? 1 : 2);
+    const cached = await getCachedCatalog('favorites', options);
+    expect(cached.data).toEqual([{ id: mode === 'edit' ? 'edited' : mode === 'preview' ? 'initial' : 'new' }]);
+  });
+
+  it.each(['forced refresh', 'local edit', 'cancel'])('does not publish a late home preview after %s', async cause => {
+    getCachedUser.mockReturnValue({ id: 10 });
+    const path = '/api/favorites';
+    const owner = { origin: SERVER_URL, userId: 10 };
+    const options = { key: 'favorites', userId: 10, serverUrl: SERVER_URL, favoritesPreview: true };
+    const controller = new AbortController();
+    const onData = jest.fn();
+    const fresh = [{ id: 'after' }];
+    let release;
+    authFetch.mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
+    const outbox = fetchFavorites(owner, {}, SERVER_URL + path, 'outbox');
+    const shelf = fetchCatalogWithCache(path, { ...options, signal: controller.signal, onData });
+    await Promise.resolve();
+    expect(authFetch).toHaveBeenCalledTimes(1);
+    if (cause === 'cancel') controller.abort();
+    if (cause === 'forced refresh') {
+      authFetch.mockResolvedValueOnce({ ok: true, status: 200, json: async () => fresh });
+      await fetchCatalogWithCache(path, { ...options, forceRefresh: true });
+    }
+    if (cause === 'local edit') await setCachedCatalog('favorites', fresh, options);
+    release({ ok: true, status: 200, text: async () => '[{"id":"before"}]' });
+    await expect(shelf).rejects.toMatchObject({ name: 'AbortError' });
+    expect(await outbox).toEqual([{ id: 'before' }]);
+    expect(onData).not.toHaveBeenCalled();
+    const file = getCacheFile(getCacheKey('favorites', SERVER_URL, 10));
+    if (cause === 'cancel') expect(file.exists).toBe(false);
+    else expect(JSON.parse(await file.text()).data).toEqual(fresh);
+  });
+
+  it('publishes a successful first Home read when a later outbox refresh failed', async () => {
+    getCachedUser.mockReturnValue({ id: 10 });
+    const owner = { origin: SERVER_URL, userId: 10 };
+    const path = '/api/favorites';
+    const onData = jest.fn();
+    const options = { key: 'favorites', userId: 10, serverUrl: SERVER_URL, favoritesPreview: true, onData };
+    const fresh = [{ id: 'saved' }];
+    let release;
+    authFetch.mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
+    const shelf = fetchCatalogWithCache(path, options);
+    await Promise.resolve();
+    authFetch.mockResolvedValueOnce({ ok: false, status: 503 });
+    await expect(fetchFavorites(owner, {}, SERVER_URL + path, 'outbox')).rejects.toMatchObject({ status: 503 });
+    release({ ok: true, status: 200, json: async () => fresh });
+    expect((await shelf).data).toEqual(fresh);
+    expect(onData).toHaveBeenCalledWith(fresh, { fromCache: false, isStale: false });
+    expect((await getCachedCatalog('favorites', options)).data).toEqual(fresh);
+    expect(authFetch).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(['write', 'move'])('preserves a local edit during a delayed preview file %s', async phase => {
+    getCachedUser.mockReturnValue({ id: 10 });
+    const options = { key: 'favorites', userId: 10, serverUrl: SERVER_URL, favoritesPreview: true };
+    const onData = jest.fn();
+    const original = MockFile.prototype[phase];
+    let started;
+    const writing = new Promise(resolve => { started = resolve; });
+    let finish;
+    const pending = new Promise(resolve => { finish = resolve; });
+    const delayed = jest.spyOn(MockFile.prototype, phase).mockImplementationOnce(async function (value) {
+      started();
+      await pending;
+      return original.call(this, value);
+    });
+    try {
+      authFetch.mockResolvedValueOnce({ ok: true, status: 200, json: async () => [{ id: 'old' }] });
+      const shelf = fetchCatalogWithCache('/api/favorites', { ...options, onData });
+      await writing;
+      const data = [{ id: 'edited' }];
+      const edit = setCachedCatalog('favorites', data, options);
+      await Promise.resolve();
+      finish();
+      await expect(shelf).rejects.toMatchObject({ name: 'AbortError' });
+      await edit;
+      expect(onData).not.toHaveBeenCalled();
+      expect((await getCachedCatalog('favorites', options)).data).toEqual(data);
+      const file = getCacheFile(getCacheKey('favorites', SERVER_URL, 10));
+      expect(JSON.parse(await file.text()).data).toEqual(data);
+    } finally {
+      finish();
+      delayed.mockRestore();
+    }
+  });
+
   it('revalidates the original favorites through a catalog refresh and keeps tags off disk', async () => {
     const owner = { origin: SERVER_URL, userId: 10 };
     const key = 'favorites';
