@@ -47,5 +47,45 @@ func testMediaFiles() throws {
   }
 }
 
+func testDirectoryBytes() throws {
+  let fs = FileManager.default
+  let root = fs.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+  let media = root.appendingPathComponent("media", isDirectory: true)
+  try fs.createDirectory(at: media, withIntermediateDirectories: true)
+  defer { try? fs.removeItem(at: root) }
+  func check(_ expected: Int) throws {
+    let size = try MediaFileCheck.directoryBytes(in: media.path)
+    precondition(size == expected)
+  }
+  func requireFallback(_ url: URL) throws {
+    do {
+      _ = try MediaFileCheck.directoryBytes(in: url.path)
+      preconditionFailure("Incomplete or non-flat directory must use the recursive fallback")
+    } catch MediaFileCheck.CheckError.unavailable {}
+  }
+  try check(0)
+  let track = media.appendingPathComponent("a.mp3")
+  try Data([1, 2, 3]).write(to: track)
+  try Data([4, 5]).write(to: media.appendingPathComponent(".hidden"))
+  try Data([6]).write(to: media.appendingPathComponent("обложка 🎵.jpg"))
+  try Data().write(to: media.appendingPathComponent(String(repeating: "a", count: 250)))
+  try check(6)
+  try Data([1]).write(to: track)
+  try check(4)
+  let link = media.appendingPathComponent("link")
+  try fs.createSymbolicLink(at: link, withDestinationURL: track)
+  try requireFallback(media)
+  try fs.removeItem(at: link)
+  try fs.removeItem(at: track)
+  try check(3)
+  try fs.createDirectory(at: link, withIntermediateDirectories: false)
+  try requireFallback(media)
+  let alias = root.appendingPathComponent("alias")
+  try fs.createSymbolicLink(at: alias, withDestinationURL: media)
+  try requireFallback(alias)
+  try requireFallback(root.appendingPathComponent("missing"))
+}
+
+try testDirectoryBytes()
 try testMediaFiles()
 print("Offline media file checks passed")
