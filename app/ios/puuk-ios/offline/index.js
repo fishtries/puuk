@@ -306,11 +306,17 @@ function prepareMediaLookup(query, schema) {
 // The probe queue closes this reader when it drains.
 export function createReadyVersionReader() {
   const { find, close } = prepareMediaLookup(versionLookup, versionRevisions);
-  function capture(session, trackId) {
+  function capture(session, trackId, files) {
     return withOfflineIndex(session, null, (db, owner) => {
       const row = find(db, owner, String(trackId));
+      // Only trust the exact path already verified in this refresh. The
+      // watcher also invalidates A → B → A replacements and reservations.
+      const checked = row && files?.session === session && files.current() &&
+        !files.dirty.has(row.track_id) && files.rows.get(row.track_id);
+      const verified = checked && checked.path === row.path && checked.bytes === row.bytes &&
+        row.desired_version === row.version;
       // Missing files still need cleanup, even without a desired version.
-      if (!verifiedMedia(db, session, row) || !row.desired_version) return null;
+      if ((!verified && !verifiedMedia(db, session, row)) || !row.desired_version) return null;
       return {
         media: mediaKey(session, row.track_id, row.version),
         expected: { version: row.desired_version, revision: row.revision || 0 },
@@ -905,7 +911,11 @@ export function resetTransfer(session, jobId, operationId) {
       verified=NULL, native_session_id=NULL, native_task_id=NULL WHERE id=?`,
       jobId,
     );
-    notifyOfflineIndex({ type: 'budget', session });
+    // Releasing a transfer that just hit ENOSPC must not defeat its own backoff.
+    notifyOfflineIndex({
+      type: 'budget', session, releasedTrackId: job.track_id,
+      checkSpace: job.schedule_state !== 'space',
+    });
     void retryMediaCleanup(session).catch(() => {});
     return true;
   });
@@ -1032,19 +1042,19 @@ export function cancellableDownloadJobId(session, trackId) {
   )?.id ?? null);
 }
 
-export function listDownloadJobs(session, { parseScheduledTrack } = {}) {
-  // Keep the full order, including jobs that can be requeued if a file goes
-  // missing. Leave malformed rows to the same JS parser. SQLite can accept
-  // JSON stored as a blob or ignore text after an embedded NUL.
-  const track = parseScheduledTrack
-    ? `CASE WHEN schedule_state='ready' AND typeof(track)='text'
-            AND instr(track, char(0))=0 AND json_valid(track) THEN NULL ELSE track END`
-    : 'track';
+export function listDownloadJobs(session, { parseScheduledTrack, skipReady = false } = {}) {
+  // A missing file requeues its job in SQLite before notifying the scheduler.
+  // Keep the journal intact and still pass damaged records to the JS parser:
+  // SQLite may accept a JSON blob or ignore text after an embedded NUL.
+  const filter = skipReady
+    ? `AND (schedule_state<>'ready' OR (track IS NOT NULL AND
+             (typeof(track)<>'text' OR instr(track, char(0))<>0 OR NOT json_valid(track))))`
+    : '';
   return withOfflineIndex(session, [], (db, owner) => measureTabTraceSync('downloads.read-jobs', () =>
     db.getAllSync(
-      `SELECT id, operation_id, track_id, ${track} AS track, schedule_state, attempt, next_attempt_at,
+      `SELECT id, operation_id, track_id, track, schedule_state, attempt, next_attempt_at,
               handled_operation, reason FROM job
-       WHERE owner=? AND activation_id=? AND transport='background'`,
+       WHERE owner=? AND activation_id=? AND transport='background' ${filter}`,
       owner, session.activationId,
     ).map(row => downloadJob(row, parseScheduledTrack)),
   ));

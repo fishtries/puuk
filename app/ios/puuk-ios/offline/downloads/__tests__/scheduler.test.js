@@ -12,6 +12,7 @@ function setup({ initialTransfers = [], policy = wifi } = {}) {
   let time = 100;
   let serial = 0;
   let transfers = [...initialTransfers];
+  let signal;
   const rows = new Map();
   const onState = jest.fn();
   const index = {
@@ -43,6 +44,10 @@ function setup({ initialTransfers = [], policy = wifi } = {}) {
     }),
   };
   const transport = {
+    addListener: callback => {
+      signal = callback;
+      return { remove: () => { signal = null; } };
+    },
     start: jest.fn(async request => {
       const ref = { nativeSessionId: request.allowCellular ? 'cellular' : 'wifi', nativeTaskId: serial };
       transfers.push({ ...request, ...ref });
@@ -67,6 +72,10 @@ function setup({ initialTransfers = [], policy = wifi } = {}) {
     setSession: value => { session = value; },
     setNetwork: value => { network = value; },
     advance: ms => { time += ms; },
+    notify: async () => {
+      signal();
+      await new Promise(resolve => setImmediate(resolve));
+    },
     complete: (data = {}) => {
       const task = transfers[0];
       transfers[0] = {
@@ -141,6 +150,9 @@ test('waits on cellular, applies Wi-Fi-only to the system request and restarts a
   const scheduler = createDownloadScheduler(f.dependencies);
   await enqueue(scheduler);
   expect(f.resolve).not.toHaveBeenCalled();
+  await scheduler.wake();
+  await scheduler.wake();
+  expect(f.index.saveDownloadSchedule).toHaveBeenCalledTimes(1);
   f.setNetwork({ ...wifi, type: 'CELLULAR', allowCellular: true });
   await scheduler.wake();
   expect(f.transport.start.mock.calls[0][0]).toMatchObject({ allowCellular: true });
@@ -207,6 +219,398 @@ test('rate limits concurrent transfers, waits for disk space and preserves the e
   await scheduler.wake();
   expect(f.transport.start.mock.calls.map(([request]) => request.jobId)).toEqual(['job-track', 'job-second']);
   scheduler.stop();
+});
+
+test('a space refusal beside an active transfer yields the free slot without waiting for progress or completion', async () => {
+  jest.useFakeTimers({ doNotFake: ['setImmediate'] });
+  const f = setup();
+  const scheduler = createDownloadScheduler(f.dependencies);
+  try {
+    await enqueue(scheduler, 'X');
+    for (const id of ['A', 'B', 'C'])
+      f.rows.set(id, { jobId: id, trackId: id, state: 'queued' });
+    f.index.reserveTransfer.mockResolvedValueOnce(null);
+    await scheduler.wake();
+    expect(f.rows.get('A')).toMatchObject({ state: 'space', nextAttemptAt: 30100 });
+    expect(f.rows.get('B').state).toBe('queued');
+    const [task] = await f.transport.snapshot();
+    f.transport.snapshot.mockResolvedValueOnce([{ ...task, bytesReceived: 9 }]);
+    await f.notify();
+    f.advance(250);
+    await jest.advanceTimersByTimeAsync(250);
+    expect(f.transport.start.mock.calls.map(([req]) => req.trackId)).toEqual(['X', 'B']);
+    expect(f.rows.get('C').state).toBe('queued');
+    expect(f.rows.get('A')).toMatchObject({ state: 'space', nextAttemptAt: 30100 });
+    f.complete();
+    await f.notify();
+    expect(f.transport.start.mock.calls.map(([req]) => req.trackId)).toEqual(['X', 'B', 'C']);
+  } finally {
+    scheduler.stop();
+    jest.useRealTimers();
+  }
+});
+
+test.each(['ready', 'failed', 'busy'])('an entire batch returning %s still schedules the next eligible job', async result => {
+  jest.useFakeTimers();
+  const f = setup();
+  const scheduler = createDownloadScheduler(f.dependencies);
+  try {
+    for (const id of ['A', 'B', 'C'])
+      f.rows.set(id, { jobId: id, trackId: id, state: 'queued' });
+    for (let i = 0; i < 2; i++) {
+      if (result === 'failed') f.resolve.mockResolvedValueOnce(null);
+      else f.index.reserveTransfer.mockResolvedValueOnce(
+        result === 'busy' ? { waitingForTransfer: true } : { mediaKey: {} },
+      );
+    }
+    await scheduler.wake();
+    expect(f.resolve).toHaveBeenCalledTimes(2);
+    expect(f.rows.get('C').state).toBe('queued');
+    f.advance(250);
+    await jest.advanceTimersByTimeAsync(250);
+    expect(f.resolve).toHaveBeenCalledTimes(3);
+    expect(f.rows.get('C').state).toBe('transferring');
+    expect(f.transport.start).toHaveBeenCalledTimes(1);
+  } finally {
+    scheduler.stop();
+    jest.useRealTimers();
+  }
+});
+
+test('500 space waits retry in bounded batches with backoff and no mass schedule writes', async () => {
+  jest.useFakeTimers();
+  const f = setup();
+  for (let i = 0; i < 500; i++) {
+    const id = String(i);
+    f.rows.set(id, { jobId: id, trackId: id, state: 'space', nextAttemptAt: 900_000 });
+  }
+  f.index.reserveTransfer.mockResolvedValue(null);
+  const scheduler = createDownloadScheduler(f.dependencies);
+  try {
+    await scheduler.reconsiderSpace();
+    expect(f.resolve).toHaveBeenCalledTimes(2);
+    expect(f.index.saveDownloadSchedule).toHaveBeenCalledTimes(2);
+    for (const delay of [250, 1000, 5000, 15000, 30000]) {
+      const attempts = f.resolve.mock.calls.length;
+      for (let i = 0; i < 3; i++) await scheduler.wake();
+      f.advance(delay - 1);
+      await jest.advanceTimersByTimeAsync(delay - 1);
+      expect(f.resolve).toHaveBeenCalledTimes(attempts);
+      f.advance(1);
+      await jest.advanceTimersByTimeAsync(1);
+      expect(f.resolve).toHaveBeenCalledTimes(attempts + 2);
+      expect(jest.getTimerCount()).toBe(1);
+    }
+    expect(f.resolve.mock.calls.map(([id]) => id)).toEqual(Array.from({ length: 12 }, (_, i) => String(i)));
+    expect(f.index.saveDownloadSchedule).toHaveBeenCalledTimes(12);
+    scheduler.stop();
+    expect(jest.getTimerCount()).toBe(0);
+  } finally {
+    scheduler.stop();
+    jest.useRealTimers();
+  }
+});
+
+test('a matching release and a new manual download can use slots ahead of a long space backlog', async () => {
+  const f = setup();
+  const reserve = f.index.reserveTransfer.getMockImplementation();
+  for (let i = 0; i < 500; i++) {
+    const id = String(i);
+    f.rows.set(id, { jobId: id, trackId: id, state: 'space', nextAttemptAt: 900_000 });
+  }
+  f.index.reserveTransfer.mockResolvedValueOnce({ waitingForTransfer: true })
+    .mockImplementation(async (session, jobId) => jobId.startsWith('job-') ? reserve(session, jobId) : null);
+  const scheduler = createDownloadScheduler(f.dependencies);
+  try {
+    await enqueue(scheduler, 'shared');
+    await scheduler.reconsiderSpace();
+    expect(f.transport.start).not.toHaveBeenCalled();
+    await scheduler.wake({ releasedTrackId: 'shared' });
+    await enqueue(scheduler, 'manual');
+    expect(f.transport.start.mock.calls.map(([req]) => req.trackId)).toEqual(['shared', 'manual']);
+  } finally {
+    scheduler.stop();
+  }
+});
+
+test('early eligibility survives a failed schedule write and full slots without bypassing job priority', async () => {
+  const f = setup();
+  for (const id of ['manual', 'later', 'reserve'])
+    f.rows.set(id, { jobId: id, trackId: id, state: 'space', nextAttemptAt: 900_000 });
+  const orderJobs = async (_, jobs, time) => jobs
+    .filter(job => job.nextAttemptAt <= time)
+    .sort((a, b) => Number(b.trackId === 'reserve') - Number(a.trackId === 'reserve'));
+  const scheduler = createDownloadScheduler({ ...f.dependencies, orderJobs });
+  try {
+    f.index.reserveTransfer.mockResolvedValueOnce(null);
+    f.index.saveDownloadSchedule.mockRejectedValueOnce(new Error('database is busy'));
+    await scheduler.reconsiderSpace();
+    expect(f.onState).toHaveBeenLastCalledWith({ state: 'unavailable' });
+    await scheduler.wake();
+    expect(f.transport.start.mock.calls.map(([req]) => req.trackId)).toEqual(['reserve', 'manual']);
+    f.complete();
+    await f.notify();
+    expect(f.transport.start.mock.calls.map(([req]) => req.trackId)).toEqual(['reserve', 'manual', 'later']);
+  } finally {
+    scheduler.stop();
+  }
+});
+
+test('retains bounded space retries when disk space can change outside the app', async () => {
+  const f = setup();
+  const reserve = f.index.reserveTransfer.getMockImplementation();
+  f.index.reserveTransfer.mockResolvedValue(null);
+  const scheduler = createDownloadScheduler(f.dependencies);
+  try {
+    await enqueue(scheduler);
+    for (const delay of [30, 60, 120, 240, 480, 900, 900]) {
+      const calls = f.resolve.mock.calls.length;
+      expect(f.rows.get('job-track')).toMatchObject({ state: 'space', attempt: 0 });
+      f.advance(delay * 1000 - 1);
+      await scheduler.wake();
+      expect(f.resolve).toHaveBeenCalledTimes(calls);
+      f.advance(1);
+      await scheduler.wake();
+      expect(f.resolve).toHaveBeenCalledTimes(calls + 1);
+    }
+    f.index.reserveTransfer.mockImplementation(reserve);
+    f.advance(900_000);
+    await scheduler.wake();
+    expect(f.transport.start).toHaveBeenCalledTimes(1);
+    expect(f.rows.get('job-track')).toMatchObject({ state: 'transferring', attempt: 0 });
+  } finally {
+    scheduler.stop();
+  }
+});
+
+test('restoring an activation rechecks space freed while closed but preserves the HTTP deadline', async () => {
+  const f = setup();
+  f.rows.set('disk', { jobId: 'disk', trackId: 'disk', state: 'space', attempt: 0, nextAttemptAt: 900_000 });
+  f.rows.set('http', { jobId: 'http', trackId: 'http', state: 'retry', attempt: 1, nextAttemptAt: 5100 });
+  const scheduler = createDownloadScheduler(f.dependencies);
+  try {
+    await scheduler.sessionChanged();
+    expect(f.rows.get('disk').state).toBe('transferring');
+    expect(f.rows.get('http')).toMatchObject({ state: 'retry', attempt: 1, nextAttemptAt: 5100 });
+    expect(f.transport.start).toHaveBeenCalledTimes(1);
+  } finally {
+    scheduler.stop();
+  }
+});
+
+test('resuming with a fresh ENOSPC receipt cannot immediately consume its new wait', async () => {
+  const f = setup();
+  const scheduler = createDownloadScheduler(f.dependencies);
+  try {
+    await enqueue(scheduler);
+    f.complete({ status: 0, failure: 'space' });
+    await scheduler.sessionChanged();
+    expect(f.rows.get('job-track')).toMatchObject({ state: 'space', nextAttemptAt: 30100 });
+    expect(f.transport.start).toHaveBeenCalledTimes(1);
+    expect(f.resolve).toHaveBeenCalledTimes(1);
+  } finally {
+    scheduler.stop();
+  }
+});
+
+test('a matching release while offline and space hints survive a failed reconciliation', async () => {
+  const f = setup();
+  const scheduler = createDownloadScheduler(f.dependencies);
+  try {
+    f.index.reserveTransfer.mockResolvedValueOnce({ waitingForTransfer: true }).mockResolvedValueOnce(null);
+    await enqueue(scheduler, 'busy');
+    await enqueue(scheduler, 'disk');
+    f.setNetwork({ ...wifi, connected: false });
+    await scheduler.wake({ releasedTrackId: 'busy' });
+    expect(f.transport.start).not.toHaveBeenCalled();
+    f.setNetwork(wifi);
+    f.index.reconcileTransfers.mockRejectedValueOnce(new Error('database is busy'));
+    await scheduler.reconsiderSpace();
+    expect(f.onState).toHaveBeenLastCalledWith({ state: 'unavailable' });
+    await scheduler.wake();
+    expect(f.transport.start.mock.calls.map(([req]) => req.trackId)).toEqual(['busy', 'disk']);
+  } finally {
+    scheduler.stop();
+  }
+});
+
+test('successive native ENOSPC receipts retain the backoff across fresh reservations', async () => {
+  const f = setup();
+  const scheduler = createDownloadScheduler(f.dependencies);
+  try {
+    await enqueue(scheduler);
+    for (const delay of [30, 60, 120]) {
+      const starts = f.transport.start.mock.calls.length;
+      f.complete({ status: 0, failure: 'space' });
+      await f.notify();
+      expect(f.rows.get('job-track')).toMatchObject({ state: 'space', attempt: 0 });
+      f.advance(delay * 1000 - 1);
+      await scheduler.wake();
+      expect(f.transport.start).toHaveBeenCalledTimes(starts);
+      f.advance(1);
+      await scheduler.wake();
+      expect(f.transport.start).toHaveBeenCalledTimes(starts + 1);
+    }
+  } finally {
+    scheduler.stop();
+  }
+});
+
+test('competing reservations back off independently and wake only on a matching release', async () => {
+  const f = setup();
+  const reserve = f.index.reserveTransfer.getMockImplementation();
+  f.index.reserveTransfer.mockResolvedValue({ waitingForTransfer: true });
+  const scheduler = createDownloadScheduler(f.dependencies);
+  try {
+    await enqueue(scheduler);
+    for (const delay of [2, 4, 8, 16, 30, 30]) {
+      const calls = f.resolve.mock.calls.length;
+      f.advance(delay * 1000 - 1);
+      await scheduler.wake({ releasedTrackId: 'unrelated', checkSpace: true });
+      expect(f.resolve).toHaveBeenCalledTimes(calls);
+      f.advance(1);
+      await scheduler.wake();
+      expect(f.resolve).toHaveBeenCalledTimes(calls + 1);
+      expect(f.rows.get('job-track')).toMatchObject({ state: 'retry', attempt: 0 });
+    }
+    f.index.reserveTransfer.mockImplementation(reserve);
+    await scheduler.wake({ releasedTrackId: 'track' });
+    expect(f.transport.start).toHaveBeenCalledTimes(1);
+    f.complete({ status: 503, failure: 'http' });
+    await scheduler.wake();
+    await scheduler.wake({ releasedTrackId: 'track', checkSpace: true });
+    expect(f.rows.get('job-track')).toMatchObject({ state: 'retry', attempt: 1 });
+    expect(f.transport.start).toHaveBeenCalledTimes(1);
+  } finally {
+    scheduler.stop();
+  }
+});
+
+test('native byte progress bypasses the job journal, then a receipt uses full reconciliation', async () => {
+  const f = setup();
+  const onTransferSnapshot = jest.fn();
+  const scheduler = createDownloadScheduler({ ...f.dependencies, onTransferSnapshot });
+  try {
+    await enqueue(scheduler);
+    const snapshot = f.transport.snapshot.getMockImplementation();
+    const task = (await snapshot())[0];
+    f.index.listDownloadJobs.mockClear();
+    f.index.reconcileTransfers.mockClear();
+    f.index.saveDownloadSchedule.mockClear();
+    onTransferSnapshot.mockClear();
+    for (let bytes = 1; bytes <= 31; bytes++) {
+      f.transport.snapshot.mockResolvedValueOnce([{ ...task, bytesReceived: bytes }]);
+      await f.notify();
+    }
+    expect(onTransferSnapshot).toHaveBeenCalledTimes(31);
+    expect(onTransferSnapshot).toHaveBeenLastCalledWith([{ ...task, bytesReceived: 31 }]);
+    expect(f.index.listDownloadJobs).not.toHaveBeenCalled();
+    expect(f.index.reconcileTransfers).not.toHaveBeenCalled();
+    expect(f.index.saveDownloadSchedule).not.toHaveBeenCalled();
+    expect(f.resolve).toHaveBeenCalledTimes(1);
+    f.complete();
+    await f.notify();
+    expect(f.index.listDownloadJobs).toHaveBeenCalledTimes(1);
+    expect(f.index.reconcileTransfers).toHaveBeenCalledTimes(1);
+    expect(f.index.publishVerifiedDownload).toHaveBeenCalledTimes(1);
+    expect(f.rows.get('job-track').state).toBe('ready');
+    expect(onTransferSnapshot).toHaveBeenLastCalledWith([]);
+  } finally {
+    scheduler.stop();
+  }
+});
+
+test('native progress leaves an unrelated space retry timer armed', async () => {
+  jest.useFakeTimers({ doNotFake: ['setImmediate'] });
+  const f = setup();
+  const scheduler = createDownloadScheduler(f.dependencies);
+  try {
+    await enqueue(scheduler, 'active');
+    f.index.reserveTransfer.mockResolvedValueOnce(null);
+    await enqueue(scheduler, 'waiting');
+    expect(f.rows.get('job-waiting').state).toBe('space');
+    const [task] = await f.transport.snapshot();
+    f.transport.snapshot.mockResolvedValueOnce([{ ...task, bytesReceived: 27 }]);
+    await f.notify();
+    f.advance(30_000);
+    await jest.advanceTimersByTimeAsync(30_000);
+    expect(f.rows.get('job-waiting').state).toBe('transferring');
+    expect(f.transport.start).toHaveBeenCalledTimes(2);
+  } finally {
+    scheduler.stop();
+    jest.useRealTimers();
+  }
+});
+
+test('a slow second ticket cannot strand a retry that expired mid-pass', async () => {
+  jest.useFakeTimers();
+  const f = setup();
+  const scheduler = createDownloadScheduler(f.dependencies);
+  try {
+    f.rows.set('first', { jobId: 'first', trackId: 'first', state: 'queued' });
+    f.rows.set('second', { jobId: 'second', trackId: 'second', state: 'queued' });
+    f.index.reserveTransfer.mockResolvedValueOnce({ waitingForTransfer: true }).mockResolvedValueOnce(null);
+    f.resolve.mockImplementation(async trackId => {
+      if (trackId === 'second') f.advance(3000);
+      return f.ticket(trackId);
+    });
+    await scheduler.wake();
+    expect(f.rows.get('first').state).toBe('retry');
+    await jest.advanceTimersByTimeAsync(1);
+    expect(f.rows.get('first').state).toBe('transferring');
+    expect(f.rows.get('second').state).toBe('space');
+    expect(f.transport.start).toHaveBeenCalledTimes(1);
+  } finally {
+    scheduler.stop();
+    jest.useRealTimers();
+  }
+});
+
+test('native progress does not mask missing tasks, late operations, or network changes', async () => {
+  const f = setup();
+  const scheduler = createDownloadScheduler(f.dependencies);
+  try {
+    await enqueue(scheduler);
+    const [task] = await f.transport.snapshot();
+    f.index.listDownloadJobs.mockClear();
+    f.setNetwork({ ...wifi, connected: false });
+    await f.notify();
+    expect(f.rows.get('job-track').state).toBe('network');
+    expect(f.index.listDownloadJobs).toHaveBeenCalledTimes(1);
+    f.transport.snapshot.mockResolvedValueOnce([{ ...task, operationId: 'old' }]);
+    await f.notify();
+    expect(f.transport.discard).toHaveBeenCalledWith('old');
+    f.transport.snapshot.mockResolvedValueOnce([]);
+    await f.notify();
+    expect(f.index.listDownloadJobs).toHaveBeenCalledTimes(3);
+    expect(f.index.reconcileTransfers).toHaveBeenLastCalledWith(
+      activation, { receipts: [], tasks: [], backgroundOnly: true },
+    );
+  } finally {
+    scheduler.stop();
+  }
+});
+
+test('a pending receipt on a blocked network is written once and verified after reconnect', async () => {
+  const f = setup();
+  const scheduler = createDownloadScheduler(f.dependencies);
+  try {
+    await enqueue(scheduler);
+    f.complete();
+    f.setNetwork({ ...wifi, connected: false });
+    f.index.saveDownloadSchedule.mockClear();
+    await f.notify();
+    await f.notify();
+    await scheduler.wake();
+    expect(f.index.saveDownloadSchedule).toHaveBeenCalledTimes(1);
+    expect(f.rows.get('job-track').state).toBe('verifying');
+    expect(f.index.publishVerifiedDownload).not.toHaveBeenCalled();
+    f.setNetwork(wifi);
+    await scheduler.wake();
+    expect(f.index.publishVerifiedDownload).toHaveBeenCalledTimes(1);
+  } finally {
+    scheduler.stop();
+  }
 });
 
 test('ignores partial and hash-mismatched system completions', async () => {

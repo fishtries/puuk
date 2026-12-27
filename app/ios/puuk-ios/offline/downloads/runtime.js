@@ -144,37 +144,42 @@ export function startBackgroundDownloads({ orderJobs, promoteCache } = {}) {
     }
   };
 
-  const wake = () => {
-    if (runtime === lifecycle && lifecycle.restored) void scheduler.wake();
+  const wake = options => {
+    if (runtime === lifecycle && lifecycle.restored) void scheduler.wake(options);
   };
-  const refreshNetwork = async () => {
+  const updateNetwork = (next, foreground = false) => {
+    const changed = network?.type !== next?.type ||
+      network?.isConnected !== next?.isConnected ||
+      (network?.isInternetReachable === false) !== (next?.isInternetReachable === false);
+    network = next;
+    if (changed || foreground) wake({ checkSpace: true });
+  };
+  const refreshNetwork = async foreground => {
     const revision = ++networkRevision;
     const next = await getNetworkStateAsync().catch(() => undefined);
-    if (revision === networkRevision) {
-      network = next;
-      wake();
-    }
+    if (revision === networkRevision) updateNetwork(next, foreground);
+    else if (foreground) wake({ checkSpace: true });
   };
   const networkSubscription = addNetworkStateListener((next) => {
     networkRevision += 1;
-    network = next;
-    wake();
+    updateNetwork(next);
   });
   const settingsSubscription = addSettingsListener(({ key }) => {
-    if (key === 'allowCellularDownloads') wake();
+    if (key === 'allowCellularDownloads') wake({ checkSpace: true });
     if (key === 'offlineBudgetBytes') reconsiderSpace();
   });
-  const indexSubscription = index.subscribeOfflineIndex(({ type }) => {
+  const indexSubscription = index.subscribeOfflineIndex(({ type, releasedTrackId, mediaKey, checkSpace = true }) => {
     if (!lifecycle.storageReady && type === 'opened') void prepare();
     else if (lifecycle.restored && (type === 'opened' || type === 'closed'))
       lifecycle.sessionChanged();
     else if (type === 'cache-cleared') reconsiderSpace();
-    else if (type === 'missing' || type === 'published' || type === 'budget') wake();
+    else if (type === 'missing' || type === 'budget') wake({ checkSpace, releasedTrackId });
+    else if (type === 'published') wake({ releasedTrackId: mediaKey?.trackId });
   });
   const appSubscription = AppState.addEventListener('change', (state) => {
     if (state === 'active') {
       void prepare();
-      void refreshNetwork();
+      void refreshNetwork(true);
     }
   });
   void refreshNetwork();

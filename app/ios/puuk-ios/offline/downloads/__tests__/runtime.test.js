@@ -165,6 +165,15 @@ test('gates startup on auth restore and wires the singleton to session, network 
     await Promise.resolve();
     await Promise.resolve();
     expect(scheduler.wake).toHaveBeenCalledTimes(3);
+    expect(scheduler.wake).toHaveBeenLastCalledWith({ checkSpace: true });
+    networkChange({ isConnected: true, type: 'WIFI', isInternetReachable: true });
+    expect(scheduler.wake).toHaveBeenCalledTimes(3);
+    indexEvent({ type: 'budget', releasedTrackId: 'full', checkSpace: false });
+    expect(scheduler.wake).toHaveBeenLastCalledWith({ releasedTrackId: 'full', checkSpace: false });
+    indexEvent({ type: 'missing' });
+    expect(scheduler.wake).toHaveBeenLastCalledWith({ checkSpace: true });
+    indexEvent({ type: 'published', mediaKey: { trackId: 'finished' } });
+    expect(scheduler.wake).toHaveBeenLastCalledWith({ releasedTrackId: 'finished' });
     indexEvent({ type: 'closed' });
     expect(scheduler.sessionChanged).toHaveBeenCalledTimes(2);
   } finally {

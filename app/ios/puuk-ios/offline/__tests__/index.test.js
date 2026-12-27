@@ -2458,3 +2458,125 @@ test('media scans preserve cursor ties, access and exact unknown lyrics semantic
     db.runSync('UPDATE activation SET activation_id=?', session.activationId);
   }
 });
+
+test('a full hour of space pressure does not stat historical staging paths or evict an empty cache', async () => {
+  const { createDownloadScheduler } = require('../downloads/scheduler');
+  const index = require('..');
+  const session = await login('full-hour', { ...owner, userId: 'full-hour' });
+  const db = await offlineDatabase();
+  const user = ownerKey(session.owner);
+  db.withTransactionSync(() => {
+    for (let i = 0; i < 1024; i++) {
+      const id = 'done-' + i;
+      db.runSync(
+        `INSERT INTO job (id, owner, activation_id, track_id, reason, transport, staging_path, state, schedule_state, track)
+          VALUES (?, ?, ?, ?, 'playlist:pressure', 'background', ?, 'ready', 'ready', ?)`,
+        id, user, session.activationId, id, `staging/dead-${i}.part`, JSON.stringify({ id }),
+      );
+    }
+  });
+  const { jobId } = await queueDownload(session, 'blocked', 'playlist:pressure', { id: 'blocked' });
+  expect(await listDownloadJobs(session)).toHaveLength(1025);
+  expect(await listDownloadJobs(session, { skipReady: true })).toMatchObject([{ jobId }]);
+  await index.reapInactiveTransfers(session, []);
+  const settings = getSettings();
+  const before = await readStorageBudget(session);
+  const evict = jest.fn();
+  let time = 0;
+  const resolveTicket = jest.fn(async trackId => ({
+    trackId, contentVersion: version, contentLength: 100, delivery: 'direct',
+    downloadBinding: 'if-match', usableUntil: time + 1000,
+    session: { ...session.owner, generation: session.generation },
+  }));
+  const scheduler = createDownloadScheduler({
+    index, transport: { snapshot: async () => [] }, resolveTicket,
+    getNetworkPolicy: () => ({ connected: true, type: 'WIFI' }),
+    now: () => time, ticketNow: () => time,
+  });
+  const exists = jest.spyOn(File.prototype, 'exists', 'get');
+  try {
+    await updateSetting('offlineBudgetBytes', before.accountedBytes + 50);
+    setBudgetCache({
+      files: () => new Map([['file:///cache/index-1.json', 32]]),
+      canEvict: () => false,
+      evict,
+    });
+    getInfoAsync.mockClear();
+    while (time < 3_600_000) {
+      await scheduler.wake();
+      const job = await readDownloadJob(session, jobId);
+      expect(job).toMatchObject({ state: 'space', attempt: 0 });
+      expect(job.nextAttemptAt).toBeGreaterThan(time);
+      time = job.nextAttemptAt;
+    }
+    expect(resolveTicket).toHaveBeenCalledTimes(8);
+    expect(getInfoAsync).toHaveBeenCalledTimes(16);
+    expect(evict).not.toHaveBeenCalled();
+    expect(exists.mock.contexts.some(file => file.uri.includes('/staging/dead-'))).toBe(false);
+    expect(await listDownloadJobs(session)).toHaveLength(1025);
+  } finally {
+    scheduler.stop();
+    exists.mockRestore();
+    setBudgetCache(undefined);
+    await updateSetting('offlineBudgetBytes', settings.offlineBudgetBytes);
+  }
+});
+
+test('space recovery removes only existing completed parts and still requeues externally missing media', async () => {
+  const session = await login('part-cleanup', { ...owner, userId: 'part-cleanup' });
+  const db = await offlineDatabase();
+  const key = await publishTrack(session, { id: 'completed' });
+  const completed = db.getFirstSync(
+    'SELECT staging_path FROM job WHERE owner=? AND activation_id=? AND track_id=?',
+    ownerKey(session.owner), session.activationId, 'completed',
+  );
+  const stale = offlineFile(completed.staging_path);
+  const unknown = offlineFile('staging/ed-f.part');
+  const active = await reserveSized(session, { id: 'active' }, 200);
+  const settings = getSettings();
+  let admitted;
+  try {
+    mockFiles.set(active.stagingUri, 50);
+    mockFiles.set(unknown.uri, 25);
+    const before = await readStorageBudget(session);
+    await updateSetting('offlineBudgetBytes', before.accountedBytes + 100);
+    mockFiles.set(stale.uri, 512);
+    getInfoAsync.mockClear();
+    admitted = await reserveSized(session, { id: 'new' }, 100);
+    expect(admitted?.operationId).toBeTruthy();
+    expect(getInfoAsync).toHaveBeenCalledTimes(4);
+    expect(stale.exists).toBe(false);
+    expect(unknown.size).toBe(25);
+    expect(mockFiles.get(active.stagingUri)).toBe(50);
+    const scheduled = () => listDownloadJobs(session, { skipReady: true });
+    expect((await scheduled()).map(job => job.trackId)).not.toContain('completed');
+    await markMissing(session, key, 'external');
+    expect((await scheduled()).find(job => job.trackId === 'completed')).toMatchObject({ state: 'queued' });
+  } finally {
+    const { resetTransfer } = require('..');
+    await resetTransfer(session, active.jobId, active.operationId);
+    if (admitted) await resetTransfer(session, admitted.jobId, admitted.operationId);
+    mockFiles.delete(stale.uri);
+    mockFiles.delete(unknown.uri);
+    await updateSetting('offlineBudgetBytes', settings.offlineBudgetBytes);
+  }
+});
+
+test('resetting a failed native transfer cannot wake its own ENOSPC retry immediately', async () => {
+  const session = await login('enospc', { ...owner, userId: 'enospc' });
+  const { jobId, operationId } = await reserveSized(session, { id: 'full' }, 200);
+  await saveDownloadSchedule(session, { jobId, state: 'space', attempt: 0, nextAttemptAt: 30_000 });
+  const notify = jest.fn();
+  const stop = subscribeOfflineIndex(notify);
+  try {
+    expect(await require('..').resetTransfer(session, jobId, operationId)).toBe(true);
+    expect(notify).toHaveBeenCalledWith({
+      type: 'budget', session, releasedTrackId: 'full', checkSpace: false,
+    });
+    expect(await readDownloadJob(session, jobId)).toMatchObject({
+      operationId: null, state: 'space', nextAttemptAt: 30_000,
+    });
+  } finally {
+    stop();
+  }
+});

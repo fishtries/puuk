@@ -76,7 +76,7 @@ async function directoryBytes(uri) {
   return info.exists ? info.size : 0;
 }
 
-async function inventory(db, session, operation, trackProgress = false) {
+async function inventory(db, session, operation, trackProgress = false, stagingPaths) {
   const root = getOfflineRootUri();
   const mediaUri = new Directory(root, 'media').uri;
   const coversUri = new Directory(root, 'covers').uri;
@@ -88,13 +88,19 @@ async function inventory(db, session, operation, trackProgress = false) {
     // reading the current transfer rows so the published file is still charged.
     if (revision !== mediaRevision) continue;
     if (!isOfflineSessionCurrent(session)) break;
-    return measureTabTraceSync(operation, () => accountStorage(db, root, mediaBytes, coverBytes, trackProgress));
+    return measureTabTraceSync(operation, () => accountStorage(db, root, mediaBytes, coverBytes, trackProgress, stagingPaths));
   }
   return null;
 }
 
-function accountStorage(db, root, mediaBytes, coverBytes, trackProgress) {
+function accountStorage(db, root, mediaBytes, coverBytes, trackProgress, stagingPaths) {
   const staging = measureTabTraceSync('budget.staging-files', () => fileSizes(new Directory(root, 'staging')));
+  if (stagingPaths) {
+    for (const uri of staging.keys()) {
+      const path = uri.match(/\/(staging\/[a-f0-9-]+\.part)$/)?.[1];
+      if (path) stagingPaths.push(path);
+    }
+  }
   const lyricsBytes = measureTabTraceSync('budget.lyrics-bytes', () => db.getFirstSync(
     'SELECT coalesce(sum(length(CAST(result AS BLOB))), 0) AS bytes FROM lyrics',
   ).bytes);
@@ -251,19 +257,25 @@ export function hasActiveMediaTransfer(db, owner, trackId, version) {
   );
 }
 
-function cleanupCompletedStaging(db) {
+function cleanupCompletedStaging(db, stagingPaths) {
   let removed = false;
-  for (const { staging_path: path } of db.getAllSync(
-    "SELECT staging_path FROM job WHERE state='ready' AND staging_path IS NOT NULL",
-  )) {
-    try {
-      const file = offlineFile(path);
-      if (file.exists) {
-        file.delete();
-        removed = true;
+  // Successful publication moves the .part file away. Only check files
+  // seen in this inventory, even when thousands of old rows retain paths.
+  for (let start = 0; start < stagingPaths.length; start += 256) {
+    const batch = stagingPaths.slice(start, start + 256);
+    for (const { staging_path: path } of db.getAllSync(
+      `SELECT staging_path FROM job WHERE state='ready'
+       AND staging_path IN (${batch.map(() => '?').join(',')})`, ...batch,
+    )) {
+      try {
+        const file = offlineFile(path);
+        if (file.exists) {
+          file.delete();
+          removed = true;
+        }
+      } catch {
+        /* Leave space charged until cleanup can be retried. */
       }
-    } catch {
-      /* Leave space charged until cleanup can be retried. */
     }
   }
   return removed;
@@ -291,8 +303,8 @@ export function withStorageAdmission(
     if (!allowed()) return null;
     const existing = inspect(db);
     if (existing) return existing;
-    const readBudget = () => inventory(
-      db, session, bytes === 0 ? 'budget.enforce-limit' : 'budget.reserve-space',
+    const readBudget = stagingPaths => inventory(
+      db, session, bytes === 0 ? 'budget.enforce-limit' : 'budget.reserve-space', false, stagingPaths,
     );
     const fits = (state) => state && (
       bytes > 0
@@ -301,15 +313,16 @@ export function withStorageAdmission(
             state.availableDiskBytes >=
               state.reservedBytes + OFFLINE_DISK_MARGIN_BYTES
     );
-    let state = await readBudget();
+    const stagingPaths = [];
+    let state = await readBudget(stagingPaths);
     if (!state || !allowed()) return null;
     const ready = inspect(db);
     if (ready) return ready;
     if (fits(state)) return commit(db);
     if (!allowEviction) return null;
-    if (cleanupCompletedStaging(db)) state = await readBudget();
+    if (cleanupCompletedStaging(db, stagingPaths)) state = await readBudget();
     if (!state || !allowed()) return null;
-    if (cache && !fits(state)) {
+    if (cache && state.cacheBytes > 0 && !fits(state) && cache.canEvict?.() !== false) {
       const shortage = Math.max(
         0,
         state.accountedBytes + bytes - state.limitBytes,
@@ -377,7 +390,7 @@ export function reserveCacheTransfer(
           if (reservations.get(key) !== reservation) return;
           reservations.delete(key);
           if (isOfflineSessionCurrent(session))
-            notifyOfflineIndex({ type: 'budget', session });
+            notifyOfflineIndex({ type: 'budget', session, releasedTrackId: String(trackId) });
         },
       };
     },
