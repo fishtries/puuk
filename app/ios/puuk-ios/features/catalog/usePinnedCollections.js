@@ -70,6 +70,7 @@ export function useFavoriteTracks(userId, serverUrl = SERVER_URL) {
       if (!current()) return;
       await fetchCatalogWithCache('/api/favorites', {
         key: 'favorites',
+        favoritesPreview: true,
         userId,
         serverUrl,
         ttlMs: DEFAULT_TTL_MS.favorites,

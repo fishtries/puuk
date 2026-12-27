@@ -257,6 +257,114 @@ describe('playback notifications', () => {
     expect(render).not.toHaveBeenCalled();
   });
 
+  test.each([false, true])('does not publish a second ready state for the same file (storage %s)', async storage => {
+    ready.delete('b');
+    await open(storage);
+    ready.add('b');
+    await emit({ type: 'published', mediaKey: { trackId: 'b' } });
+    expect(latest().collections[1].progress.ready).toBe(3);
+    render.mockClear();
+    await emit({ type: 'download-state', trackId: 'b', state: 'ready' });
+    await emit({ type: 'download-restored', trackId: 'b' });
+    expect(collectionProgress.mock.calls).toEqual(Array(3).fill([mockSession, ['b']]));
+    expect(readStorageBudget).toHaveBeenCalledTimes(storage ? 3 : 0);
+    expect(render).not.toHaveBeenCalled();
+  });
+
+  test('copies only changed progress and keeps occurrence offsets aligned after exclusion and undo', async () => {
+    await open();
+    ready.delete('b');
+    await emit({ type: 'missing', mediaKey: { trackId: 'b' } });
+    const [favorites, playlist] = latest().collections;
+    expect(playlist.progress.ready).toBe(1);
+    ready.add('b');
+    await emit({ type: 'published', mediaKey: { trackId: 'b' } });
+    const updated = latest().collections[1];
+    expect(latest().collections[0]).toBe(favorites);
+    expect(updated.tracks).toBe(playlist.tracks);
+    expect(updated.progress.tracks[0]).toBe(playlist.progress.tracks[0]);
+    expect(updated.progress.tracks.map(row => row.state)).toEqual(['ready', 'ready', 'ready']);
+    expect(playlist.progress.tracks.map(row => row.state)).toEqual(['ready', 'queued', 'queued']);
+    expect(playlist.progress.ready).toBe(1);
+
+    excluded.add('0');
+    await emit({ type: 'download-excluded', trackId: 0 });
+    const filtered = latest().collections[1];
+    expect(filtered.tracks.map(track => track.id)).toEqual(['b', 'b']);
+    expect(filtered.progress).toMatchObject({ ready: 2, total: 2 });
+    ready.delete('b');
+    await emit({ type: 'version', trackId: 'b' });
+    expect(latest().collections[1].tracks).toBe(filtered.tracks);
+    expect(latest().collections[1].progress).toMatchObject({ ready: 0, total: 2 });
+    expect(filtered.progress.ready).toBe(2);
+
+    excluded.delete('0');
+    await emit({ type: 'download-restored', trackId: 0 });
+    const restored = latest().collections[1];
+    expect(restored.tracks.map(track => track.id)).toEqual(['0', 'b', 'b']);
+    expect(restored.progress.ready).toBe(1);
+    ready.add('b');
+    await emit({ type: 'published', mediaKey: { trackId: 'b' } });
+    expect(latest().collections[1].tracks).toBe(restored.tracks);
+    expect(latest().collections[1].progress).toMatchObject({ ready: 3, total: 3 });
+    expect(latest().collections[1].progress.tracks.map(row => row.trackId)).toEqual(['0', 'b', 'b']);
+  });
+
+  test('preserves budget and wave changes even if a download notification repeats', async () => {
+    await open(true);
+    const event = { type: 'download-state', trackId: 'b', state: 'ready' };
+    readStorageBudget.mockResolvedValueOnce({ usedBytes: 10, readProgressUsedBytes: () => 12 });
+    await emit(event);
+    expect(render).not.toHaveBeenCalled();
+    await emit({ type: 'transfer-progress' });
+    expect(latest().usedBytes).toBe(12);
+    const { collections } = latest();
+    readStorageBudget.mockResolvedValue({ usedBytes: 16 });
+    await emit(event);
+    expect(latest().usedBytes).toBe(16);
+    readOfflineWaveStatus.mockResolvedValue({ readyMinutes: 8 });
+    await emit(event);
+    expect(latest().wave.readyMinutes).toBe(8);
+    mockStatus = 'unsupported';
+    await emit(event);
+    expect(latest().downloadStatus).toBe('unsupported');
+    expect(latest().collections).toBe(collections);
+  });
+
+  test.each([[false, 'cover'], [true, 'cover'], [true, 'budget']])(
+    'keeps storage %s repaint for %s batched with an unchanged track', async (storage, type) => {
+      await open(storage);
+      let finish;
+      collectionProgress.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+      await emit({ type: 'download-state', trackId: 'b' });
+      // Queue both notifications behind a pending read so the next pass sees
+      // a single batch. Neither the ready count nor the byte count changes.
+      await emit({ type: 'download-state', trackId: 'b' });
+      await emit({ type, mediaKey: { trackId: 'b' } });
+      expect(render).not.toHaveBeenCalled();
+      await act(async () => finish({ tracks: [{ trackId: 'b', state: 'ready' }] }));
+      expect(render).toHaveBeenCalledTimes(1);
+      expect(latest().collections[1].progress.ready).toBe(3);
+      expect(collectionProgress).toHaveBeenCalledTimes(2);
+      expect(readStorageBudget).toHaveBeenCalledTimes(storage ? 2 : 0);
+    },
+  );
+
+  test('applies an exclusion and another changed row during the same verification', async () => {
+    await open();
+    excluded.add('0');
+    ready.delete('b');
+    await emit(history);
+    const playlist = latest().collections[1];
+    expect(playlist.tracks.map(track => track.id)).toEqual(['b', 'b']);
+    expect(playlist.progress).toMatchObject({ ready: 0, total: 2 });
+    excluded.clear();
+    ready.add('b');
+    await emit(lastPlayed);
+    expect(latest().collections[1].progress).toMatchObject({ ready: 3, total: 3 });
+    expect(playlist.progress.tracks.map(entry => entry.state)).toEqual(['queued', 'queued']);
+  });
+
   test('detects file loss and changed exclusions, including every occurrence and numeric zero', async () => {
     await open();
     ready.delete('b');

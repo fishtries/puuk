@@ -15,6 +15,7 @@ import useDownloaded from '../downloads/useDownloaded';
 import { confirmDeletePlaylist, playlistManagementActions } from '../playlists/playlistManagement';
 import { overlayFavorites } from '../../offline/collections/runtime';
 import {
+  captureFavoritesSnapshotGuard,
   getRatingOverlay,
   waitForOutboxDrain,
 } from '../../offline/outbox/runtime';
@@ -454,18 +455,41 @@ export default function LibraryScreen({
       try {
         await Promise.allSettled([
           (async () => {
+            let snapshotTime = null;
+            let projection = 0;
+            const publish = async (tracks, current) => {
+              const revision = ++projection;
+              const ratings = session ? await getRatingOverlay(session).catch(() => null) : [];
+              if (!ratings || !canUpdate() || revision !== projection || (current && !current())) return false;
+              setFavorites(ratings.length ? overlayFavorites(tracks, ratings) : tracks);
+              setIsLoading(false);
+              return true;
+            };
             if (session) {
+              if (String(session.owner.userId) !== String(userId) ||
+                  (serverUrl && session.owner.origin !== serverUrl)) return;
+              const current = captureFavoritesSnapshotGuard(session);
               const snapshot = await readCollection(session, FAVORITES_COLLECTION).catch(() => null);
               if (!canUpdate()) return;
-              if (snapshot) {
-                const ratings = await getRatingOverlay(session);
-                if (!canUpdate()) return;
-                setFavorites(overlayFavorites(snapshot.tracks, ratings));
-                setIsLoading(false);
+              if (Array.isArray(snapshot?.tracks) && await publish(snapshot.tracks, current)) {
+                snapshotTime = snapshot.updatedAt ?? Infinity;
               }
-              await waitForOutboxDrain(session);
+              // The snapshot guard fences a rating refresh that completed while
+              // this screen was still waiting on SQLite. Do not start a fallback
+              // request under the new revision.
+              if (current && !current()) return;
+              if (!canUpdate()) return;
+              const refreshed = await waitForOutboxDrain(session).catch(() => null);
+              if (!canUpdate()) return;
+              // A completed drain already fetched favorites after the last PUT.
+              // Read the overlay again in case a rating arrived during that GET.
+              if (refreshed?.isCurrent?.() && Array.isArray(refreshed.favorites)) {
+                snapshotTime = Infinity;
+                if (!forceRefresh && await publish(normalizeTracks(refreshed.favorites), refreshed.isCurrent)) return;
+              }
             }
             if (!canUpdate()) return;
+            const current = session && captureFavoritesSnapshotGuard(session);
             return fetchCatalogWithCache('/api/favorites', {
               key: 'favorites',
               userId,
@@ -474,17 +498,11 @@ export default function LibraryScreen({
               forceRefresh,
               signal: controller.signal,
               transform: normalizeTracks,
-              onData: async (data) => {
-                const projected = session
-                  ? overlayFavorites(
-                      Array.isArray(data) ? data : [],
-                      await getRatingOverlay(session),
-                    )
-                  : data;
-                if (canUpdate()) {
-                  setFavorites(Array.isArray(projected) ? projected : []);
-                  setIsLoading(false);
-                }
+              onData: (data, { fromCache, savedAt } = {}) => {
+                // An edit can be newer than SQLite, but a cached Home preview
+                // must never roll back a reconciled like or a live response.
+                if (fromCache && snapshotTime !== null && !(savedAt > snapshotTime)) return;
+                return publish(Array.isArray(data) ? data : [], current);
               },
             });
           })(),
@@ -538,7 +556,7 @@ export default function LibraryScreen({
         }
       }
     },
-    [userId, setFavorites, setHistory, fetchHistory],
+    [userId, serverUrl, setFavorites, setHistory, fetchHistory],
   );
 
   useEffect(() => {

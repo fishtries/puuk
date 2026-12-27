@@ -191,6 +191,165 @@ describe('LibraryScreen', () => {
     useDownloaded.mockReturnValue(null);
   });
 
+  describe('favorites synchronization', () => {
+    const sessions = require('../../../offline/session');
+    const index = require('../../../offline');
+    const outbox = require('../../../offline/outbox/runtime');
+    const owner = { origin: 'https://puuk.app', userId: '1' };
+    const cached = [{ id: 'old-preview' }];
+    const saved = [{ id: 'saved' }];
+    const requests = () => fetchCatalogWithCache.mock.calls.filter(([path]) => path === '/api/favorites');
+    let session, snapshot, drain, overlay, listening, renderer;
+    function Probe() {
+      listening = useLibraryListening();
+      return null;
+    }
+    async function open() {
+      await act(async () => {
+        renderer = renderLibrary(
+          <LibraryListeningProvider userId={1}>
+            <LibraryTab navigation={mockNavigation} currentUser={{ id: 1 }} />
+            <Probe />
+          </LibraryListeningProvider>,
+        );
+      });
+    }
+    beforeEach(() => {
+      session = { owner, activationId: 'initial' };
+      jest.spyOn(sessions, 'getOfflineSession').mockImplementation(() => session);
+      jest.spyOn(sessions, 'isOfflineSessionCurrent').mockImplementation(value => value === session);
+      snapshot = jest.spyOn(index, 'readCollection').mockResolvedValue(null);
+      drain = jest.spyOn(outbox, 'waitForOutboxDrain').mockResolvedValue(undefined);
+      overlay = jest.spyOn(outbox, 'getRatingOverlay').mockResolvedValue([]);
+      authFetch.mockImplementation(async () => ({ ok: true, json: async () => [] }));
+      fetchCatalogWithCache.mockImplementation(async (path, { onData }) => {
+        if (path === '/api/favorites') await onData(cached, { fromCache: true });
+      });
+    });
+    afterEach(() => jest.restoreAllMocks());
+
+    it('projects normalized drain tracks with the latest overlay and still requests a manual refresh', async () => {
+      drain.mockResolvedValue({
+        isCurrent: () => true, favorites: [{ track_id: 0 }, { id: 'removed' }],
+      });
+      overlay.mockResolvedValueOnce([
+        { trackId: 'removed', rating: 'neutral' },
+        { trackId: 'pending', rating: 'like', track: { id: 'pending' } },
+      ]);
+      await open();
+      expect(listening.favorites).toMatchObject([
+        { id: 0, coverArt: owner.origin + '/api/cover/0' }, { id: 'pending' },
+      ]);
+      expect(requests()).toHaveLength(0);
+      let finish;
+      fetchCatalogWithCache.mockImplementation(async (path, { onData }) => {
+        if (path !== '/api/favorites') return;
+        await onData(cached, { fromCache: true, savedAt: 999 });
+        await new Promise(resolve => { finish = resolve; });
+        await onData([{ id: 'manual' }], { fromCache: false });
+      });
+      await act(async () => { renderer.root.findByType(RefreshControl).props.onRefresh(); });
+      expect(requests()).toHaveLength(1);
+      expect(requests()[0][1].forceRefresh).toBe(true);
+      expect(listening.favorites[0].id).toBe(0);
+      await act(async () => { finish(); });
+      expect(listening.favorites).toEqual([{ id: 'manual' }]);
+    });
+
+    it.each([
+      [saved, 99, saved],
+      [saved, 100, saved],
+      [[], 99, []],
+      [saved, undefined, saved],
+      [saved, 101, cached],
+    ])('compares SQLite %j with cached favorites saved at %s', async (tracks, savedAt, expected) => {
+      snapshot.mockResolvedValue({ tracks, updatedAt: 100 });
+      drain.mockRejectedValue(new Error('Offline'));
+      fetchCatalogWithCache.mockImplementation(async (path, { onData }) => {
+        if (path === '/api/favorites') await onData(cached, { fromCache: true, savedAt });
+      });
+      await open();
+      expect(requests()).toHaveLength(1);
+      expect(listening.favorites).toEqual(expected);
+    });
+
+    it('keeps the catalog fallback when SQLite is unavailable and the drain is stale', async () => {
+      snapshot.mockRejectedValue(new Error('Bad snapshot'));
+      drain.mockResolvedValue({ isCurrent: () => false, favorites: saved });
+      await open();
+      expect(listening.favorites).toEqual(cached);
+    });
+
+    it('does not let a delayed cache projection replace a network response', async () => {
+      let release;
+      overlay.mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
+      fetchCatalogWithCache.mockImplementation(async (path, { onData }) => {
+        if (path !== '/api/favorites') return;
+        onData(cached, { fromCache: true });
+        await onData(saved, { fromCache: false });
+      });
+      await open();
+      expect(listening.favorites).toEqual(saved);
+      await act(async () => { release([]); });
+      expect(listening.favorites).toEqual(saved);
+    });
+
+    it('discards a network response if the outbox refreshed while it was pending', async () => {
+      let valid = true;
+      jest.spyOn(outbox, 'captureFavoritesSnapshotGuard').mockImplementation(() => () => valid);
+      fetchCatalogWithCache.mockResolvedValue(undefined);
+      await open();
+      await act(async () => {
+        listening.setFavorites(saved);
+        valid = false;
+        await requests()[0][1].onData(cached, { fromCache: false });
+      });
+      expect(listening.favorites).toEqual(saved);
+    });
+
+    it('keeps a rating refresh that finished before the library could join the drain', async () => {
+      let release, generation = 1;
+      jest.spyOn(outbox, 'captureFavoritesSnapshotGuard').mockImplementation(() => {
+        const at = generation;
+        return () => at === generation;
+      });
+      snapshot.mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
+      await open();
+      await act(async () => {
+        generation++;
+        listening.setFavorites(saved);
+        release({ tracks: [], updatedAt: 100 });
+      });
+      expect(listening.favorites).toEqual(saved);
+    });
+
+    it.each([{ userId: 'other' }, { origin: 'https://other.test' }])(
+      'never reads favorites under a different profile %j',
+      async mismatch => {
+        session = { owner: { ...owner, ...mismatch } };
+        await open();
+        expect(snapshot).not.toHaveBeenCalled();
+        expect(drain).not.toHaveBeenCalled();
+        expect(requests()).toHaveLength(0);
+      },
+    );
+
+    it.each(['revision', 'session'])('discards a drain superseded during its overlay read by a new %s', async change => {
+      let release, valid = true;
+      drain.mockResolvedValue({ isCurrent: () => valid, favorites: cached });
+      overlay.mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
+      await open();
+      await act(async () => {
+        if (change === 'session') session = { owner, activationId: 'next' };
+        else valid = false;
+        listening.setFavorites(saved);
+        release([]);
+      });
+      expect(listening.favorites).toEqual(saved);
+      if (change === 'session') expect(requests()).toHaveLength(0);
+    });
+  });
+
   it('shows the search input and placeholder before starting the first library load', async () => {
     const currentUser = { id: 1 };
     const screen = canLoad => (

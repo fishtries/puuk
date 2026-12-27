@@ -74,51 +74,72 @@ async function loadCollections(session, checkedRatings) {
   }));
   const items = snapshots.filter(Boolean);
   const membership = new Map();
-  for (const [index, item] of items.entries()) {
-    for (const track of item.tracks) {
-      const id = trackId(track);
-      if (!membership.has(id)) membership.set(id, new Set());
-      membership.get(id).add(index);
-    }
-  }
-  return { items, membership, states: new Map(), ratings };
+  // Keep each occurrence, including repeated playlist entries. Only this
+  // private index is mutable, never the tracks or progress returned to React.
+  const rows = items.map((item, section) => item.tracks.map(track => {
+    const id = trackId(track);
+    const row = { section, offset: -1 };
+    if (!membership.has(id)) membership.set(id, []);
+    membership.get(id).push(row);
+    return row;
+  }));
+  return { items, membership, rows, states: new Map(), ratings };
 }
 
-function collectionWithProgress(item, { states, excluded }) {
-  const tracks = item.tracks.filter(track => !excluded.has(trackId(track)));
-  const progress = tracks.map(track => states.get(trackId(track)));
-  const ready = progress.reduce((count, entry) => count + Number(entry.state === 'ready'), 0);
+function collectionWithProgress(item, { states, excluded, rows }, section) {
+  const tracks = [];
+  const progress = [];
+  let ready = 0;
+  item.tracks.forEach((track, i) => {
+    const id = trackId(track);
+    const row = rows[section][i];
+    row.offset = excluded.has(id) ? -1 : tracks.length;
+    if (row.offset < 0) return;
+    const entry = states.get(id);
+    tracks.push(track);
+    progress.push(entry);
+    if (entry.state === 'ready') ready++;
+  });
   return { ...item, tracks, progress: { ready, total: tracks.length, tracks: progress } };
 }
 
-async function updateCollections(session, index, previous, { ids: changedIds, verify }) {
-  const ids = previous && !verify ? changedIds : index.membership.keys();
+async function updateCollections(session, index, previous, { ids: notified, verify, rebuild }) {
+  const ids = previous && !verify ? notified : index.membership.keys();
   const visible = [...ids].filter(id => index.membership.has(id) && !index.excluded.has(id));
+  let collections = previous;
   if (visible.length) {
     const progress = await collectionProgress(session, visible);
     if (!isOfflineSessionCurrent(session)) return [];
     for (const entry of progress.tracks) {
       if (index.states.get(entry.trackId)?.state === entry.state) continue;
       index.states.set(entry.trackId, entry);
-      if (previous) changedIds.add(entry.trackId);
+      if (!previous) continue;
+      for (const { section, offset } of index.membership.get(entry.trackId)) {
+        if (rebuild.has(section) || offset < 0) continue;
+        if (collections === previous) collections = previous.slice();
+        const item = previous[section];
+        if (collections[section] === item) {
+          collections[section] = {
+            ...item, progress: { ...item.progress, tracks: item.progress.tracks.slice() },
+          };
+        }
+        const next = collections[section].progress;
+        next.ready += Number(entry.state === 'ready') - Number(next.tracks[offset].state === 'ready');
+        next.tracks[offset] = entry;
+      }
     }
   }
-  if (!previous) return index.items.map(item => collectionWithProgress(item, index));
-
-  const affected = new Set();
-  for (const id of changedIds) {
-    for (const position of index.membership.get(id) || []) affected.add(position);
-  }
-  if (!affected.size) return previous;
-  const collections = previous.slice();
-  for (const position of affected) {
-    collections[position] = collectionWithProgress(index.items[position], index);
+  if (!previous) return index.items.map((item, i) => collectionWithProgress(item, index, i));
+  // Excluding or restoring a track can shift every later visible offset.
+  for (const section of rebuild) {
+    if (collections === previous) collections = previous.slice();
+    collections[section] = collectionWithProgress(index.items[section], index, section);
   }
   return collections;
 }
 
 function pendingChanges() {
-  return { full: false, verify: false, storage: false, exclusions: false, ids: new Set() };
+  return { full: false, verify: false, storage: false, exclusions: false, ids: new Set(), rebuild: new Set() };
 }
 
 export default function useDownloaded(enabled = true, { includeStorageStatus = true } = {}) {
@@ -170,7 +191,7 @@ export default function useDownloaded(enabled = true, { includeStorageStatus = t
               const ids = changes.verify ? index.membership.keys() : changes.ids;
               for (const id of ids) {
                 if (excluded.has(id) === index.excluded.has(id)) continue;
-                changes.ids.add(id);
+                for (const row of index.membership.get(id) || []) changes.rebuild.add(row.section);
                 if (excluded.has(id)) index.excluded.add(id);
                 else index.excluded.delete(id);
               }
@@ -181,8 +202,9 @@ export default function useDownloaded(enabled = true, { includeStorageStatus = t
             if (!current()) continue;
           }
           if (includeStorageStatus) {
-            if (!checkAll && !changes.storage) usedBytes = budget?.readProgressUsedBytes?.();
-            if (checkAll || changes.storage || usedBytes == null) {
+            const checkStorage = checkAll || changes.storage || changes.ids.size > 0;
+            if (!checkStorage) usedBytes = budget?.readProgressUsedBytes?.();
+            if (checkStorage || usedBytes == null) {
               budget = await readStorageBudget(owner, { trackProgress: true });
               if (!current()) continue;
               wave = await readOfflineWaveStatus(owner, budget);
@@ -193,12 +215,12 @@ export default function useDownloaded(enabled = true, { includeStorageStatus = t
           const downloadStatus = getBackgroundDownloadStatus();
           const previous = snapshot;
           snapshot = { session: owner, collections, budget, usedBytes, wave, downloadStatus };
-          if (previous && previous.collections === collections && previous.downloadStatus === downloadStatus) {
-            if (changes.ids.size && !includeStorageStatus) continue;
-            // Keep the new transfer reader even when its current values haven't changed.
-            if (changes.verify && !changes.storage && previous.usedBytes === usedBytes &&
-                sameStatus(previous.budget, budget) && sameStatus(previous.wave, wave)) continue;
-          }
+          // An explicit storage event (e.g. replaced artwork at the same URI)
+          // still needs to render when batched with a duplicate track status.
+          if (previous && !changes.storage && (changes.ids.size || changes.verify) &&
+              previous.collections === collections && previous.downloadStatus === downloadStatus &&
+              previous.usedBytes === usedBytes && sameStatus(previous.budget, budget) &&
+              sameStatus(previous.wave, wave)) continue;
           setData(snapshot);
         }
       } catch {
@@ -237,7 +259,6 @@ export default function useDownloaded(enabled = true, { includeStorageStatus = t
         if (!includeStorageStatus) return;
       } else if (trackEvents.has(event?.type) && id != null) {
         changes.ids.add(String(id));
-        changes.storage = true;
         if (event.type === 'download-excluded' || event.type === 'download-restored') changes.exclusions = true;
       } else if (event?.key || storageEvents.has(event?.type)) {
         if (event?.key && !storageSettings.has(event.key)) return;

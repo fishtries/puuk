@@ -432,7 +432,9 @@ describe('HomeScreen', () => {
     });
     expect(useDownloaded).not.toHaveBeenCalled();
     expect(fetchCatalogWithCache).toHaveBeenCalledTimes(1);
-    expect(fetchCatalogWithCache).toHaveBeenCalledWith('/api/favorites', expect.objectContaining({ userId: 7 }));
+    expect(fetchCatalogWithCache).toHaveBeenCalledWith('/api/favorites', expect.objectContaining({
+      userId: 7, favoritesPreview: true,
+    }));
     const { onData, signal } = fetchCatalogWithCache.mock.calls[0][1];
     await act(async () => onData(favorites));
     expect(listening.favorites[0]).toMatchObject(favorites[0]);
