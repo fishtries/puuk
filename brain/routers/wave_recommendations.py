@@ -21,6 +21,7 @@ from services.offline_wave import rank_downloads
 from services.aurora import point_hint, tag_hint
 from services.media_locations import qdrant_point_id
 from services import wave_mix, wave_starts
+from routers import vibe_pages
 from services.recommendation_service import (
     WaveInputs,
     build_wave_track_payload,
@@ -30,6 +31,7 @@ from services.recommendation_service import (
 )
 
 router = APIRouter(prefix="/api/wave", tags=["wave-recommendations"])
+router.include_router(vibe_pages.router)
 
 # Максимум исключаемых ID за один запрос (protection против раздутого клиента).
 MAX_EXCLUDE_IDS = 100
