@@ -219,6 +219,7 @@ if (fs.existsSync(fabricMenuFile)) {
         NSURL *url = link.empty() ? nil : [NSURL URLWithString:@(link.c_str())];
         [self updateRowContextMenu:newViewProps.shouldOpenOnLongPress dragURL:url];
         [self updateLibraryDrag:newViewProps];
+        [self updateMenuButton];
     }
 ${update}`);
   if (!patched.includes('PuukEntityContextMenu *_entityMenu;') ||

@@ -86,7 +86,12 @@ describe('patch-react-native-menu', () => {
     expect(patched).toContain('[[PuukEntityContextMenu alloc] initWithSource:self');
     expect(patched).toContain('_entityMenu.dragURL = url;');
     expect(patched).toContain('[_entityMenu detach];');
-    expect(patched).toContain('_view.userInteractionEnabled = !enabled;');
+    expect(patched).toContain('BOOL active = !_entityMenu && !_libraryDrop;');
+    expect(patched).toContain('_view.userInteractionEnabled = active;');
+    expect(patched).toContain('_view.isAccessibilityElement = active;');
+    expect(patched).toContain('_view.accessibilityElementsHidden = !active;');
+    expect(patched).toMatch(/updateLibraryDrag:newViewProps\];\s*\[self updateMenuButton\];/);
+    expect(patched).toMatch(/updateMenuButton\];\s*\[super prepareForRecycle\];/);
     for (const file of ['PuukEntityContextMenu.h', 'PuukEntityContextMenu.m', 'PuukLibraryDrop.h', 'PuukLibraryDrop.m']) {
       expect(fs.readFileSync(path.join(path.dirname(fabricFile), file))).toEqual(
         fs.readFileSync(path.join(rootDir, 'scripts', file)),

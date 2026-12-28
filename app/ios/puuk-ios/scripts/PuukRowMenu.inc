@@ -23,8 +23,18 @@
         }
         _entityMenu.dragURL = url;
     }
-    _view.userInteractionEnabled = !enabled;
     self.overrideUserInterfaceStyle = enabled ? _view.overrideUserInterfaceStyle : UIUserInterfaceStyleUnspecified;
+}
+
+// Fabric reads isAccessibilityElement from its contentView (the UIButton).
+// Only tap menus own focus. The viewport and long-press rows expose their
+// React children, which carry the card labels and reorder actions.
+- (void)updateMenuButton
+{
+    BOOL active = !_entityMenu && !_libraryDrop;
+    _view.userInteractionEnabled = active;
+    _view.isAccessibilityElement = active;
+    _view.accessibilityElementsHidden = !active;
 }
 
 - (void)updateLibraryDrag:(const MenuViewProps &)props
@@ -36,9 +46,6 @@
         _libraryDrop = nil;
         return;
     }
-    // A viewport is a passive container, never the menu button for its children.
-    _view.userInteractionEnabled = NO;
-    _view.accessibilityElementsHidden = YES;
     if (!_libraryDrop) {
         __weak MenuView *weakRow = self;
         _libraryDrop = [[PuukLibraryDrop alloc] initWithView:self
@@ -62,7 +69,7 @@
 {
     [_libraryDrop detach];
     _libraryDrop = nil;
-    _view.accessibilityElementsHidden = NO;
     [self updateRowContextMenu:NO dragURL:nil];
+    [self updateMenuButton];
     [super prepareForRecycle];
 }
