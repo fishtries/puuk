@@ -160,6 +160,9 @@ if (fs.existsSync(fabricMenuFile)) {
 	puukLibraryBottomInset?: Double;
 	onPuukLibraryDrag?: DirectEventHandler<{ phase: string; itemKey: string; x: Double; y: Double }>;`],
   ]);
+  patchMenuFile(nativeSpec, 'puukLibraryCanUnpin?:', [
+    ['puukLibraryViewport?: boolean;', 'puukLibraryViewport?: boolean;\n\tpuukLibraryCanUnpin?: boolean;'],
+  ]);
 
   // The common long-press path no longer needs a track-only codegen prop.
   const spec = fs.readFileSync(nativeSpec, 'utf8');

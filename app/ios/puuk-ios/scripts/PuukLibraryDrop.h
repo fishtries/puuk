@@ -8,6 +8,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (instancetype)initWithView:(UIView *)view
                       notify:(void (^)(NSString *phase, NSString *key, CGPoint point))notify;
 @property (nonatomic, copy) NSArray<NSNumber *> *rowEnds;
+@property (nonatomic) BOOL canUnpin;
 @property (nonatomic) CGFloat bottomInset;
 + (BOOL)prepareSession:(id<UIDragSession>)session from:(UIView *)source key:(NSString *)key;
 - (void)detach;

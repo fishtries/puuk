@@ -158,4 +158,14 @@ final class MenuGestureTests: XCTestCase {
         source.press(forDuration: 0.9, thenDragTo: target, withVelocity: .slow, thenHoldForDuration: 0.4)
         XCTAssertTrue(action("Dropped playlist-test").waitForExistence(timeout: 4))
     }
+
+    func testDragOnlyPinBelowThePinnedRows() {
+        app.launchArguments = ["-library"]
+        app.launch()
+        let source = app.descendants(matching: .any)["playlist"]
+            .coordinate(withNormalizedOffset: CGVector(dx: 0.2, dy: 0.5))
+        let target = source.withOffset(CGVector(dx: app.frame.width * 0.7, dy: 160))
+        source.press(forDuration: 1, thenDragTo: target, withVelocity: .slow, thenHoldForDuration: 0.4)
+        XCTAssertTrue(action("Unpinned playlist-test").waitForExistence(timeout: 4))
+    }
 }

@@ -65,9 +65,11 @@
         self.collectionMenus = [NSMutableArray array];
         self.libraryDrop = [[PuukLibraryDrop alloc] initWithView:root
             notify:^(NSString *phase, NSString *key, CGPoint point) {
-                if ([phase isEqual:@"drop"]) result.text = [@"Dropped " stringByAppendingString:key];
+                if (![phase isEqual:@"drop"]) return;
+                result.text = [(point.y > 260 ? @"Unpinned " : @"Dropped ") stringByAppendingString:key];
             }];
         self.libraryDrop.rowEnds = @[@260];
+        self.libraryDrop.canUnpin = YES;
         CGFloat side = floor((root.bounds.size.width - 52) / 2);
         [self addCollection:@"Playlist" subtitle:@"7 tracks" symbol:@"music.note.list" url:nil
                       frame:CGRectMake(20, 180, side, 72) inList:list result:result];

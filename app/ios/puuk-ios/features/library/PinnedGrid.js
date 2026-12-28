@@ -31,7 +31,9 @@ const spring = {
 const topInset = 8;
 export const pinnedCardHeight = 72;
 export const gridGap = 12;
+const gridMargin = 18;
 const edgeZone = 48;
+const savedTarget = 'saved';
 const noActions = [];
 
 // Dynamic Type can change the height of each row. For a new pin reserve
@@ -57,10 +59,11 @@ function rowEnd(slots, index) {
     : here.y + here.height + gridGap;
 }
 
-function destination(slots, x, y) {
+function destination(slots, x, y, adding) {
   'worklet';
   const last = slots.at(-1);
-  if (y < -44 || y > last.y + last.height + gridGap) return null;
+  if (y < -44) return null;
+  if (y > last.y + last.height + gridGap) return adding ? null : savedTarget;
   let row = 0;
   while (row + 2 < slots.length && y > rowEnd(slots, row)) {
     row += 2;
@@ -120,12 +123,18 @@ function useFallbackPan(
           finger.value = { x, y };
           const area = dragArea.value;
           // Outside the scroll zones only a new drop slot needs a JS preview.
-          // null represents a valid move outside the pinned section.
-          if (area && y >= edgeZone && y <= area.height - edgeZone) {
+          if (
+            area &&
+            x >= 0 &&
+            x < area.width &&
+            y >= edgeZone &&
+            y <= area.height - edgeZone
+          ) {
             const slot = destination(
               area.slots,
               x - area.left,
               y + dragScroll.value - topInset,
+              area.adding,
             );
             if (slot === lastSlot.value) return;
             lastSlot.value = slot;
@@ -159,7 +168,8 @@ function PinCell({ item, index, children, preview, onLayout, source }) {
   const dragging = preview?.from === index;
   let target = index;
   if (preview?.to != null) {
-    const { from, to } = preview;
+    const { from } = preview;
+    const to = preview.to === savedTarget ? preview.slots.length : preview.to;
     if (from < index && index <= to) target--;
     if (from > index && index >= to) target++;
   }
@@ -249,6 +259,31 @@ function DropSlot({ preview }) {
   );
 }
 
+function UnpinTarget({ selected }) {
+  const translate = useTranslation();
+  const accent = useLibraryAccent();
+  const color = selected ? accent : libraryColors.secondaryText;
+  return (
+    <View
+      testID="unpin-drop-target"
+      pointerEvents="none"
+      style={[
+        styles.drop,
+        StyleSheet.absoluteFill,
+        {
+          borderColor: color,
+          backgroundColor: selected
+            ? libraryColors.surface
+            : libraryColors.background,
+        },
+      ]}
+    >
+      <SymbolView name="pin.slash" size={16} tintColor={color} />
+      <Text style={[styles.dropLabel, { color }]}>{translate('unpin')}</Text>
+    </View>
+  );
+}
+
 function FloatingCard({ preview, finger, renderCollection }) {
   const { offsetX, offsetY, width, item } = preview;
   const position = useAnimatedStyle(() => ({
@@ -278,14 +313,21 @@ export default function LibraryGrid({
   renderCollection,
   onMove,
   onPin,
+  onUnpin,
   inset,
   listRef,
   bottomInset,
-  savedHeader,
+  savedTitle,
+  savedFilters,
   ...listProps
 }) {
   const layouts = useRef([]);
-  const viewport = useRef({ offset: 0, height: 0, width: 0 });
+  const viewport = useRef({
+    offset: 0,
+    height: 0,
+    width: 0,
+    savedHeaderHeight: 0,
+  });
   const drag = useRef(null);
   const native = hasNativePreviewMenu();
   const source = useSharedValue(null);
@@ -298,12 +340,13 @@ export default function LibraryGrid({
   const preview =
     active && pendingPreview?.signature === signature ? pendingPreview : null;
   const adding = preview?.from === featured.length;
+  const canUnpin = !!preview && !adding;
   const cards = useMemo(
     () =>
       featured.map((item, pinIndex) =>
         renderCollection(item, {
           pinIndex,
-          libraryKey: featured.length > 1 ? item.key : undefined,
+          libraryKey: item.key,
         }),
       ),
     [featured, renderCollection],
@@ -315,7 +358,9 @@ export default function LibraryGrid({
     dragArea.value = current
       ? {
           slots: current.slots,
+          adding: current.adding,
           left,
+          width: viewport.current.width,
           height: viewport.current.height - bottomInset,
         }
       : null;
@@ -347,8 +392,7 @@ export default function LibraryGrid({
       const item = adding
         ? data.find((item) => item.key === key)
         : featured[from];
-      if (!active || !item || drag.current || (!adding && featured.length < 2))
-        return;
+      if (!active || !item || drag.current) return;
       const slots = layouts.current.slice(0, featured.length);
       if (featured.some((_, i) => !slots[i])) return;
       const { offset, width } = viewport.current;
@@ -382,16 +426,21 @@ export default function LibraryGrid({
       if (!current) return;
       current.x = x;
       current.y = y;
-      const to = destination(
-        current.slots,
-        x - left,
-        y + current.scroll - topInset,
-      );
+      const { width, height } = viewport.current;
+      const inside = x >= 0 && x < width && y >= 0 && y < height - bottomInset;
+      const to = inside
+        ? destination(
+            current.slots,
+            x - left,
+            y + current.scroll - topInset,
+            current.adding,
+          )
+        : null;
       if (current.to === to) return;
       current.to = to;
       setPreview((previous) => previous && { ...previous, to });
     },
-    [left],
+    [left, bottomInset],
   );
 
   const finish = useCallback(
@@ -403,10 +452,11 @@ export default function LibraryGrid({
       setPreview(null);
       const { from, to, item, adding } = current;
       if (!success || to == null || (to === from && !adding)) return;
-      if (adding) onPin(item.key, featured[to]?.key ?? null);
+      if (to === savedTarget) onUnpin(item.key);
+      else if (adding) onPin(item.key, featured[to]?.key ?? null);
       else onMove(item.key, featured[to].key);
     },
-    [update, onMove, onPin, featured],
+    [update, onMove, onPin, onUnpin, featured],
   );
 
   const handleLibraryDrag = useCallback(
@@ -450,7 +500,14 @@ export default function LibraryGrid({
       if (!current || height <= 0) return;
       const { slots, x, y, scroll } = current;
       const last = slots.at(-1);
-      const max = Math.max(0, last.y + last.height + topInset * 2 - height);
+      // Allow the Saved target to scroll into reach below a tall pinned grid.
+      const extra = current.adding
+        ? 0
+        : viewport.current.savedHeaderHeight + gridMargin;
+      const max = Math.max(
+        0,
+        last.y + last.height + topInset * 2 + extra - height,
+      );
       const step =
         y < edgeZone
           ? -Math.max(10, (scroll - max) / 12)
@@ -518,7 +575,7 @@ export default function LibraryGrid({
                   key={item.key}
                   item={item}
                   index={i}
-                  source={!native && featured.length > 1 ? source : null}
+                  source={native ? null : source}
                   preview={preview}
                   onLayout={(slot, layout) => {
                     layouts.current[slot] = layout;
@@ -530,7 +587,19 @@ export default function LibraryGrid({
               {adding && <DropSlot preview={preview} />}
             </View>
           )}
-          {savedHeader}
+          <View
+            onLayout={({ nativeEvent }) => {
+              viewport.current.savedHeaderHeight = nativeEvent.layout.height;
+            }}
+          >
+            {savedTitle}
+            <View style={styles.savedFilters}>
+              <View style={canUnpin && styles.hidden}>{savedFilters}</View>
+              {canUnpin && (
+                <UnpinTarget selected={preview.to === savedTarget} />
+              )}
+            </View>
+          </View>
         </>
       }
     />
@@ -541,6 +610,7 @@ export default function LibraryGrid({
         {...viewProps}
         actions={noActions}
         puukLibraryViewport={active}
+        puukLibraryCanUnpin={canUnpin}
         puukLibraryRows={rowEnds}
         puukLibraryBottomInset={bottomInset}
         onPuukLibraryDrag={handleLibraryDrag}
@@ -578,8 +648,9 @@ const styles = StyleSheet.create({
     flexWrap: 'wrap',
     marginHorizontal: -gridGap / 2,
     rowGap: gridGap,
-    marginBottom: 18,
+    marginBottom: gridMargin,
   },
+  savedFilters: { marginBottom: gridGap },
   cell: { width: '50%', paddingHorizontal: gridGap / 2 },
   saved: { paddingBottom: 18 },
   hidden: { opacity: 0 },

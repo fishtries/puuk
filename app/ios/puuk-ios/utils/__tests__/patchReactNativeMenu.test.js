@@ -66,6 +66,8 @@ describe('patch-react-native-menu', () => {
     expect(spec).toContain('puukDragUrl?: string;');
     expect(spec).toContain('puukLibraryKey?: string;');
     expect(spec).toContain('puukLibraryViewport?: boolean;');
+    expect(spec).toContain('puukLibraryCanUnpin?: boolean;');
+    expect(patched).toContain('_libraryDrop.canUnpin = props.puukLibraryCanUnpin;');
     expect(spec).toContain('onPuukLibraryDrag?: DirectEventHandler');
     expect(patched).toContain('emitter->onPuukLibraryDrag(');
     expect(patched).toContain('[self updateLibraryDrag:newViewProps];');
@@ -107,6 +109,7 @@ describe('patch-react-native-menu', () => {
     const drop = fs.readFileSync(path.join(nativeDir, 'PuukLibraryDrop.m'), 'utf8');
     expect(drop).toContain('session.localDragSession.localContext');
     expect(drop).toContain('drag.owner == self');
+    expect(drop).toContain('point.y < bottom && (inGrid || _canUnpin)');
     expect(drop).toContain('UIDropOperationCancel');
     expect(drop).toContain('performDrop:');
     expect(entityMenu).toContain('PuukPreviewMaxWidth = 360');

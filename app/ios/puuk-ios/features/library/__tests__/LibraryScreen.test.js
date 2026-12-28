@@ -572,6 +572,10 @@ describe('LibraryScreen', () => {
         state = insertPin(state, key, beforeKey);
         return state;
       });
+      removePinnedCollection.mockImplementation(async (_, key) => {
+        state = state.filter(pin => pin !== key);
+        return state;
+      });
       movePinnedCollection.mockImplementation(async (_, key, target) => {
         state = movePin(state, key, target);
         return state;
@@ -640,6 +644,7 @@ describe('LibraryScreen', () => {
       act(() => playlist.props.onOpenMenu());
       expect(renderer.root.findAllByProps({ testID: 'pin-drop-target' })).toHaveLength(0);
       const drag = startDrag('playlist-1');
+      expect(viewport().props.puukLibraryCanUnpin).toBe(false);
       expect(viewport().props.puukLibraryRows).toEqual([86, 176]);
       expect(renderer.root.findAll(node => node.type === View && node.props.testID === 'pin-drop-target')).toHaveLength(1);
       const target = { x: 110, y: 45 };
@@ -653,6 +658,85 @@ describe('LibraryScreen', () => {
       expect(shortcutTitles()).toEqual(['A list', 'Favorites', 'Downloaded']);
       expect(viewport().props.puukLibraryRows).toEqual([]);
       expect(mockNavigation.navigate).not.toHaveBeenCalled();
+    });
+
+    it('returns a pinned playlist to its sorted Saved position on drop, once', async () => {
+      await act(async () => { renderer = renderLibrary(screen(1)); });
+      filter('Playlists');
+      sort('librarySortByName');
+      const saved = keys();
+      await select('A list', 'pin');
+      expect(keys()).not.toContain('playlist-1');
+      const drag = startDrag(2);
+      expect(viewport().props.puukLibraryCanUnpin).toBe(true);
+      const target = () => StyleSheet.flatten(source('unpin-drop-target').props.style);
+      const inactive = target().borderColor;
+      const point = { x: 211, y: 310 };
+      act(() => drag.onUpdate(point));
+      expect(target().borderColor).not.toBe(inactive);
+      expect(removePinnedCollection).not.toHaveBeenCalled();
+      expect(keys()).not.toContain('playlist-1');
+      await act(async () => drag.onFinalize(point, true));
+      act(() => drag.onFinalize(point, true));
+      expect(removePinnedCollection).toHaveBeenCalledTimes(1);
+      expect(removePinnedCollection).toHaveBeenCalledWith({ serverUrl: 'https://puuk.app', userId: 1 }, 'playlist-1');
+      expect(shortcutTitles()).toEqual(['Favorites', 'Downloaded']);
+      expect(keys()).toEqual(saved);
+      expect(viewport().props.puukLibraryCanUnpin).toBe(false);
+      expect(renderer.root.findAllByProps({ testID: 'unpin-drop-target' })).toHaveLength(0);
+      expect(mockNavigation.navigate).not.toHaveBeenCalled();
+    });
+
+    it.each(['bare', 'storeClient'])('allows dragging the last built-in out and back in %s', async environment => {
+      Constants.executionEnvironment = environment;
+      await act(async () => { renderer = renderLibrary(screen(1)); });
+      const saved = { x: 88, y: 220 };
+      const first = startDrag(0);
+      await act(async () => first.onFinalize(saved, true));
+      expect(source('pin-cell-downloaded')).toBeTruthy();
+      expect(keys()).toContain('favorites');
+      const last = startDrag(0);
+      await act(async () => last.onFinalize(saved, true));
+      expect(renderer.root.findAllByProps({ testID: 'library-featured' })).toHaveLength(0);
+      expect(keys().slice(0, 2)).toEqual(['favorites', 'downloaded']);
+      const back = startDrag('favorites');
+      await act(async () => back.onFinalize({ x: 115, y: 44 }, true));
+      expect(source('pin-cell-favorites')).toBeTruthy();
+      expect(keys()).not.toContain('favorites');
+      expect(keys()).toContain('downloaded');
+    });
+
+    it('ignores cancelled, out-of-bounds and tab bar drops, and lets the user return to a pin', async () => {
+      await act(async () => {
+        renderer = renderLibrary(<LibraryScreen currentUser={{ id: 1 }} bottomInset={72} navigation={mockNavigation} />);
+      });
+      const saved = { x: 63, y: 252 };
+      for (const [point, ok] of [[saved, false], [{ x: 62, y: 590 }, true], [{ x: -5, y: 233 }, true], [{ x: 56, y: -11 }, true]]) {
+        const drag = startDrag(0);
+        act(() => drag.onUpdate(saved));
+        act(() => drag.onFinalize(point, ok));
+      }
+      const drag = startDrag(0);
+      act(() => drag.onUpdate(saved));
+      await act(async () => drag.onFinalize({ x: 275, y: 46 }, true));
+      expect(removePinnedCollection).not.toHaveBeenCalled();
+      expect(shortcutTitles()).toEqual(['Downloaded', 'Favorites']);
+    });
+
+    it('restores the pinned card when saving a drag to Saved fails', async () => {
+      const alert = jest.spyOn(Alert, 'alert').mockImplementation(() => {});
+      try {
+        await act(async () => { renderer = renderLibrary(screen(1)); });
+        const saved = keys();
+        removePinnedCollection.mockRejectedValueOnce(new Error('disk full'));
+        const drag = startDrag(1);
+        await act(async () => drag.onFinalize({ x: 111, y: 387 }, true));
+        expect(alert).toHaveBeenCalledWith('Could not save');
+        expect(shortcutTitles()).toEqual(['Favorites', 'Downloaded']);
+        expect(keys()).toEqual(saved);
+      } finally {
+        alert.mockRestore();
+      }
     });
 
     it('sends only slot changes in the Expo Go fallback, then uses the exact drop', async () => {

@@ -88,9 +88,12 @@
     while (row < (NSInteger)_rowEnds.count && y > _rowEnds[row].doubleValue) row++;
     // The measured boundaries arrive with the first React preview. JS always
     // checks the final coordinates again before persisting an order.
-    BOOL inside = !_rowEnds.count || row < (NSInteger)_rowEnds.count;
-    NSInteger slot = inside ? row * 2 + (point.x >= CGRectGetMidX(interaction.view.bounds)) : -1;
-    BOOL edge = point.y < 48 || point.y > CGRectGetHeight(interaction.view.bounds) - _bottomInset - 48;
+    CGRect bounds = interaction.view.bounds;
+    CGFloat bottom = CGRectGetMaxY(bounds) - _bottomInset;
+    BOOL inGrid = !_rowEnds.count || row < (NSInteger)_rowEnds.count;
+    BOOL inside = CGRectContainsPoint(bounds, point) && point.y < bottom && (inGrid || _canUnpin);
+    NSInteger slot = inGrid ? row * 2 + (point.x >= CGRectGetMidX(bounds)) : -1;
+    BOOL edge = point.y < 48 || point.y > bottom - 48;
     if (edge || slot != _lastSlot) {
         _lastSlot = edge ? NSNotFound : slot;
         _notify(@"move", drag.key, point);

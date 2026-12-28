@@ -68,6 +68,7 @@ import {
   loadPinnedCollections,
   movePin,
   movePinnedCollection,
+  removePinnedCollection,
   togglePinnedCollection,
 } from './pinnedCollections';
 import LibraryGrid, { GridCell, gridGap, pinnedCardHeight } from './PinnedGrid';
@@ -324,6 +325,11 @@ export default function LibraryScreen({
     const next = insertPin(order, key, beforeKey);
     if (next === order) return;
     return savePins(scope => insertPinnedCollection(scope, key, beforeKey), next);
+  }, [order, savePins]);
+
+  const unpin = useCallback(key => {
+    if (!order.includes(key)) return;
+    return savePins(scope => removePinnedCollection(scope, key), order.filter(pin => pin !== key));
   }, [order, savePins]);
 
   const { featured, unsorted } = useMemo(() => {
@@ -964,6 +970,7 @@ export default function LibraryScreen({
           active={isActive}
           onMove={movePinned}
           onPin={pinAt}
+          onUnpin={unpin}
           renderCollection={renderCollection}
           inset={gridInset}
           bottomInset={bottomInset}
@@ -976,14 +983,12 @@ export default function LibraryScreen({
               tintColor={actionColor}
             />
           }
-          savedHeader={
-            <>
-              <Text accessibilityRole="header" style={[styles.sectionTitle, styles.savedTitle]}>
-                {translate('librarySaved')}
-              </Text>
-              {savedFilters}
-            </>
+          savedTitle={
+            <Text accessibilityRole="header" style={[styles.sectionTitle, styles.savedTitle]}>
+              {translate('librarySaved')}
+            </Text>
           }
+          savedFilters={savedFilters}
           ListEmptyComponent={currentUser && collectionStatus === 'loading' ? (
             <TabContentPlaceholder library="grid" />
           ) : (
@@ -1025,7 +1030,6 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     gap: 8,
     alignItems: 'center',
-    marginBottom: 12,
   },
   controlSurface: {
     borderRadius: 22,

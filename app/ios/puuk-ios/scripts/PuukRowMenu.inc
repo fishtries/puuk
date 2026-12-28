@@ -62,6 +62,7 @@
     NSMutableArray<NSNumber *> *ends = [NSMutableArray arrayWithCapacity:props.puukLibraryRows.size()];
     for (auto end : props.puukLibraryRows) [ends addObject:@(end)];
     _libraryDrop.rowEnds = ends;
+    _libraryDrop.canUnpin = props.puukLibraryCanUnpin;
     _libraryDrop.bottomInset = props.puukLibraryBottomInset;
 }
 
