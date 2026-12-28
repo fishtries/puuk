@@ -53,7 +53,7 @@ export const SpecsTab: React.FC<{ form: TagEditorFormApi }> = ({ form }) => {
           </span>
         </div>
 
-        <button type="button" className={styles.searchBtn} onClick={form.handleResync} disabled={form.isResyncing}>
+        <button type="button" className={styles.searchBtn} onClick={form.handleResync} disabled={form.isResyncing || form.isSaving}>
           {form.isResyncing ? (
             <Loader2 size={14} className={styles.spinner} />
           ) : (

@@ -126,7 +126,7 @@ function TagEditorForm({
       {/* Footer */}
       <div className={styles.footer}>
         {form.errorMessage && (
-          <div className={styles.errorBanner} title={form.errorMessage}>
+          <div className={styles.errorBanner} role="alert">
             <AlertCircle size={15} />
             <span>{form.errorMessage}</span>
           </div>
@@ -155,7 +155,7 @@ function TagEditorForm({
               type="button"
               className={styles.saveBtn}
               onClick={form.handleSave}
-              disabled={form.isSaving || form.isReplacing}
+              disabled={form.isSaving || form.isResyncing || form.isReplacing}
             >
               {form.isSaving ? (
                 <>

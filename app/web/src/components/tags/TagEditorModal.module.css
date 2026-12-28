@@ -316,6 +316,21 @@
   box-shadow: 0 0 0 2px var(--accent-glow, rgba(99, 102, 241, 0.2));
 }
 
+.input:read-only {
+  color: var(--text-secondary);
+  background: transparent;
+}
+
+.restoreArtist {
+  align-self: flex-start;
+  color: var(--accent-color);
+  font-size: 12px;
+  background: none;
+  border: 0;
+  cursor: pointer;
+  padding: 0;
+}
+
 .autoGenreHint {
   font-size: 11px;
   line-height: 1.4;
@@ -627,9 +642,8 @@
   align-items: center;
   gap: 6px;
   max-width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
 }
 
 .deleteBtn {

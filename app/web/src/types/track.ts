@@ -67,6 +67,7 @@ export interface TrackEditPayloadDTO {
   lyrics?: string | null;
   cover_action?: 'keep' | 'replace' | 'remove';
   cover_base64?: string | null;
+  cover_url?: string | null;
   cover_mime?: string | null;
 }
 
@@ -74,9 +75,10 @@ export interface MetadataSearchResultDTO {
   title: string;
   artist: string;
   album: string;
-  year?: number;
+  year?: string | number;
   genre?: string;
-  track_number?: string;
+  track_number?: string | number;
+  disc_number?: string | number;
   cover_url?: string;
   source: string;
 }

@@ -1,7 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import {
   Track,
-  TrackEditPayloadDTO,
   MetadataSearchResultDTO,
   LyricsSearchResultDTO,
 } from '../../types/track';
@@ -19,16 +18,18 @@ import { useQueryClient } from '@tanstack/react-query';
 import { usePlayerStore } from '../../store/usePlayerStore';
 import { ApiRequestError } from '../../api/client';
 import { toast } from 'sonner';
+import { metadataFields, trackFields, trackPatch, type CoverEdit, type TagDraft } from './trackEdit';
 
 export type EditorTab = 'tags' | 'cover' | 'lyrics' | 'specs' | 'replace';
 
 const AUDIO_EXTENSIONS = new Set(['.mp3', '.flac', '.m4a', '.mp4', '.ogg', '.opus', '.wav', '.aac']);
 const MAX_AUDIO_SIZE_BYTES = 500 * 1024 * 1024;
 
-/**
- * All editor state and handlers, extracted verbatim from the original TagEditorForm.
- * Tabs receive this object as a single `form` prop.
- */
+const TRACK_LISTS = [
+  'tracks', 'albums', 'album', 'album-tracks', 'favorites', 'history',
+  'playlists', 'playlist', 'search', 'recommendations', 'artist', 'genre-mix',
+];
+
 export function useTagEditorForm(initialTrack: Track, onClose: () => void, initialTab: EditorTab = 'tags') {
   const queryClient = useQueryClient();
   const updateTrackInStore = usePlayerStore((state) => state.updateTrackInStore);
@@ -38,25 +39,23 @@ export function useTagEditorForm(initialTrack: Track, onClose: () => void, initi
   const [currentTrackData, setCurrentTrackData] = useState<Track>(initialTrack);
   const [activeTab, setActiveTab] = useState<EditorTab>(initialTab);
 
-  // Form Fields initialized from props
-  const [title, setTitle] = useState(initialTrack.title || '');
-  const [artist, setArtist] = useState(initialTrack.artist || '');
-  const [album, setAlbum] = useState(initialTrack.album || '');
-  const [albumArtist, setAlbumArtist] = useState(initialTrack.album_artist || '');
-  const [year, setYear] = useState<string>(initialTrack.year ? String(initialTrack.year) : '');
-  const [genre, setGenre] = useState(initialTrack.genre || '');
-  const [trackNumber, setTrackNumber] = useState(
-    initialTrack.track_number || (initialTrack.album_track_position != null ? String(initialTrack.album_track_position) : '')
-  );
-  const [discNumber, setDiscNumber] = useState(initialTrack.disc_number || '');
-  const [comment, setComment] = useState(initialTrack.comment || '');
-  const [lyrics, setLyrics] = useState(initialTrack.lyrics || '');
+  // Only explicit edits override details that may arrive after typing starts.
+  const [draft, setDraft] = useState<TagDraft>({});
+  const original = trackFields(currentTrackData);
+  const fields = { ...original, ...draft };
+  const setField = (key: keyof TagDraft, value: string) => {
+    setDraft(previous => ({ ...previous, [key]: value }));
+  };
+  const setLyrics = (value: string) => setField('lyrics', value);
+  const resetArtist = () => {
+    setDraft(({ artist: _artist, ...other }) => other);
+    setErrorMessage(null);
+  };
 
-  // Cover State
-  const [coverAction, setCoverAction] = useState<'keep' | 'replace' | 'remove'>('keep');
-  const [coverPreviewUrl, setCoverPreviewUrl] = useState<string>(getCoverUrl(initialTrack));
-  const [coverBase64, setCoverBase64] = useState<string | null>(null);
-  const [coverMime, setCoverMime] = useState<string | null>(null);
+  const [cover, setCover] = useState<CoverEdit>({ action: 'keep' });
+  const coverPreviewUrl = cover.action === 'replace'
+    ? ('url' in cover ? cover.url : cover.dataUrl)
+    : getCoverUrl(currentTrackData);
   const [isDraggingOver, setIsDraggingOver] = useState(false);
 
   // Online Search
@@ -87,7 +86,6 @@ export function useTagEditorForm(initialTrack: Track, onClose: () => void, initi
   const [isReplacing, setIsReplacing] = useState(false);
   const [isDraggingAudio, setIsDraggingAudio] = useState(false);
 
-  const fileInputRef = React.useRef<HTMLInputElement | null>(null);
   const replaceAbortRef = React.useRef<AbortController | null>(null);
 
   useEffect(() => {
@@ -121,15 +119,7 @@ export function useTagEditorForm(initialTrack: Track, onClose: () => void, initi
     reader.onload = (e) => {
       const dataUrl = e.target?.result as string;
       if (dataUrl) {
-        setCoverPreviewUrl(dataUrl);
-        setCoverAction('replace');
-        setCoverMime(file.type);
-        const base64Index = dataUrl.indexOf('base64,');
-        if (base64Index !== -1) {
-          setCoverBase64(dataUrl.slice(base64Index + 7));
-        } else {
-          setCoverBase64(dataUrl);
-        }
+        setCover({ action: 'replace', dataUrl, mime: file.type });
         setErrorMessage(null);
       }
     };
@@ -141,12 +131,13 @@ export function useTagEditorForm(initialTrack: Track, onClose: () => void, initi
 
   const handleFileInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (file) {
       processImageFile(file);
     }
   };
 
-  const handleDrop = (e: React.DragEvent<HTMLDivElement>) => {
+  const handleDrop = (e: React.DragEvent<HTMLElement>) => {
     e.preventDefault();
     setIsDraggingOver(false);
     const file = e.dataTransfer.files?.[0];
@@ -175,34 +166,13 @@ export function useTagEditorForm(initialTrack: Track, onClose: () => void, initi
   };
 
   const applyMetadataResult = (item: MetadataSearchResultDTO) => {
-    if (item.title) setTitle(item.title);
-    if (item.artist) setArtist(item.artist);
-    if (item.album) setAlbum(item.album);
-    if (item.year) setYear(String(item.year));
-    if (item.genre) setGenre(item.genre);
-    if (item.track_number) setTrackNumber(item.track_number);
-
-    if (item.cover_url) {
-      setCoverPreviewUrl(item.cover_url);
-      setCoverAction('replace');
-      fetch(item.cover_url)
-        .then((res) => res.blob())
-        .then((blob) => {
-          const reader = new FileReader();
-          reader.onload = () => {
-            const dataUrl = reader.result as string;
-            setCoverPreviewUrl(dataUrl);
-            setCoverMime(blob.type || 'image/jpeg');
-            const base64Index = dataUrl.indexOf('base64,');
-            if (base64Index !== -1) {
-              setCoverBase64(dataUrl.slice(base64Index + 7));
-            }
-          };
-          reader.readAsDataURL(blob);
-        })
-        .catch(() => {});
+    setDraft(previous => ({ ...previous, ...metadataFields(item) }));
+    if (item.cover_url) setCover({ action: 'replace', url: item.cover_url });
+    const query = [item.artist, item.title].filter(Boolean).join(' ').trim();
+    if (query) {
+      setLyricsQuery(query);
+      setLyricsResults([]);
     }
-
     setMetadataResults([]);
   };
 
@@ -234,39 +204,31 @@ export function useTagEditorForm(initialTrack: Track, onClose: () => void, initi
     setLyricsResults([]);
   };
 
-  // Единая гидрация формы из полных деталей трека (используется resync'ом
-  // и догрузкой при открытии).
-  const applyTrack = React.useCallback((fresh: Track) => {
-    setCurrentTrackData(fresh);
-    setTitle(fresh.title || '');
-    setArtist(fresh.artist || '');
-    setAlbum(fresh.album || '');
-    setAlbumArtist(fresh.album_artist || '');
-    setYear(fresh.year ? String(fresh.year) : '');
-    setGenre(fresh.genre || '');
-    setTrackNumber(fresh.track_number || (fresh.album_track_position != null ? String(fresh.album_track_position) : ''));
-    setDiscNumber(fresh.disc_number || '');
-    setComment(fresh.comment || '');
-    setLyrics(fresh.lyrics || '');
-    setCoverAction('keep');
-    setCoverPreviewUrl(getCoverUrl(fresh));
-    setCoverBase64(null);
-    setCoverMime(null);
-  }, []);
-
-  // Списковые DTO поставляются без lyrics: догружаем детали один раз
-  // при открытии редактора (как iOS TrackEditScreen).
-  React.useEffect(() => {
+  useEffect(() => {
     let cancelled = false;
     fetchTrack(initialTrack.id)
-      .then((fresh) => {
-        if (!cancelled && fresh) applyTrack(fresh);
+      .then(fresh => {
+        if (!cancelled && fresh.id === initialTrack.id) {
+          setCurrentTrackData(previous => previous === initialTrack ? fresh : previous);
+        }
       })
-      .catch(() => {});
-    return () => {
-      cancelled = true;
-    };
-  }, [initialTrack.id, applyTrack]);
+      .catch(() => {}); // A sparse list entry still supports a partial edit.
+    return () => { cancelled = true; };
+  }, [initialTrack]);
+
+  const invalidateTrackLists = () => {
+    for (const key of TRACK_LISTS) void queryClient.invalidateQueries({ queryKey: [key] });
+  };
+
+  const applyTrack = (fresh: Track, replacedAudio = false) => {
+    setCurrentTrackData(fresh);
+    setDraft({});
+    setCover({ action: 'keep' });
+    if (replacedAudio) replaceTrackInStore(fresh.id, fresh);
+    else updateTrackInStore(fresh.id, fresh);
+    queryClient.setQueryData(['track', fresh.id], fresh);
+    invalidateTrackLists();
+  };
 
   // Resync from Disk
   const handleResync = async () => {
@@ -275,10 +237,6 @@ export function useTagEditorForm(initialTrack: Track, onClose: () => void, initi
     try {
       const refreshed = await resyncTrack(currentTrackData.id);
       applyTrack(refreshed);
-
-      updateTrackInStore(currentTrackData.id, refreshed);
-      queryClient.setQueryData(['track', currentTrackData.id], refreshed);
-      queryClient.invalidateQueries({ queryKey: ['tracks'] });
     } catch (err: unknown) {
       const msg = err instanceof ApiRequestError ? err.message : 'Не удалось повторно просканировать файл';
       setErrorMessage(msg);
@@ -287,47 +245,38 @@ export function useTagEditorForm(initialTrack: Track, onClose: () => void, initi
     }
   };
 
-  // Save Changes
   const handleSave = async () => {
+    const payload = trackPatch(original, draft, cover);
+    const changes = Object.keys(payload).length;
+    if (!changes) {
+      onClose();
+      return;
+    }
+    if (payload.artist !== undefined) {
+      if ((currentTrackData.artists?.length ?? 0) > 1) {
+        setActiveTab('tags');
+        setErrorMessage('У трека несколько исполнителей. Верните исходный состав, чтобы сохранить теги.');
+        return;
+      }
+      if (changes > 1) {
+        setActiveTab('tags');
+        setErrorMessage('Верните имя исполнителя и сохраните остальные правки. Имя можно изменить отдельно.');
+        return;
+      }
+    }
+
     setIsSaving(true);
     setErrorMessage(null);
-
-    const parsedYear = year.trim();
-    const rawTrackNum = trackNumber.trim();
-    const trackNumMatch = rawTrackNum.match(/^\s*(\d+)/);
-    const parsedTrackPos = trackNumMatch ? parseInt(trackNumMatch[1], 10) : null;
-
-    const payload: TrackEditPayloadDTO = {
-      title: title.trim(),
-      artist: artist.trim(),
-      album: album.trim() || null,
-      album_artist: albumArtist.trim() || null,
-      year: parsedYear || null,
-      genre: genre.trim() || null,
-      track_number: rawTrackNum || null,
-      album_track_position: parsedTrackPos,
-      disc_number: discNumber.trim() || null,
-      comment: comment.trim() || null,
-      lyrics: lyrics,
-      cover_action: coverAction,
-      cover_base64: coverAction === 'replace' ? coverBase64 : null,
-      cover_mime: coverAction === 'replace' ? coverMime : null,
-    };
-
     try {
       const updated = await updateTrackMetadata(currentTrackData.id, payload);
-      setCurrentTrackData(updated);
-      updateTrackInStore(currentTrackData.id, updated);
-      queryClient.setQueryData(['track', currentTrackData.id], updated);
-      queryClient.invalidateQueries({ queryKey: ['tracks'] });
-      queryClient.invalidateQueries({ queryKey: ['albums'] });
-      queryClient.invalidateQueries({ queryKey: ['album-tracks'] });
-      queryClient.invalidateQueries({ queryKey: ['favorites'] });
-      queryClient.invalidateQueries({ queryKey: ['history'] });
+      applyTrack(updated);
       onClose();
     } catch (err: unknown) {
-      const msg = err instanceof ApiRequestError ? err.message : 'Не удалось сохранить теги';
-      setErrorMessage(msg);
+      if (err instanceof ApiRequestError && err.status === 409) {
+        setErrorMessage('Конфликт изменений. Правки остались в редакторе. Проверьте данные трека.');
+      } else {
+        setErrorMessage(err instanceof ApiRequestError ? err.message : 'Не удалось сохранить теги');
+      }
     } finally {
       setIsSaving(false);
     }
@@ -386,20 +335,7 @@ export function useTagEditorForm(initialTrack: Track, onClose: () => void, initi
         metadataMode: replaceKeepMetadata ? 'keep' : 'from_audio',
         signal: controller.signal,
       });
-      applyTrack(updated);
-      replaceTrackInStore(currentTrackData.id, updated);
-      queryClient.setQueryData(['track', currentTrackData.id], updated);
-      queryClient.invalidateQueries({ queryKey: ['tracks'] });
-      queryClient.invalidateQueries({ queryKey: ['albums'] });
-      queryClient.invalidateQueries({ queryKey: ['album'] });
-      queryClient.invalidateQueries({ queryKey: ['album-tracks'] });
-      queryClient.invalidateQueries({ queryKey: ['favorites'] });
-      queryClient.invalidateQueries({ queryKey: ['history'] });
-      queryClient.invalidateQueries({ queryKey: ['playlists'] });
-      queryClient.invalidateQueries({ queryKey: ['playlist'] });
-      queryClient.invalidateQueries({ queryKey: ['search'] });
-      queryClient.invalidateQueries({ queryKey: ['recommendations'] });
-      queryClient.invalidateQueries({ queryKey: ['artist'] });
+      applyTrack(updated, true);
       setReplaceFile(null);
       setReplaceUrl('');
       toast.success('Трек успешно заменён');
@@ -424,16 +360,7 @@ export function useTagEditorForm(initialTrack: Track, onClose: () => void, initi
       const result = await deleteTrack(currentTrackData.id);
       purgeTrackFromQueue(currentTrackData.id);
       queryClient.removeQueries({ queryKey: ['track', currentTrackData.id] });
-      queryClient.invalidateQueries({ queryKey: ['tracks'] });
-      queryClient.invalidateQueries({ queryKey: ['albums'] });
-      queryClient.invalidateQueries({ queryKey: ['album'] });
-      queryClient.invalidateQueries({ queryKey: ['album-tracks'] });
-      queryClient.invalidateQueries({ queryKey: ['favorites'] });
-      queryClient.invalidateQueries({ queryKey: ['history'] });
-      queryClient.invalidateQueries({ queryKey: ['playlists'] });
-      queryClient.invalidateQueries({ queryKey: ['playlist'] });
-      queryClient.invalidateQueries({ queryKey: ['search'] });
-      queryClient.invalidateQueries({ queryKey: ['recommendations'] });
+      invalidateTrackLists();
       toast.success(result.file_deleted ? 'Трек и файл удалены из библиотеки' : 'Трек удалён из библиотеки (файл на диске не найден)');
       onClose();
     } catch (err: unknown) {
@@ -450,25 +377,10 @@ export function useTagEditorForm(initialTrack: Track, onClose: () => void, initi
     currentTrackData,
     activeTab,
     setActiveTab,
-    // fields
-    title, setTitle,
-    artist, setArtist,
-    album, setAlbum,
-    albumArtist, setAlbumArtist,
-    year, setYear,
-    genre, setGenre,
-    trackNumber, setTrackNumber,
-    discNumber, setDiscNumber,
-    comment, setComment,
-    lyrics, setLyrics,
-    // cover
-    coverAction, setCoverAction,
-    coverPreviewUrl, setCoverPreviewUrl,
-    coverBase64, setCoverBase64,
-    coverMime, setCoverMime,
+    fields, setField, resetArtist,
+    lyrics: fields.lyrics, setLyrics,
+    coverAction: cover.action, coverPreviewUrl, setCover,
     isDraggingOver, setIsDraggingOver,
-    fileInputRef,
-    processImageFile,
     handleFileInputChange,
     handleDrop,
     // search state + handlers

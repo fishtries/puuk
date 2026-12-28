@@ -231,11 +231,17 @@ export function getCoverUrl(
   return '';
 }
 
+async function requestUpdatedTrack(trackId: string, suffix: string, options: RequestInit): Promise<Track> {
+  const result = await apiClient<{ track: Track }>(`/api/tracks/${encodeURIComponent(trackId)}${suffix}`, options);
+  if (result?.track?.id !== trackId) throw new Error('Unexpected track in metadata response');
+  return result.track;
+}
+
 export async function updateTrackMetadata(
   trackId: string,
   payload: TrackEditPayloadDTO
 ): Promise<Track> {
-  return apiClient<Track>(`/api/tracks/${trackId}`, {
+  return requestUpdatedTrack(trackId, '', {
     method: 'PATCH',
     body: JSON.stringify(payload),
   });
@@ -252,7 +258,7 @@ export async function searchOnlineLyrics(query: string): Promise<LyricsSearchRes
 }
 
 export async function resyncTrack(trackId: string): Promise<Track> {
-  return apiClient<Track>(`/api/tracks/${trackId}/resync`, {
+  return requestUpdatedTrack(trackId, '/resync', {
     method: 'POST',
   });
 }
