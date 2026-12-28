@@ -1,4 +1,5 @@
 #import "PuukEntityContextMenu.h"
+#import "PuukLibraryDrop.h"
 #import <objc/runtime.h>
 
 // Either interaction can request the artwork first. Render once per gesture.
@@ -53,22 +54,39 @@ static const CGFloat PuukRowCornerRadius = 12;
     [_menuSnapshot removeFromSuperview];
 }
 
+- (void)resetLift
+{
+    [_menuInteraction dismissMenu];
+    _configuration = nil;
+    _dragItem = nil;
+    _dragging = NO;
+    [self menuDidClose];
+}
+
 - (void)setDragURL:(NSURL *)url
 {
     if (_dragURL == url || [_dragURL isEqual:url]) return;
-    if (_dragURL) {
-        [_menuInteraction dismissMenu];
-        _configuration = nil;
-        _dragItem = nil;
-        _dragging = NO;
-        [self menuDidClose];
-    }
+    if (_dragURL) [self resetLift];
     _dragURL = [url copy];
-    if (url && !_dragInteraction) {
+    [self updateDragInteraction];
+}
+
+- (void)setLibraryKey:(NSString *)key
+{
+    if (_libraryKey == key || [_libraryKey isEqual:key]) return;
+    if (_libraryKey) [self resetLift];
+    _libraryKey = [key copy];
+    [self updateDragInteraction];
+}
+
+- (void)updateDragInteraction
+{
+    BOOL enabled = _dragURL || _libraryKey.length;
+    if (enabled && !_dragInteraction) {
         _dragInteraction = [[UIDragInteraction alloc] initWithDelegate:self];
         _dragInteraction.enabled = YES;
         [_source addInteraction:_dragInteraction];
-    } else if (!url && _dragInteraction) {
+    } else if (!enabled && _dragInteraction) {
         [_source removeInteraction:_dragInteraction];
         _dragInteraction = nil;
         _dragItem = nil;
@@ -78,14 +96,12 @@ static const CGFloat PuukRowCornerRadius = 12;
 
 - (void)detach
 {
-    self.dragURL = nil;
-    [_menuInteraction dismissMenu];
+    _dragURL = nil;
+    _libraryKey = nil;
+    [self updateDragInteraction];
+    [self resetLift];
     [_source removeInteraction:_menuInteraction];
     _menuInteraction = nil;
-    _configuration = nil;
-    _dragItem = nil;
-    _dragging = NO;
-    [self menuDidClose];
 }
 
 - (void)menuDidClose
@@ -182,10 +198,11 @@ static const CGFloat PuukRowCornerRadius = 12;
     if (!menu.children.count) return nil;
     // A content controller makes vertical movement pan the preview instead
     // of tracking commands with the opening touch.
-    UIContextMenuConfiguration *configuration = [UIContextMenuConfiguration configurationWithIdentifier:_dragURL
+    id identifier = _libraryKey ?: (id)_dragURL;
+    UIContextMenuConfiguration *configuration = [UIContextMenuConfiguration configurationWithIdentifier:identifier
         previewProvider:nil actionProvider:^UIMenu *(NSArray<UIMenuElement *> *suggestedActions) { return menu; }];
     UIDragItem *item = _dragging ? nil : _dragItem;
-    UITargetedPreview *lift = [item.localObject isEqual:_dragURL] ? objc_getAssociatedObject(item, &PuukLiftKey) : nil;
+    UITargetedPreview *lift = [item.localObject isEqual:identifier] ? objc_getAssociatedObject(item, &PuukLiftKey) : nil;
     objc_setAssociatedObject(configuration, &PuukLiftKey, lift ?: [self liftAtPoint:location], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     _configuration = configuration;
     return configuration;
@@ -260,13 +277,26 @@ static const CGFloat PuukRowCornerRadius = 12;
                   itemsForBeginningSession:(id<UIDragSession>)session
 {
     NSURL *url = _dragURL;
-    if (!url || interaction != _dragInteraction) return @[];
-    NSItemProvider *provider = [[NSItemProvider alloc] initWithObject:url];
-    [provider registerObject:url.absoluteString visibility:NSItemProviderRepresentationVisibilityAll];
+    if (interaction != _dragInteraction) return @[];
+    BOOL local = _libraryKey.length && [PuukLibraryDrop prepareSession:session from:_source key:_libraryKey];
+    if (!local && !url) return @[];
+    NSItemProvider *provider;
+    if (url) {
+        provider = [[NSItemProvider alloc] initWithObject:url];
+        [provider registerObject:url.absoluteString visibility:NSItemProviderRepresentationVisibilityAll];
+    } else {
+        provider = [NSItemProvider new];
+        [provider registerDataRepresentationForTypeIdentifier:@"com.fishtries.puuk.library-item"
+            visibility:NSItemProviderRepresentationVisibilityOwnProcess
+            loadHandler:^NSProgress *(void (^completion)(NSData *, NSError *)) {
+                completion([NSData data], nil);
+                return nil;
+            }];
+    }
     UIDragItem *item = [[UIDragItem alloc] initWithItemProvider:provider];
-    item.localObject = url;
+    item.localObject = _libraryKey ?: (id)url;
     UIContextMenuConfiguration *configuration = _configuration;
-    UITargetedPreview *lift = [url isEqual:configuration.identifier] ? objc_getAssociatedObject(configuration, &PuukLiftKey) : nil;
+    UITargetedPreview *lift = [item.localObject isEqual:configuration.identifier] ? objc_getAssociatedObject(configuration, &PuukLiftKey) : nil;
     objc_setAssociatedObject(item, &PuukLiftKey, lift ?: [self liftAtPoint:[session locationInView:_source]], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     _dragItem = item;
     return @[item];
@@ -284,7 +314,7 @@ static const CGFloat PuukRowCornerRadius = 12;
 {
     UIView *source = _source;
     UIWindow *window = source.window;
-    if (interaction != _dragInteraction || ![item.localObject isEqual:_dragURL] ||
+    if (interaction != _dragInteraction || ![item.localObject isEqual:(_libraryKey ?: (id)_dragURL)] ||
         !window || source.hidden || source.alpha < 0.01 || CGRectIsEmpty(source.bounds)) return nil;
     CGPoint rowCenter = [self rowCenterInWindow:window];
     if (!CGRectContainsPoint(window.bounds, rowCenter)) return nil;
@@ -300,7 +330,12 @@ static const CGFloat PuukRowCornerRadius = 12;
 
 - (BOOL)dragInteraction:(UIDragInteraction *)interaction sessionAllowsMoveOperation:(id<UIDragSession>)session
 {
-    return NO;
+    return _libraryKey.length > 0;
+}
+
+- (BOOL)dragInteraction:(UIDragInteraction *)interaction sessionIsRestrictedToDraggingApplication:(id<UIDragSession>)session
+{
+    return _dragURL == nil;
 }
 
 - (void)dragInteraction:(UIDragInteraction *)interaction session:(id<UIDragSession>)session

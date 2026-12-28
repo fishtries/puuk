@@ -10,6 +10,7 @@ NS_ASSUME_NONNULL_BEGIN
                         opened:(void (^)(void))opened
                         closed:(void (^)(void))closed;
 @property (nonatomic, copy, nullable) NSURL *dragURL;
+@property (nonatomic, copy, nullable) NSString *libraryKey;
 - (void)detach;
 @end
 

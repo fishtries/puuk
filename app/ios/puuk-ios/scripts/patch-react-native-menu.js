@@ -151,6 +151,15 @@ if (fs.existsSync(fabricMenuFile)) {
       'shouldOpenOnLongPress?: boolean;\n\tpuukDragUrl?: string;',
     ],
   ]);
+  patchMenuFile(nativeSpec, 'onPuukLibraryDrag?:', [
+    ['DirectEventHandler,', 'DirectEventHandler,\n\tDouble,'],
+    ['puukDragUrl?: string;', `puukDragUrl?: string;
+	puukLibraryKey?: string;
+	puukLibraryViewport?: boolean;
+	puukLibraryRows?: ReadonlyArray<Double>;
+	puukLibraryBottomInset?: Double;
+	onPuukLibraryDrag?: DirectEventHandler<{ phase: string; itemKey: string; x: Double; y: Double }>;`],
+  ]);
 
   // The common long-press path no longer needs a track-only codegen prop.
   const spec = fs.readFileSync(nativeSpec, 'utf8');
@@ -169,7 +178,7 @@ if (fs.existsSync(fabricMenuFile)) {
 	};`,
     ],
   ]);
-  for (const name of ['PuukMenuPreview.h', 'PuukEntityContextMenu.h', 'PuukEntityContextMenu.m']) {
+  for (const name of ['PuukMenuPreview.h', 'PuukEntityContextMenu.h', 'PuukEntityContextMenu.m', 'PuukLibraryDrop.h', 'PuukLibraryDrop.m']) {
     fs.copyFileSync(path.join(__dirname, name), path.join(fabricDir, name));
   }
   // Older installs have the delegate methods inlined at the end of MenuView.mm.
@@ -190,12 +199,17 @@ if (fs.existsSync(fabricMenuFile)) {
   if (!patched.includes('#import "PuukEntityContextMenu.h"')) {
     patched = patched.replace('#import "PuukMenuPreview.h"', '#import "PuukMenuPreview.h"\n#import "PuukEntityContextMenu.h"');
   }
+  if (!patched.includes('#import "PuukLibraryDrop.h"')) {
+    patched = patched.replace('#import "PuukEntityContextMenu.h"', '#import "PuukEntityContextMenu.h"\n#import "PuukLibraryDrop.h"');
+  }
+  patched = patched.replace('\n    PuukLibraryDrop *_libraryDrop;', '');
   patched = patched
     .replace(/<RCTMenuViewViewProtocol(?:, UIContextMenuInteractionDelegate)?(?:, UIDragInteractionDelegate)?>/,
       '<RCTMenuViewViewProtocol>')
     .replace(/( \* _view;)(?:\n    (?:UIContextMenuInteraction \*_rowContextMenuInteraction|UIDragInteraction \*_rowDragInteraction|NSURL \*_rowDragURL|__weak UIContextMenuConfiguration \*_liftConfiguration|UIContextMenuConfiguration \*_displayedRowMenu|PuukHoldMenu \*_heldMenu|PuukTrackContextMenu \*_trackMenu|PuukEntityContextMenu \*_entityMenu);)*/,
       `$1
-    PuukEntityContextMenu *_entityMenu;`);
+    PuukEntityContextMenu *_entityMenu;
+    PuukLibraryDrop *_libraryDrop;`);
 
   // Replace only our generated update immediately preceding the call to super.
   const update = '    [super updateProps:props oldProps:oldProps];';
@@ -204,6 +218,7 @@ if (fs.existsSync(fabricMenuFile)) {
         const auto &link = newViewProps.puukDragUrl;
         NSURL *url = link.empty() ? nil : [NSURL URLWithString:@(link.c_str())];
         [self updateRowContextMenu:newViewProps.shouldOpenOnLongPress dragURL:url];
+        [self updateLibraryDrag:newViewProps];
     }
 ${update}`);
   if (!patched.includes('PuukEntityContextMenu *_entityMenu;') ||

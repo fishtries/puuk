@@ -540,6 +540,18 @@ describe('LibraryScreen', () => {
       const saved = typeof index === 'string';
       const cell = saved ? source('saved-cell-' + index) : cells[index];
       const point = saved ? { x: 110, y: 340 } : { x: 104 + index % 2 * 180, y: 44 + Math.floor(index / 2) * 84 };
+      if (viewport().props.puukLibraryViewport) {
+        const itemKey = cell.findByType(MenuView).props.puukLibraryKey;
+        expect(itemKey).toBeTruthy();
+        const send = (phase, position) => viewport().props.onPuukLibraryDrag({
+          nativeEvent: { phase, itemKey, ...position },
+        });
+        act(() => send('begin', point));
+        return {
+          onUpdate: position => send('move', position),
+          onFinalize: (position, ok) => send(ok ? 'drop' : 'cancel', position),
+        };
+      }
       const pan = panHandlers();
       act(() => {
         viewport().props.onTouchStartCapture();
@@ -616,7 +628,35 @@ describe('LibraryScreen', () => {
       expect(movePinnedCollection).not.toHaveBeenCalled();
     });
 
-    it('sends only slot changes while a card moves in the interior, then uses the exact drop', async () => {
+    afterEach(() => { Constants.executionEnvironment = 'bare'; });
+
+    it('hands the whole hold to UIKit and accepts only the current local drag', async () => {
+      await act(async () => { renderer = renderLibrary(screen(1)); });
+      expect(renderer.root.findAllByType(GestureDetector)).toHaveLength(0);
+      expect(menu('Favorites').props.puukLibraryKey).toBe('favorites');
+      const playlist = menu('A list');
+      expect(playlist.props.puukLibraryKey).toBe('playlist-1');
+      expect(playlist.props.puukDragUrl).toBeUndefined();
+      act(() => playlist.props.onOpenMenu());
+      expect(renderer.root.findAllByProps({ testID: 'pin-drop-target' })).toHaveLength(0);
+      const drag = startDrag('playlist-1');
+      expect(viewport().props.puukLibraryRows).toEqual([86, 176]);
+      expect(renderer.root.findAll(node => node.type === View && node.props.testID === 'pin-drop-target')).toHaveLength(1);
+      const target = { x: 110, y: 45 };
+      act(() => viewport().props.onPuukLibraryDrag({
+        nativeEvent: { phase: 'drop', itemKey: 'playlist-2', ...target },
+      }));
+      expect(insertPinnedCollection).not.toHaveBeenCalled();
+      await act(async () => drag.onFinalize(target, true));
+      act(() => drag.onFinalize(target, false));
+      expect(insertPinnedCollection).toHaveBeenCalledTimes(1);
+      expect(shortcutTitles()).toEqual(['A list', 'Favorites', 'Downloaded']);
+      expect(viewport().props.puukLibraryRows).toEqual([]);
+      expect(mockNavigation.navigate).not.toHaveBeenCalled();
+    });
+
+    it('sends only slot changes in the Expo Go fallback, then uses the exact drop', async () => {
+      Constants.executionEnvironment = 'storeClient';
       await act(async () => { renderer = renderLibrary(screen(1)); });
       const pan = startDrag(0);
       runOnJS.mockClear();
@@ -633,7 +673,7 @@ describe('LibraryScreen', () => {
       });
       expect(runOnJS).toHaveBeenCalledTimes(3);
       await act(async () => pan.onFinalize({ x: 280, y: 55 }, true));
-      expect(shortcutTitles()).toEqual(['Downloaded', 'Favorites']);
+      expect(movePinnedCollection).toHaveBeenCalledWith(expect.anything(), 'favorites', 'downloaded');
     });
 
     it('scrolls near the visible edge above the player and stops on cancellation', async () => {
@@ -717,7 +757,8 @@ describe('LibraryScreen', () => {
       expect(menu('Favorites').props.actions.map(a => a.id)).toEqual(['open', 'unpin']);
     });
 
-    it('leaves immediate swipes for the list and only lifts a card after holding and moving', async () => {
+    it('leaves immediate swipes for the list in Expo Go', async () => {
+      Constants.executionEnvironment = 'storeClient';
       await act(async () => { renderer = renderLibrary(screen(1)); });
       const time = jest.spyOn(Date, 'now').mockReturnValue(1000);
       try {
@@ -1057,6 +1098,7 @@ describe('LibraryScreen', () => {
       const cards = renderer.root.findAllByType(MenuView)
         .filter(node => node.props.puukPreview?.title?.includes('album'));
       expect(cards.map(node => node.props.puukPreview.title)).toEqual(['Z album', 'A album']);
+      expect(cards.every(card => card.props.puukLibraryKey == null)).toBe(true);
       expect(cards[0].findAllByType(SymbolView).some(node => node.props.name === 'pin.fill')).toBe(true);
       expect(cards[1].findAllByType(SymbolView).some(node => node.props.name === 'pin.fill')).toBe(false);
       await act(async () => { renderer.unmount(); });

@@ -7,6 +7,7 @@ import React, {
   useState,
 } from 'react';
 import { FlatList, StyleSheet, Text, View } from 'react-native';
+import { MenuView } from '@react-native-menu/menu';
 import { Gesture, GestureDetector } from 'react-native-gesture-handler';
 import Animated, {
   ReduceMotion,
@@ -17,6 +18,7 @@ import Animated, {
 } from 'react-native-reanimated';
 import * as Haptics from 'expo-haptics';
 import { SymbolView } from 'expo-symbols';
+import { hasNativePreviewMenu } from '../../shared/components/EntityPreviewMenu';
 import { useTranslation } from '../../shared/localization/useLanguage';
 import { getSettings } from '../../shared/storage/settings';
 import { libraryColors, useLibraryAccent } from './libraryTheme';
@@ -29,8 +31,8 @@ const spring = {
 const topInset = 8;
 export const pinnedCardHeight = 72;
 export const gridGap = 12;
-const holdMs = 160;
 const edgeZone = 48;
+const noActions = [];
 
 // Dynamic Type can change the height of each row. For a new pin reserve
 // one extra slot, including when all the previous cards were unpinned.
@@ -46,23 +48,28 @@ function nextSlot(slots, width) {
   };
 }
 
+function rowEnd(slots, index) {
+  'worklet';
+  const here = slots[index];
+  const next = slots[index + 2];
+  return next
+    ? (here.y + here.height + next.y) / 2
+    : here.y + here.height + gridGap;
+}
+
 function destination(slots, x, y) {
   'worklet';
   const last = slots.at(-1);
-  if (y < -44 || y > last.y + last.height + 12) return null;
+  if (y < -44 || y > last.y + last.height + gridGap) return null;
   let row = 0;
-  while (
-    row + 2 < slots.length &&
-    y > (slots[row].y + slots[row].height + slots[row + 2].y) / 2
-  ) {
+  while (row + 2 < slots.length && y > rowEnd(slots, row)) {
     row += 2;
   }
   return row + 1 < slots.length && x >= slots[row + 1].x ? row + 1 : row;
 }
 
-// Recognize only a hold followed by movement. A swipe can scroll immediately,
-// and holding still leaves the system preview menu in control.
-function useCardPan(
+// Expo Go has no native row menu or drop interaction.
+function useFallbackPan(
   active,
   scrollGesture,
   source,
@@ -95,7 +102,7 @@ function useCardPan(
           const point = event.changedTouches[0];
           if (!initial || !point) return;
           if (Math.hypot(point.x - initial.x, point.y - initial.y) < 6) return;
-          if (!source.value || Date.now() - initial.time < holdMs) {
+          if (!source.value || Date.now() - initial.time < 160) {
             manager.fail();
             return;
           }
@@ -189,11 +196,12 @@ export const GridCell = React.memo(function GridCell({
   item,
   renderCollection,
   source,
+  inLibrary,
   dragging,
 }) {
   return (
     <View
-      testID={source ? `saved-cell-${item.key}` : undefined}
+      testID={inLibrary ? `saved-cell-${item.key}` : undefined}
       style={[styles.cell, styles.saved, dragging && styles.dimmed]}
       onTouchStartCapture={
         source
@@ -203,7 +211,7 @@ export const GridCell = React.memo(function GridCell({
           : undefined
       }
     >
-      {renderCollection(item)}
+      {renderCollection(item, { libraryKey: inLibrary ? item.key : undefined })}
     </View>
   );
 });
@@ -261,8 +269,8 @@ function FloatingCard({ preview, finger, renderCollection }) {
   );
 }
 
-// Keep one recognizer and the floating card outside the virtualized list.
-// Scrolling to the pinned section can unmount the original saved cell.
+// Listen on the viewport, since scrolling back to the pins can unmount
+// the cell that supplied the original UIDragItem.
 export default function LibraryGrid({
   data,
   featured,
@@ -279,6 +287,7 @@ export default function LibraryGrid({
   const layouts = useRef([]);
   const viewport = useRef({ offset: 0, height: 0, width: 0 });
   const drag = useRef(null);
+  const native = hasNativePreviewMenu();
   const source = useSharedValue(null);
   const finger = useSharedValue({ x: 0, y: 0 });
   const dragArea = useSharedValue(null);
@@ -291,12 +300,18 @@ export default function LibraryGrid({
   const adding = preview?.from === featured.length;
   const cards = useMemo(
     () =>
-      featured.map((item, pinIndex) => renderCollection(item, { pinIndex })),
+      featured.map((item, pinIndex) =>
+        renderCollection(item, {
+          pinIndex,
+          libraryKey: featured.length > 1 ? item.key : undefined,
+        }),
+      ),
     [featured, renderCollection],
   );
   const left = inset - gridGap / 2;
   const updateDragArea = useCallback(() => {
     const current = drag.current;
+    if (native) return;
     dragArea.value = current
       ? {
           slots: current.slots,
@@ -304,7 +319,7 @@ export default function LibraryGrid({
           height: viewport.current.height - bottomInset,
         }
       : null;
-  }, [bottomInset, left, dragArea]);
+  }, [bottomInset, left, dragArea, native]);
   useLayoutEffect(updateDragArea, [updateDragArea, preview?.slots]);
 
   useLayoutEffect(() => {
@@ -352,13 +367,13 @@ export default function LibraryGrid({
           : y + offset - topInset - slots[from].y,
       };
       drag.current = { ...initial, adding, scroll: offset, x, y };
-      dragScroll.value = offset;
+      if (!native) dragScroll.value = offset;
       setPreview(initial);
-      if (getSettings().hapticsEnabled ?? true) {
+      if (!native && (getSettings().hapticsEnabled ?? true)) {
         Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
       }
     },
-    [active, data, featured, signature, inset, left, dragScroll],
+    [active, data, featured, signature, inset, left, dragScroll, native],
   );
 
   const update = useCallback(
@@ -394,8 +409,29 @@ export default function LibraryGrid({
     [update, onMove, onPin, featured],
   );
 
-  const pan = useCardPan(
-    active,
+  const handleLibraryDrag = useCallback(
+    ({ nativeEvent: { phase, itemKey, x, y } }) => {
+      if (phase === 'begin') {
+        start(itemKey, x, y);
+      }
+      if (drag.current?.item.key !== itemKey) return;
+      if (phase === 'begin' || phase === 'move') update(x, y);
+      else if (phase === 'drop' || phase === 'cancel')
+        finish(phase === 'drop', x, y);
+    },
+    [start, update, finish],
+  );
+  const rowEnds = useMemo(() => {
+    const slots = preview?.slots;
+    if (!slots) return [];
+    const ends = [];
+    for (let i = 0; i < slots.length; i += 2) {
+      ends.push(topInset + rowEnd(slots, i));
+    }
+    return ends;
+  }, [preview?.slots]);
+  const pan = useFallbackPan(
+    active && !native,
     scrollGesture,
     source,
     finger,
@@ -426,84 +462,103 @@ export default function LibraryGrid({
         step < 0 ? Math.max(0, scroll + step) : Math.min(max, scroll + step);
       if (next === scroll) return;
       current.scroll = next;
-      dragScroll.value = next;
+      if (!native) dragScroll.value = next;
       listRef.current?.scrollToOffset({ offset: next, animated: false });
       update(x, y);
     }, 28);
     return () => clearInterval(timer);
-  }, [dragging, bottomInset, listRef, update, dragScroll]);
+  }, [dragging, bottomInset, listRef, update, dragScroll, native]);
 
   const renderItem = useCallback(
     ({ item }) => (
       <GridCell
         item={item}
+        inLibrary
         renderCollection={renderCollection}
-        source={source}
+        source={native ? null : source}
         dragging={preview?.item.key === item.key}
       />
     ),
-    [renderCollection, source, preview?.item.key],
+    [renderCollection, source, native, preview?.item.key],
   );
 
+  const viewProps = {
+    testID: 'library-viewport',
+    style: styles.viewport,
+    onLayout: ({ nativeEvent: { layout } }) => {
+      viewport.current.height = layout.height;
+      viewport.current.width = layout.width;
+      if (drag.current) updateDragArea();
+    },
+  };
+  const list = (
+    <FlatList
+      {...listProps}
+      ref={listRef}
+      onScroll={({ nativeEvent }) => {
+        viewport.current.offset = nativeEvent.contentOffset.y;
+      }}
+      scrollEventThrottle={16}
+      scrollEnabled={!dragging}
+      showsVerticalScrollIndicator={false}
+      contentContainerStyle={{
+        paddingHorizontal: inset,
+        paddingBottom: bottomInset + 16,
+        paddingTop: topInset,
+      }}
+      data={data}
+      numColumns={2}
+      renderItem={renderItem}
+      ListHeaderComponent={
+        <>
+          {(featured.length > 0 || adding) && (
+            <View testID="library-featured" style={styles.grid}>
+              {featured.map((item, i) => (
+                <PinCell
+                  key={item.key}
+                  item={item}
+                  index={i}
+                  source={!native && featured.length > 1 ? source : null}
+                  preview={preview}
+                  onLayout={(slot, layout) => {
+                    layouts.current[slot] = layout;
+                  }}
+                >
+                  {cards[i]}
+                </PinCell>
+              ))}
+              {adding && <DropSlot preview={preview} />}
+            </View>
+          )}
+          {savedHeader}
+        </>
+      }
+    />
+  );
+  if (native) {
+    return (
+      <MenuView
+        {...viewProps}
+        actions={noActions}
+        puukLibraryViewport={active}
+        puukLibraryRows={rowEnds}
+        puukLibraryBottomInset={bottomInset}
+        onPuukLibraryDrag={handleLibraryDrag}
+      >
+        {list}
+      </MenuView>
+    );
+  }
   return (
     <GestureDetector gesture={pan}>
       <View
-        testID="library-viewport"
+        {...viewProps}
         collapsable={false}
-        style={styles.viewport}
         onTouchStartCapture={() => {
           source.value = null;
         }}
-        onLayout={({ nativeEvent: { layout } }) => {
-          viewport.current.height = layout.height;
-          viewport.current.width = layout.width;
-          if (drag.current) updateDragArea();
-        }}
       >
-        <GestureDetector gesture={scrollGesture}>
-          <FlatList
-            {...listProps}
-            ref={listRef}
-            onScroll={({ nativeEvent }) => {
-              viewport.current.offset = nativeEvent.contentOffset.y;
-            }}
-            scrollEventThrottle={16}
-            scrollEnabled={!dragging}
-            showsVerticalScrollIndicator={false}
-            contentContainerStyle={{
-              paddingHorizontal: inset,
-              paddingBottom: bottomInset + 16,
-              paddingTop: topInset,
-            }}
-            data={data}
-            numColumns={2}
-            renderItem={renderItem}
-            ListHeaderComponent={
-              <>
-                {(featured.length > 0 || adding) && (
-                  <View testID="library-featured" style={styles.grid}>
-                    {featured.map((item, i) => (
-                      <PinCell
-                        key={item.key}
-                        item={item}
-                        index={i}
-                        source={featured.length > 1 ? source : null}
-                        preview={preview}
-                        onLayout={(slot, layout) => {
-                          layouts.current[slot] = layout;
-                        }}
-                      >
-                        {cards[i]}
-                      </PinCell>
-                    ))}
-                    {adding && <DropSlot preview={preview} />}
-                  </View>
-                )}
-                {savedHeader}
-              </>
-            }
-          />
-        </GestureDetector>
+        <GestureDetector gesture={scrollGesture}>{list}</GestureDetector>
         {preview && (
           <FloatingCard
             preview={preview}

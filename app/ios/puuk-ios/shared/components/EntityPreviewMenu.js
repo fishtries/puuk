@@ -33,6 +33,7 @@ const EntityPreviewMenu = React.memo(function EntityPreviewMenu({
   openTitle,
   shareType,
   shareEntity,
+  libraryKey,
   ...rowProps
 }) {
   const translate = useTranslation();
@@ -148,6 +149,7 @@ const EntityPreviewMenu = React.memo(function EntityPreviewMenu({
       shouldOpenOnLongPress
       puukPreview={preview}
       puukDragUrl={dragUrl}
+      puukLibraryKey={libraryKey}
       onTouchStartCapture={handleTouchStartCapture}
       onOpenMenu={handleOpenMenu}
       onCloseMenu={handleCloseMenu}

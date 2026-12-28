@@ -11,6 +11,7 @@ targets:
     sources:
       - Fixture.m
       - ../../scripts/PuukEntityContextMenu.m
+      - ../../scripts/PuukLibraryDrop.m
     settings:
       PRODUCT_BUNDLE_IDENTIFIER: fun.puuk.menu-fixture
       HEADER_SEARCH_PATHS: "$(SRCROOT)/../../scripts"

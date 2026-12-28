@@ -148,4 +148,14 @@ final class MenuGestureTests: XCTestCase {
         XCTAssertEqual(app.staticTexts["result"].label, "Ready")
         XCTAssertEqual(app.staticTexts["opened"].label, "1")
     }
+
+    func testLocalPlaylistDragAfterMenuHold() {
+        app.launchArguments = ["-library"]
+        app.launch()
+        let source = app.descendants(matching: .any)["playlist"]
+            .coordinate(withNormalizedOffset: CGVector(dx: 0.35, dy: 0.5))
+        let target = source.withOffset(CGVector(dx: app.frame.width * 0.55, dy: 0))
+        source.press(forDuration: 0.9, thenDragTo: target, withVelocity: .slow, thenHoldForDuration: 0.4)
+        XCTAssertTrue(action("Dropped playlist-test").waitForExistence(timeout: 4))
+    }
 }

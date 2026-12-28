@@ -758,7 +758,7 @@ export default function LibraryScreen({
     });
   };
 
-  const renderCollection = useCallback((item, { pinIndex, floating = false } = {}) => {
+  const renderCollection = useCallback((item, { pinIndex, floating = false, libraryKey } = {}) => {
     const compact = pinIndex != null || floating;
     const { key, type, entity, title } = item;
     const pinned = pins.has(key);
@@ -775,7 +775,7 @@ export default function LibraryScreen({
       else if (action === id) togglePin(key);
       else if (entity && type === 'playlist') selectPlaylistAction(entity, action);
     };
-    const menuProps = { extraActions, onSelect };
+    const menuProps = { extraActions, onSelect, libraryKey };
     if (moves.length) {
       extraActions.push(...moves.map(({ id, image }) => ({ id, image, title: translate(id) })));
       menuProps.accessibilityValue = { text: translate('pinPosition', { position: pinIndex + 1, count: featured.length }) };

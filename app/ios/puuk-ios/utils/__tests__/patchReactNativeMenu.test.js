@@ -64,6 +64,12 @@ describe('patch-react-native-menu', () => {
     expect(fs.readFileSync(fabricFile, 'utf8')).toBe(patched);
     expect(fs.readFileSync(specFile, 'utf8')).toBe(spec);
     expect(spec).toContain('puukDragUrl?: string;');
+    expect(spec).toContain('puukLibraryKey?: string;');
+    expect(spec).toContain('puukLibraryViewport?: boolean;');
+    expect(spec).toContain('onPuukLibraryDrag?: DirectEventHandler');
+    expect(patched).toContain('emitter->onPuukLibraryDrag(');
+    expect(patched).toContain('[self updateLibraryDrag:newViewProps];');
+    expect(patched).toContain('[_libraryDrop detach];');
     expect(spec).toContain('puukPreview?: {');
     expect(patched).toContain('#import "PuukMenuPreview.h"');
     expect(patched).toContain('PuukCreateMenuPreview(');
@@ -81,7 +87,7 @@ describe('patch-react-native-menu', () => {
     expect(patched).toContain('_entityMenu.dragURL = url;');
     expect(patched).toContain('[_entityMenu detach];');
     expect(patched).toContain('_view.userInteractionEnabled = !enabled;');
-    for (const file of ['PuukEntityContextMenu.h', 'PuukEntityContextMenu.m']) {
+    for (const file of ['PuukEntityContextMenu.h', 'PuukEntityContextMenu.m', 'PuukLibraryDrop.h', 'PuukLibraryDrop.m']) {
       expect(fs.readFileSync(path.join(path.dirname(fabricFile), file))).toEqual(
         fs.readFileSync(path.join(rootDir, 'scripts', file)),
       );
@@ -91,6 +97,13 @@ describe('patch-react-native-menu', () => {
     const entityMenu = fs.readFileSync(path.join(nativeDir, 'PuukEntityContextMenu.m'), 'utf8');
     expect(entityMenu).toContain('[source addInteraction:_menuInteraction]');
     expect(entityMenu).toContain('[_source addInteraction:_dragInteraction]');
+    expect(entityMenu).toContain('NSItemProviderRepresentationVisibilityOwnProcess');
+    expect(entityMenu).toContain('sessionIsRestrictedToDraggingApplication:');
+    const drop = fs.readFileSync(path.join(nativeDir, 'PuukLibraryDrop.m'), 'utf8');
+    expect(drop).toContain('session.localDragSession.localContext');
+    expect(drop).toContain('drag.owner == self');
+    expect(drop).toContain('UIDropOperationCancel');
+    expect(drop).toContain('performDrop:');
     expect(entityMenu).toContain('PuukPreviewMaxWidth = 360');
     expect(entityMenu).toContain('PuukPreviewHorizontalInset = 16');
     expect(entityMenu).toContain('previewProvider:nil');

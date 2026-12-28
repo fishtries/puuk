@@ -1,10 +1,12 @@
 #import <UIKit/UIKit.h>
 #import "PuukEntityContextMenu.h"
+#import "PuukLibraryDrop.h"
 #import "PuukMenuPreview.h"
 
 @interface Scene : UIResponder <UIWindowSceneDelegate>
 @property (nonatomic, strong) UIWindow *window;
 @property (nonatomic, strong) PuukEntityContextMenu *trackMenu;
+@property (nonatomic, strong) PuukLibraryDrop *libraryDrop;
 @property (nonatomic, strong) NSMutableArray<PuukEntityContextMenu *> *collectionMenus;
 @end
 
@@ -59,6 +61,19 @@
     result.accessibilityIdentifier = @"result";
     result.text = @"Ready";
     [root addSubview:result];
+    if ([args containsObject:@"-library"]) {
+        self.collectionMenus = [NSMutableArray array];
+        self.libraryDrop = [[PuukLibraryDrop alloc] initWithView:root
+            notify:^(NSString *phase, NSString *key, CGPoint point) {
+                if ([phase isEqual:@"drop"]) result.text = [@"Dropped " stringByAppendingString:key];
+            }];
+        self.libraryDrop.rowEnds = @[@260];
+        CGFloat side = floor((root.bounds.size.width - 52) / 2);
+        [self addCollection:@"Playlist" subtitle:@"7 tracks" symbol:@"music.note.list" url:nil
+                      frame:CGRectMake(20, 180, side, 72) inList:list result:result];
+        self.collectionMenus.lastObject.libraryKey = @"playlist-test";
+        return;
+    }
     UITextField *field = [[UITextField alloc] initWithFrame:CGRectMake(root.bounds.size.width - 64, rowY, 60, 68)];
     field.accessibilityIdentifier = @"target";
     field.borderStyle = UITextBorderStyleRoundedRect;
