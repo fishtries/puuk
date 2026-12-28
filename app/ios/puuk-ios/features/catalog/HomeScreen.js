@@ -49,6 +49,9 @@ const HeroWaveCard = React.memo(function HeroWaveCard({
   account,
   bottomInset,
   rankedMoods,
+  sources,
+  onPlayTrack,
+  onPlayTrackList,
   genreStyles,
   trackMoodId,
   trackStyle,
@@ -74,6 +77,9 @@ const HeroWaveCard = React.memo(function HeroWaveCard({
     <View onLayout={onLayout}>
       <YourMixCard
         key={account}
+        sources={sources}
+        onPlayTrack={onPlayTrack}
+        onPlayTrackList={onPlayTrackList}
         bottomInset={bottomInset}
         rankedMoods={rankedMoods}
         genreStyles={genreStyles}
@@ -201,6 +207,17 @@ const HomeScreen = React.memo(function HomeScreen({
     return () => sub.remove();
   }, []);
 
+  // Read playback context only on an explicit request. Track changes should
+  // not invalidate the artwork and gesture responders.
+  const mixContext = useRef(null);
+  mixContext.current = { history: history ?? [], current: currentTrack, ratings: moodRatings, sections: genreMixes };
+  const sources = useMemo(() => ({
+    context: () => mixContext.current,
+    favorites: favoriteTracks ?? [],
+    vault: vaultTracks ?? [],
+    recent: recentlyListenedTracks,
+  }), [favoriteTracks, vaultTracks, recentlyListenedTracks]);
+
   const handleEllipsisTrack = onAddToPlaylist || onPressEllipsis;
 
   const trackMood = useTrackMood(
@@ -226,6 +243,9 @@ const HomeScreen = React.memo(function HomeScreen({
         scrollEventThrottle={64}
       >
         <HeroWaveCard
+          sources={sources}
+          onPlayTrack={onPlayTrack}
+          onPlayTrackList={onPlayTrackList}
           visibilityRef={auroraVisibilityRef}
           account={account}
           bottomInset={bottomInset + miniPlayerHeight}

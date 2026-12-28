@@ -1,5 +1,14 @@
-import { useLanguage, useTranslation } from '../../shared/localization/useLanguage';
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  useLanguage,
+  useTranslation,
+} from '../../shared/localization/useLanguage';
+import React, {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import {
   View,
   Text,
@@ -9,96 +18,110 @@ import {
   Platform,
   Image,
   Pressable,
-  ScrollView,
+  ActionSheetIOS,
   ActivityIndicator,
   useWindowDimensions,
 } from 'react-native';
-import { useSafeAreaInsets } from 'react-native-safe-area-context';
+
 import {
   requireNativeViewManager,
   requireOptionalNativeModule,
 } from 'expo-modules-core';
 import { LinearGradient } from 'expo-linear-gradient';
-import Animated, { Easing, FadeInDown, FadeOutUp, LinearTransition } from 'react-native-reanimated';
+import Animated, {
+  Easing,
+  FadeInDown,
+  FadeOutUp,
+  LinearTransition,
+} from 'react-native-reanimated';
 import { Ionicons } from '@expo/vector-icons';
 import * as Haptics from 'expo-haptics';
 
-import { PlaybackLoadingContext, TrackCardContext } from '../../shared/components/TrackCard';
-import { genreArtwork, genrePalette } from '../search/genreArtwork';
-import { genreLabel, motionIndex, visibleMoods } from './homeMoods';
+import {
+  PlaybackLoadingContext,
+  TrackCardContext,
+} from '../../shared/components/TrackCard';
+import { discoveries, vacationsSeed } from './mixSources';
+import MixOrbit from './MixOrbit';
+import { genreLabel, defaultMoods, visibleMoods } from './homeMoods';
 import MixStyleMenu from './MixStyleMenu';
 
 const auroraStill = require('../../assets/your-mix/your-still.jpg');
 const auroraLoop = require('../../assets/your-mix/aurora-loop.gif');
 
-// Indices match the first row in PuukAurora's routes.json.
-const originals = [
-  {
-    id: 'electronic',
-    name: 'Electronic',
-    index: motionIndex.electronic,
-    color: '#ff749c',
-    pill: require('../../assets/your-mix/electronic.jpg'),
-    still: require('../../assets/your-mix/electronic-still.jpg'),
-  },
-  {
-    id: 'hip-hop',
-    name: 'Hip-Hop',
-    index: motionIndex['hip-hop'],
-    color: '#ff995c',
-    pill: require('../../assets/your-mix/hiphop.jpg'),
-    still: require('../../assets/your-mix/hiphop-still.jpg'),
-  },
-  {
-    id: 'pop',
-    name: 'Pop',
-    index: motionIndex.pop,
-    color: '#c794ff',
-    pill: require('../../assets/your-mix/pop.jpg'),
-    still: require('../../assets/your-mix/pop-still.jpg'),
-  },
-  {
-    id: 'ambient',
-    name: 'Ambient',
-    index: motionIndex.ambient,
-    color: '#54faff',
-    pill: require('../../assets/your-mix/ambient.jpg'),
-    still: require('../../assets/your-mix/ambient-still.jpg'),
-  },
-  {
-    id: 'latin',
-    name: 'Latin',
-    index: motionIndex.latin,
-    color: '#ffce67',
-    pill: require('../../assets/your-mix/latin.jpg'),
-    still: require('../../assets/your-mix/latin-still.jpg'),
-  },
-];
+const originals = defaultMoods.map((id, i) => ({
+  id,
+  name: ['Electronic', 'Hip-Hop', 'Pop', 'Ambient', 'Latin'][i],
+}));
 
 const CARD_FADE_COLORS = [
+  '#0006',
   'transparent',
-  'rgba(0, 0, 0, 0.4)',
-  'rgba(0, 0, 0, 0.42)',
-  'rgba(0, 0, 0, 0.08)',
-  '#000000',
+  '#0007',
+  '#0002',
+  '#0007',
+  '#000d',
+  '#000',
 ];
-const CARD_FADE_LOCATIONS = [0.24, 0.5, 0.58, 0.87, 1];
-const ORIGINALS_BY_ID = new Map(originals.map((item) => [item.id, item]));
+const CARD_FADE_LOCATIONS = [0, 0.21, 0.45, 0.71, 0.815, 0.93, 1];
 
-function moodArtwork(family) {
-  const original = ORIGINALS_BY_ID.get(family.id);
-  if (original) return original;
-  const art = genreArtwork(family);
-  return {
-    id: family.id,
-    name: family.name_en || family.name_ru || family.id,
-    index: motionIndex[genrePalette(family.id)] ?? 0,
-    color: art.playBackgroundColor,
-    pill: art.portrait,
-    still: art.still,
-    loop: art.loop,
-  };
-}
+const vibes = [
+  [null, 'Моя волна', 'My wave'],
+  [
+    'favorites',
+    'Любимое',
+    'Favorites',
+    'только из избранного',
+    'from your favorites',
+    'в избранном пока нет треков',
+    'no favorites yet',
+  ],
+  [
+    'discoveries',
+    'Открытия',
+    'Discoveries',
+    'новые для тебя треки',
+    'new tracks for you',
+    'нет новых треков в подборках',
+    'no new tracks in your mixes',
+  ],
+  [
+    'vacations',
+    'Vacations',
+    'Vacations',
+    'в духе Vacations',
+    'in the style of Vacations',
+    'нет доступных треков Vacations',
+    'no Vacations tracks available',
+  ],
+  [
+    'other',
+    'Другое',
+    'Other',
+    'для смены настроения',
+    'try a different mood',
+    'нет доступных жанров',
+    'no genres available',
+  ],
+  [
+    'vault',
+    'Архив',
+    'Vault',
+    'давно не звучало',
+    'not played in a while',
+    'в архиве пока нет треков',
+    'no tracks in the vault yet',
+  ],
+  [
+    'recent',
+    'Недавнее',
+    'Recent',
+    'по недавним прослушиваниям',
+    'recently played',
+    'история пока пуста',
+    'no recent plays yet',
+  ],
+];
 
 const NativeAurora =
   Platform.OS === 'ios' && requireOptionalNativeModule('PuukAurora')
@@ -107,13 +130,11 @@ const NativeAurora =
 
 // Expo Go includes ExpoGL but cannot load the local PuukAurora module.
 // Load GL lazily so older standalone binaries still open the home screen.
-const ExpoAurora =
-  requireOptionalNativeModule('ExpoGL')
-    ? require('./aurora/ExpoAurora').default
-    : null;
+const ExpoAurora = requireOptionalNativeModule('ExpoGL')
+  ? require('./aurora/ExpoAurora').default
+  : null;
 
 const AuroraMotion = React.memo(function AuroraMotion({
-  mood,
   loading,
   paused = false,
   onReady,
@@ -135,7 +156,7 @@ const AuroraMotion = React.memo(function AuroraMotion({
         loading={loading}
         paused={paused}
         frameIntervalMs={32}
-        index={mood?.index ?? 0}
+        index={0}
         onReady={onReady}
         onFailure={handleFailure}
         style={styles.artwork}
@@ -144,11 +165,12 @@ const AuroraMotion = React.memo(function AuroraMotion({
     );
   }
   if (paused) return null;
-  if (NativeAurora && (mood?.index ?? 0) <= 5) {
+  if (NativeAurora) {
     return (
       <NativeAurora
+        accessible={false}
         isPlaying={isPlaying}
-        mood={mood?.index ?? 0}
+        mood={0}
         style={styles.artwork}
         testID="your-mix-aurora-motion"
       />
@@ -157,7 +179,7 @@ const AuroraMotion = React.memo(function AuroraMotion({
   return (
     <Image
       accessible={false}
-      source={mood?.loop ?? mood?.still ?? auroraLoop}
+      source={auroraLoop}
       resizeMode="cover"
       style={styles.artwork}
       testID="your-mix-aurora-motion"
@@ -165,69 +187,12 @@ const AuroraMotion = React.memo(function AuroraMotion({
   );
 });
 
-const MoodPill = React.memo(function MoodPill({
-  item,
-  selected,
-  dimmed,
-  pillWidth,
-  onSelect,
-}) {
-  const handlePress = useCallback(() => {
-    onSelect(item.id);
-  }, [onSelect, item.id]);
-
-  const accessibilityState = useMemo(() => ({ selected }), [selected]);
-
-  const pillStyle = useMemo(
-    () => [
-      styles.pill,
-      selected && {
-        shadowColor: item.color,
-        shadowOpacity: 0.7,
-      },
-    ],
-    [selected, item.color],
-  );
-
-  const dotStyle = useMemo(
-    () => [styles.dot, { backgroundColor: item.color }],
-    [item.color],
-  );
-
-  const choiceStyle = useMemo(
-    () => [
-      styles.choice,
-      {
-        width: pillWidth,
-        opacity: dimmed ? 0.5 : 1,
-      },
-    ],
-    [pillWidth, dimmed],
-  );
-
-  return (
-    <Pressable
-      testID={`mood-${item.id}`}
-      accessibilityRole="button"
-      accessibilityLabel={item.name}
-      accessibilityState={accessibilityState}
-      onPress={handlePress}
-      style={choiceStyle}
-    >
-      <View style={pillStyle}>
-        <Image source={item.pill} style={styles.texture} />
-      </View>
-      <Text numberOfLines={1} adjustsFontSizeToFit style={styles.label}>
-        {item.name}
-      </Text>
-      {selected && <View style={dotStyle} />}
-    </Pressable>
-  );
-});
-
 const YourMixCard = React.memo(function YourMixCard({
   onPress,
   onPlayGenre,
+  sources,
+  onPlayTrack,
+  onPlayTrackList,
   bottomInset = 0,
   playingGenre,
   rankedMoods,
@@ -239,64 +204,113 @@ const YourMixCard = React.memo(function YourMixCard({
 }) {
   const translate = useTranslation();
   const language = useLanguage();
-  const topInset = useSafeAreaInsets()?.top ?? 0;
+
   const [selection, setSelection] = useState(null);
   const selectedId = selection?.id;
   const moods = useMemo(
     () =>
       rankedMoods
-        ? visibleMoods(rankedMoods, selectedId).map(moodArtwork)
+        ? visibleMoods(rankedMoods, selectedId).map((item) => ({
+            id: item.id,
+            name: item.name_en || item.name_ru || item.id,
+          }))
         : originals,
     [rankedMoods, selectedId],
   );
   const mood = moods.find((item) => item.id === selectedId);
-  // Only an explicit pill selection changes what tapping the hero will play.
-  const waveMood = useMemo(
-    () => mood ?? (trackMoodId ? moodArtwork({ id: trackMoodId }) : null),
-    [mood, trackMoodId],
+  const ru = language === 'ru';
+  const items = useMemo(
+    () =>
+      vibes.map((v, art) => ({
+        art,
+        id: v[0],
+        name: v[ru ? 1 : 2],
+        hint: v[ru ? 3 : 4],
+        empty: v[ru ? 5 : 6],
+        genre: v[0] === 'other',
+      })),
+    [ru],
   );
+  const active = items.find((item) => item.id === selectedId);
+  const list = active?.id ? active : null;
+  const tracks = sources?.[selectedId];
+  const unavailable =
+    list &&
+    (list.genre
+      ? !onPlayGenre || !moods.length
+      : list.id === 'vacations'
+        ? !sources || !onPlayTrack
+        : !onPlayTrackList ||
+          !sources ||
+          (list.id !== 'discoveries' && !tracks?.length));
+  const request = useRef(null);
+  const [failure, setFailure] = useState(null);
+  useEffect(() => {
+    setFailure(null);
+    return () => request.current?.abort();
+  }, [selectedId]);
+  const waveMood = mood ?? (!list && trackMoodId ? { id: trackMoodId } : null);
   const options = useMemo(() => {
     if (!selectedId) return [];
     return (genreStyles ?? [])
-      .filter(style => style.parent_id === selectedId && style.track_count !== 0 && style.id)
+      .filter(
+        (style) =>
+          style.parent_id === selectedId && style.track_count !== 0 && style.id,
+      )
       .sort((a, b) => b.track_count - a.track_count)
-      .map(style => ({ id: style.id, label: genreLabel(style, language), style }))
-      .filter(option => option.label);
+      .map((style) => ({
+        id: style.id,
+        label: genreLabel(style, language),
+        style,
+      }))
+      .filter((option) => option.label);
   }, [genreStyles, selectedId, language]);
-  const chosen = options.find(option => option.id === selection?.styleId);
+  const chosen = options.find((option) => option.id === selection?.styleId);
   useEffect(() => {
-    if (selection && !mood) setSelection(null);
+    if (selection && !mood && !list) setSelection(null);
     else if (selection?.styleId && !chosen) setSelection({ id: selectedId });
-  }, [selection, selectedId, mood, chosen]);
+  }, [selection, selectedId, mood, list, chosen]);
 
   const title = translate('yourMix');
   const family = waveMood && translate('mood.' + waveMood.id);
-  const mixName = mood ? translate('genreMix', { genre: mood.name }).toLowerCase() : null;
-  const detectedStyle = family && trackMoodId === waveMood.id && trackStyle?.toLowerCase() !== family.toLowerCase()
-    ? trackStyle : null;
-  const showMenu = Platform.OS === 'ios' && mood && onPlayGenre && options.length > 0;
-  const detail = chosen?.label || detectedStyle || (showMenu ? translate('genreMixAllStyles') : null);
-  const label = mixName || family || translate('mixTaste');
+  const mixName = mood
+    ? translate('genreMix', { genre: mood.name }).toLowerCase()
+    : null;
+  const detectedStyle =
+    family &&
+    trackMoodId === waveMood.id &&
+    trackStyle?.toLowerCase() !== family.toLowerCase()
+      ? trackStyle
+      : null;
+  const showMenu =
+    Platform.OS === 'ios' && mood && onPlayGenre && options.length > 0;
+  const detail =
+    chosen?.label ||
+    detectedStyle ||
+    (showMenu ? translate('genreMixAllStyles') : null);
+  const label =
+    failure ||
+    (unavailable ? list.empty : list?.hint) ||
+    mixName ||
+    family ||
+    translate('mixTaste');
   const subtitle = detail ? `${label} · ${detail}` : label;
-  const playing = Boolean(mood && (chosen
-    ? playingGenre?.kind === 'style' && playingGenre.id === chosen.id
-    : playingGenre?.kind === 'family' && playingGenre.id === mood.id));
-  const topHeaderOffset = (topInset || 44) + 64;
-  const { width, height } = useWindowDimensions();
-  const cardHeight = Math.min(
-    (width * 497) / 377,
-    topHeaderOffset + height * 0.53,
+  const playing = Boolean(
+    mood &&
+    (chosen
+      ? playingGenre?.kind === 'style' && playingGenre.id === chosen.id
+      : playingGenre?.kind === 'family' && playingGenre.id === mood.id),
   );
-  const pillWidth = Math.max(54, Math.min(76, (width - 72) / 5));
-  const showMoods = Boolean(onPlayGenre && moods.length);
-  // Use the dark tail of the aurora for the mood heading. On short screens
-  // let only the artwork shrink, keeping the labels and selection dot intact.
-  const moodOverlap = showMoods ? Math.min(56, Math.round(cardHeight * 0.1)) : 0;
-  const cardOuterStyle = useMemo(() => (
-    showMoods && height > width
-      ? [styles.cardOuter, { maxHeight: height - bottomInset - 20 }]
-      : styles.cardOuter
-  ), [bottomInset, height, showMoods, width]);
+
+  const { width, height } = useWindowDimensions();
+  const orbitHeight = Math.min(
+    1.41 * width,
+    Math.max(width * 1.18, height - bottomInset - 20),
+  );
+  const cardOuterStyle = {
+    width: '100%',
+    marginBottom: width * (632 / 430 - 1.41) - 12,
+  };
   const [reduceMotion, setReduceMotion] = useState(true);
   const [appState, setAppState] = useState(AppState.currentState);
   useEffect(() => {
@@ -334,49 +348,131 @@ const YourMixCard = React.memo(function YourMixCard({
   const handleAuroraReady = useCallback(() => setAuroraReady(true), []);
   const handleAuroraFallback = useCallback(() => setAuroraReady(false), []);
 
-  const handleSelectMood = useCallback((id) => {
-    const styleId = playingGenre?.kind === 'style' && playingGenre.parent_id === id
-      ? playingGenre.id : null;
-    setSelection(prev => prev?.id === id ? null : { id, styleId });
-  }, [playingGenre]);
+  const handleSelectMood = useCallback(
+    (id) => {
+      const styleId =
+        playingGenre?.kind === 'style' && playingGenre.parent_id === id
+          ? playingGenre.id
+          : null;
+      setSelection((prev) => (!id || prev?.id === id ? null : { id, styleId }));
+    },
+    [playingGenre],
+  );
+
+  const chooseGenre = useCallback(() => {
+    if (!onPlayGenre || !moods.length) return;
+    ActionSheetIOS.showActionSheetWithOptions(
+      {
+        title: translate('genreMixes'),
+        options: [...moods.map((item) => item.name), translate('cancel')],
+        cancelButtonIndex: moods.length,
+        userInterfaceStyle: 'dark',
+      },
+      (index) => {
+        const next = moods[index];
+        if (next && next.id !== selectedId) handleSelectMood(next.id);
+      },
+    );
+  }, [moods, selectedId, handleSelectMood, translate, onPlayGenre]);
 
   const starting = useRef(false);
   const [isStarting, setStarting] = useState(false);
   const playbackLoading = React.useContext(PlaybackLoadingContext);
   const loading = playbackLoading || (isStarting && !playing);
-  const play = useCallback(async (option) => {
-    if (starting.current || !(mood ? onPlayGenre : onPress)) return;
-    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
-    starting.current = true;
-    setStarting(true);
-    try {
-      if (!mood) return await onPress();
-      if (!option) return await onPlayGenre({ kind: 'family', id: mood.id });
-      const parent = rankedMoods?.find(item => item.id === mood.id);
-      return await onPlayGenre({
-        ...option.style,
-        kind: 'style',
-        parent: parent || { kind: 'family', id: mood.id, name_en: mood.name },
-      });
-    } finally {
-      starting.current = false;
-      setStarting(false);
-    }
-  }, [mood, rankedMoods, onPlayGenre, onPress]);
+  const play = useCallback(
+    async (option) => {
+      if (starting.current || unavailable) return;
+      if (list?.genre) return chooseGenre();
+      if (!list && !(mood ? onPlayGenre : onPress)) return;
+      Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
+      starting.current = true;
+      setStarting(true);
+      try {
+        if (list?.id === 'discoveries' || list?.id === 'vacations') {
+          const controller = new AbortController();
+          request.current = controller;
+          const timeout = setTimeout(() => {
+            if (!controller.signal.aborted)
+              setFailure(ru ? 'нет ответа · повторить' : 'no response · retry');
+            controller.abort();
+          }, 12000);
+          setFailure(null);
+          try {
+            const seed = list.id === 'vacations';
+            const result = await (seed ? vacationsSeed : discoveries)(
+              { ...sources, ...sources.context?.() },
+              controller.signal,
+            );
+            if (controller.signal.aborted) return;
+            if (!seed && result === null)
+              return setFailure(
+                ru
+                  ? 'не удалось проверить всю историю'
+                  : 'could not verify full history',
+              );
+            if (seed ? !result : !result.length) return setFailure(list.empty);
+            return seed
+              ? onPlayTrack(result, { source: 'search' })
+              : onPlayTrackList(result, 0);
+          } catch {
+            if (!controller.signal.aborted)
+              setFailure(
+                ru
+                  ? 'не удалось загрузить · повторить'
+                  : 'could not load · retry',
+              );
+          } finally {
+            clearTimeout(timeout);
+            request.current = null;
+          }
+        }
+        if (list) return await onPlayTrackList(tracks, 0);
+        if (!mood) return await onPress();
+        if (!option) return await onPlayGenre({ kind: 'family', id: mood.id });
+        const parent = rankedMoods?.find((item) => item.id === mood.id);
+        return await onPlayGenre({
+          ...option.style,
+          kind: 'style',
+          parent: parent || { kind: 'family', id: mood.id, name_en: mood.name },
+        });
+      } finally {
+        starting.current = false;
+        setStarting(false);
+      }
+    },
+    [
+      list,
+      onPlayTrackList,
+      mood,
+      rankedMoods,
+      onPlayGenre,
+      onPress,
+      unavailable,
+      chooseGenre,
+      sources,
+      ru,
+      onPlayTrack,
+      tracks,
+    ],
+  );
   const handlePress = useCallback(() => play(chosen), [play, chosen]);
-  const handleSelectStyle = useCallback(async (styleId) => {
-    if (starting.current || !mood) return;
-    const option = options.find(item => item.id === styleId);
-    if (styleId && !option) return;
-    const next = { id: mood.id, styleId };
-    setSelection(next);
-    // Browsing never interrupts unrelated playback. An active mix switches
-    // directly, and a failed start leaves its previous selection intact.
-    if (playing) {
-      const started = await play(option);
-      if (started === false) setSelection(current => current === next ? selection : current);
-    }
-  }, [mood, options, play, playing, selection]);
+  const handleSelectStyle = useCallback(
+    async (styleId) => {
+      if (starting.current || !mood) return;
+      const option = options.find((item) => item.id === styleId);
+      if (styleId && !option) return;
+      const next = { id: mood.id, styleId };
+      setSelection(next);
+      // Browsing never interrupts unrelated playback. An active mix switches
+      // directly, and a failed start leaves its previous selection intact.
+      if (playing) {
+        const started = await play(option);
+        if (started === false)
+          setSelection((current) => (current === next ? selection : current));
+      }
+    },
+    [mood, options, play, playing, selection],
+  );
 
   const cardEntering = useMemo(
     () => (reduceMotion ? undefined : FadeInDown.duration(600).springify()),
@@ -391,19 +487,22 @@ const YourMixCard = React.memo(function YourMixCard({
     const distance = 20;
     return {
       layout: LinearTransition.duration(duration).easing(ease),
-      entering: FadeInDown.duration(duration - lead).delay(lead).easing(ease)
+      entering: FadeInDown.duration(duration - lead)
+        .delay(lead)
+        .easing(ease)
         .withInitialValues({ transform: [{ translateY: distance }] }),
-      exiting: FadeOutUp.duration(320).easing(ease)
+      exiting: FadeOutUp.duration(320)
+        .easing(ease)
         .withTargetValues({ transform: [{ translateY: -distance }] }),
     };
   }, [reduceMotion]);
-  const cardInnerStyle = useMemo(
-    () => [styles.cardInner, { height: cardHeight, paddingTop: topInset, marginBottom: -moodOverlap }],
-    [cardHeight, topInset, moodOverlap],
-  );
+  const cardInnerStyle = [styles.cardInner, { height: orbitHeight }];
   const cardAccessibilityState = useMemo(
-    () => ({ busy: loading || isStarting, disabled: isStarting }),
-    [loading, isStarting],
+    () => ({
+      busy: loading || isStarting,
+      disabled: Boolean(isStarting || unavailable),
+    }),
+    [loading, isStarting, unavailable],
   );
   const captionPart = (id, text) => (
     <Animated.View
@@ -421,7 +520,10 @@ const YourMixCard = React.memo(function YourMixCard({
         adjustsFontSizeToFit
         minimumFontScale={0.8}
         numberOfLines={1}
-        style={styles.subtitle}
+        style={[
+          styles.subtitle,
+          { fontSize: width * 0.0364, color: '#fffbf7' },
+        ]}
       >
         {text}
       </Animated.Text>
@@ -429,7 +531,11 @@ const YourMixCard = React.memo(function YourMixCard({
   );
 
   return (
-    <Animated.View testID="your-mix-hero" entering={cardEntering} style={cardOuterStyle}>
+    <Animated.View
+      testID="your-mix-hero"
+      entering={cardEntering}
+      style={cardOuterStyle}
+    >
       <View testID="your-mix-artwork" style={cardInnerStyle}>
         <Pressable
           onPress={handlePress}
@@ -438,48 +544,82 @@ const YourMixCard = React.memo(function YourMixCard({
           accessibilityLabel={
             playing
               ? translate('pause')
-              : translate('genreMixPlay', { name: mixName ? subtitle : title })
+              : translate('genreMixPlay', {
+                  name: list?.name || (mixName ? subtitle : title),
+                })
           }
           accessibilityState={cardAccessibilityState}
-          accessibilityValue={!mood && family ? { text: subtitle } : undefined}
-          disabled={isStarting}
+          accessibilityValue={
+            list || (!mood && family) ? { text: subtitle } : undefined
+          }
+          disabled={Boolean(isStarting || unavailable)}
           testID="your-mix-card"
         >
           <View pointerEvents="none" style={StyleSheet.absoluteFill}>
-            {(!mountAurora || !auroraReady) && (
-              <Image
-                accessible={false}
-                source={waveMood?.still ?? auroraStill}
-                resizeMode="cover"
-                style={styles.artwork}
-              />
-            )}
-            {mountAurora && (
-              <AuroraMotion
-                mood={waveMood}
-                loading={loading}
-                paused={pauseAurora}
-                onReady={handleAuroraReady}
-                onFallback={handleAuroraFallback}
-              />
-            )}
+            <View
+              style={[StyleSheet.absoluteFill, { bottom: -orbitHeight * 0.19 }]}
+            >
+              {(!mountAurora || !auroraReady) && (
+                <Image
+                  accessible={false}
+                  source={auroraStill}
+                  resizeMode="cover"
+                  style={styles.artwork}
+                />
+              )}
+              {mountAurora && (
+                <AuroraMotion
+                  loading={loading}
+                  paused={pauseAurora}
+                  onReady={handleAuroraReady}
+                  onFallback={handleAuroraFallback}
+                />
+              )}
+            </View>
             <LinearGradient
               colors={CARD_FADE_COLORS}
               locations={CARD_FADE_LOCATIONS}
-              style={[StyleSheet.absoluteFill, { top: topInset }]}
+              style={StyleSheet.absoluteFill}
             />
           </View>
         </Pressable>
-        <View pointerEvents="box-none" style={styles.contentContainer}>
-          <Text
-            accessible={false}
-            pointerEvents="none"
-            adjustsFontSizeToFit
-            numberOfLines={1}
-            style={styles.titleText}
+        <View
+          pointerEvents="box-none"
+          style={[
+            styles.contentContainer,
+            {
+              position: 'absolute',
+              left: 0,
+              right: 0,
+              top: orbitHeight - width * 0.803,
+            },
+          ]}
+        >
+          <Pressable
+            testID="your-mix-return"
+            pointerEvents={selectedId ? 'auto' : 'none'}
+            accessible={Boolean(selectedId)}
+            accessibilityRole="button"
+            accessibilityLabel={items[0].name}
+            style={{ alignSelf: 'center' }}
+            onPress={() => handleSelectMood(null)}
           >
-            {title}
-          </Text>
+            <Text
+              accessible={false}
+              pointerEvents="none"
+              adjustsFontSizeToFit
+              numberOfLines={1}
+              style={[
+                styles.titleText,
+                {
+                  fontSize: width * 0.121,
+                  lineHeight: width * 0.145,
+                },
+              ]}
+            >
+              {title}
+            </Text>
+          </Pressable>
           <View
             testID="your-mix-subtitle-row"
             collapsable={false}
@@ -514,7 +654,12 @@ const YourMixCard = React.memo(function YourMixCard({
                     testID="your-mix-chevron"
                     layout={subtitleMotion.layout}
                   >
-                    <Ionicons accessible={false} name="chevron-down" size={13} color="#ffffffd1" />
+                    <Ionicons
+                      accessible={false}
+                      name="chevron-down"
+                      size={13}
+                      color="#ffffffd1"
+                    />
                   </Animated.View>
                   <MixStyleMenu
                     options={options}
@@ -532,27 +677,19 @@ const YourMixCard = React.memo(function YourMixCard({
           )}
         </View>
       </View>
-      {showMoods && (
-        <View testID="your-mix-moods" style={styles.moodShelf}>
-          <Text style={styles.prompt}>{translate('mixMoodPrompt')}</Text>
-          <ScrollView
-            horizontal
-            showsHorizontalScrollIndicator={false}
-            contentContainerStyle={styles.moods}
-          >
-            {moods.map((item) => (
-              <MoodPill
-                key={item.id}
-                item={item}
-                selected={mood === item}
-                dimmed={Boolean(mood) && mood !== item}
-                pillWidth={pillWidth}
-                onSelect={handleSelectMood}
-              />
-            ))}
-          </ScrollView>
-        </View>
-      )}
+      <MixOrbit
+        items={items}
+        selectedId={mood ? 'other' : (selectedId ?? null)}
+        width={width}
+        reduceMotion={reduceMotion}
+        paused={!mountAurora || pauseAurora}
+        onSelect={(id) =>
+          id === 'other' && (mood || list?.genre)
+            ? chooseGenre()
+            : handleSelectMood(id)
+        }
+        onChoose={chooseGenre}
+      />
     </Animated.View>
   );
 });
@@ -560,10 +697,6 @@ const YourMixCard = React.memo(function YourMixCard({
 export default YourMixCard;
 
 const styles = StyleSheet.create({
-  cardOuter: {
-    width: '100%',
-    marginBottom: 16,
-  },
   cardInner: {
     width: '100%',
     flexShrink: 1,
@@ -596,7 +729,7 @@ const styles = StyleSheet.create({
     // Clip the slide at the outer edges only. Each label needs room to
     // finish moving while its own container is changing width.
     overflow: 'hidden',
-    marginTop: -10,
+    marginTop: -6,
     marginBottom: -13,
     alignItems: 'center',
   },
@@ -629,31 +762,5 @@ const styles = StyleSheet.create({
     top: '100%',
     alignSelf: 'center',
     marginTop: 12,
-  },
-  moodShelf: { flexShrink: 0 },
-  prompt: {
-    marginHorizontal: 20,
-    color: '#fff',
-    fontSize: 17,
-    fontWeight: '600',
-  },
-  moods: { paddingHorizontal: 20, paddingTop: 14, gap: 8 },
-  choice: { alignItems: 'center', paddingBottom: 13 },
-  pill: {
-    width: '100%',
-    aspectRatio: 0.64,
-    borderRadius: 50,
-    backgroundColor: '#000000',
-    shadowRadius: 10,
-    shadowOffset: { width: 0, height: 0 },
-  },
-  texture: { width: '100%', height: '100%', borderRadius: 50 },
-  label: { color: '#fff', marginTop: 8, fontWeight: '600', fontSize: 11 },
-  dot: {
-    position: 'absolute',
-    bottom: 2,
-    width: 5,
-    height: 5,
-    borderRadius: 3,
   },
 });
