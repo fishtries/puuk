@@ -13,6 +13,48 @@ import type { Track } from '../../types/track.ts';
 const track = (id: string): Track => ({ id, title: `Title ${id}`, artist: `Artist ${id}`, duration: 180 });
 
 describe('Wave queue helpers', () => {
+  const original = {
+    id: 'one', title: 'Nightfall? - duo', artist: 'Artist A/Artist B',
+    album: 'Nightfall?', duration: 115.330612,
+  };
+  const imported = {
+    id: 'two', title: 'Nightfall? - duo', artist: 'Artist A, Artist B', duration: 115.32,
+  };
+  const single = { ...original, id: 'three', title: 'Nightfall?', artist: 'Artist A' };
+
+  it('keeps the first of three copies in every recommendation order, including an album-title variant', () => {
+    for (const order of [
+      [original, imported, single], [original, single, imported],
+      [imported, original, single], [imported, single, original],
+      [single, original, imported], [single, imported, original],
+    ]) {
+      const other = track('other');
+      assert.deepEqual(mergeWaveTracks([], [...order, other], new Set()), [order[0], other]);
+      assert.deepEqual(compactWaveQueue([...order, other], 0, []), [order[0], other]);
+    }
+  });
+
+  it('filters another encode of a played recording during refill but keeps an explicit request', () => {
+    const manual = { ...imported, queuedNext: true };
+    assert.deepEqual(mergeWaveTracks([], [single, manual], new Set([original.id]), [original]), [manual]);
+    assert.deepEqual(mergeWaveTracks([imported], [single], new Set()), [imported]);
+    assert.deepEqual(mergeWaveTracks([], [single], new Set(), [original]), [single]);
+  });
+
+  it('preserves namesakes, alternative versions, missing information and different durations', () => {
+    for (const difference of [
+      { artist: 'Artist A2' }, { artist: '' }, { duration: 0 }, { duration: 120 },
+      { title: 'Nightfall? - Live' }, { title: 'Nightfall? - Remix' },
+      { title: 'Nightfall? - acoustic' }, { title: 'Nightfall? II' }, { title: '' },
+    ]) {
+      const distinct = { ...single, id: 'another', ...difference };
+      assert.deepEqual(mergeWaveTracks([single], [distinct], new Set()), [single, distinct]);
+    }
+    const unrelated = { ...original, album: 'Another release' };
+    const other = { ...single, album: undefined };
+    assert.deepEqual(mergeWaveTracks([], [other, unrelated], new Set()), [other, unrelated]);
+  });
+
   it('1. mergeWaveTracks removes duplicates and keeps recommendation order', () => {
     const merged = mergeWaveTracks([track('B'), track('C')], [track('C'), track('D'), track('B')], new Set());
     assert.deepEqual(merged.map((t) => t.id), ['B', 'C', 'D']);

@@ -225,6 +225,52 @@ beforeEach(() => {
   audioInstance.srcLog.length = 0;
 });
 
+describe('Wave recordings and saved tags', () => {
+  const first = track('00000000-0000-4000-a000-000000000041');
+  const copy = { ...first, id: '00000000-0000-4000-a000-000000000042', duration: 180.03 };
+  const other = track('00000000-0000-4000-a000-000000000043');
+  const last = track('00000000-0000-4000-a000-000000000044');
+
+  it('filters copies at start and when the next batch arrives after a different track starts', async () => {
+    waveQueueReplies = [[first, copy, other], [copy, last]];
+    await usePlayerStore.getState().startWave();
+    assert.deepEqual(usePlayerStore.getState().queue.map(t => t.id), [first.id, other.id]);
+    await usePlayerStore.getState().nextTrack();
+    await settleAsyncChains();
+    assert.deepEqual(usePlayerStore.getState().queue.map(t => t.id), [other.id, last.id]);
+    await usePlayerStore.getState().nextTrack();
+    assert.deepEqual(loadedStreamIds(), [first.id, other.id, last.id]);
+  });
+
+  it('skips another encode on an empty buffer while preserving explicit playback', async () => {
+    seedWave(first.id, [first.id], [first.id]);
+    waveQueueReplies = [[copy, other]];
+    await usePlayerStore.getState().nextTrack();
+    assert.equal(usePlayerStore.getState().currentTrack?.id, other.id);
+    usePlayerStore.getState().enqueueNext({ ...other, id: copy.id });
+    await usePlayerStore.getState().nextTrack();
+    assert.equal(usePlayerStore.getState().currentTrack?.id, copy.id);
+  });
+
+  it('applies the new title and LRC only to the saved ID and ignores a stale lyrics lookup', async () => {
+    usePlayerStore.setState({
+      currentTrack: first, queue: [first, copy], history: [first], recentlyPlayed: [first],
+    });
+    const pending = usePlayerStore.getState().fetchLyrics(first.id);
+    const saved = { ...first, title: 'Updated', lyrics: '[00:00.40]Тест' };
+    usePlayerStore.getState().updateTrackInStore(first.id, saved);
+    await pending;
+    const state = usePlayerStore.getState();
+    assert.equal(state.currentTrack?.title, saved.title);
+    assert.equal(state.history[0].title, saved.title);
+    assert.equal(state.recentlyPlayed[0].title, saved.title);
+    assert.deepEqual(state.queue, [saved, copy]);
+    assert.equal(state.isLyricsLoading, false);
+    assert.equal(state.rawLyricsText, saved.lyrics);
+    assert.equal(state.lyrics[0]?.time, 0.4);
+  });
+});
+
 describe('Wave double-feedback guard', () => {
   it('1. ended auto-advance reports finish only — no duplicate skip for the same track', async () => {
     seedWave('00000000-0000-4000-a000-000000000042', ['00000000-0000-4000-a000-000000000042', '00000000-0000-4000-a000-000000000043'], []);

@@ -28,7 +28,6 @@ import {
   compactWaveQueue,
   mergeWaveTracks,
   trimPlayedIds,
-  upcomingWaveTracks,
 } from './waveQueue';
 
 const pendingLikes = new Map<string, number>();
@@ -138,6 +137,7 @@ export const usePlayerStore = create<PlayerStoreState>((set, get) => {
   let personalWave = false;
   const waveSearch = new WaveSearch();
   let originalOrder: string[] = [];
+  let lyricsRequest = 0;
   let openingTrack: Track | undefined;
   let desiredPlaying = false;
   let exhausted = false;
@@ -320,24 +320,28 @@ export const usePlayerStore = create<PlayerStoreState>((set, get) => {
     const { queue, isWaveActive, playTrack } = get();
     if (!isWaveActive) return false;
 
-    const upcoming = upcomingWaveTracks(queue, resolvedIndex, playedIds);
-    if (upcoming.length === 0) return false;
-
-    const head = upcoming[0];
+    if (!queue[resolvedIndex]) return false;
     const compacted = compactWaveQueue(queue, resolvedIndex, playedIds);
-    const nextIndex = compacted.findIndex((t) => t.id === head.id);
+    const head = compacted[1];
+    if (!head) return false;
 
     set({
       wavePlayedIds: playedIds,
       queue: compacted,
-      currentTrackIndex: nextIndex >= 0 ? nextIndex : 1,
+      currentTrackIndex: 1,
     });
     await playTrack(head, compacted, 'wave');
 
-    if (generation === queueGeneration && get().isWaveActive && upcoming.length - 1 <= WAVE_PREFETCH_THRESHOLD) {
+    if (generation === queueGeneration && get().isWaveActive && compacted.length - 2 <= WAVE_PREFETCH_THRESHOLD) {
       void prefetchWave();
     }
     return true;
+  }
+
+  function mergeRecommendations(buffer: Track[], fresh: Track[], excluded: Set<string>) {
+    const { currentTrack, recentlyPlayed } = get();
+    if (currentTrack) excluded.add(currentTrack.id);
+    return mergeWaveTracks(buffer, fresh, excluded, currentTrack ? [currentTrack, ...recentlyPlayed] : recentlyPlayed);
   }
 
   /**
@@ -360,10 +364,10 @@ export const usePlayerStore = create<PlayerStoreState>((set, get) => {
     set({ wavePlayedIds: playedIds });
     const fresh = await loadWaveBatch();
     if (generation !== queueGeneration || !get().isWaveActive) return;
-    const merged = mergeWaveTracks(
+    const merged = mergeRecommendations(
       compactWaveQueue(queue, resolvedIndex, playedIds),
       fresh,
-      new Set([...playedIds, ...(get().currentTrack?.id ? [get().currentTrack!.id] : [])])
+      new Set(playedIds),
     );
 
     if (merged.length === 0) return;
@@ -410,11 +414,7 @@ export const usePlayerStore = create<PlayerStoreState>((set, get) => {
       if (state.queue.some(item => item.queuedNext)) return;
       const resolvedIndex = currentQueueIndex(state.queue, state.currentTrackIndex, state.currentTrack);
       const compacted = compactWaveQueue(state.queue, resolvedIndex, state.wavePlayedIds);
-      const merged = mergeWaveTracks(
-        compacted,
-        fresh,
-        new Set([...state.wavePlayedIds, ...(state.currentTrack?.id ? [state.currentTrack.id] : [])])
-      );
+      const merged = mergeRecommendations(compacted, fresh, new Set(state.wavePlayedIds));
       set({ queue: state.currentTrack ? [state.currentTrack, ...merged] : merged, currentTrackIndex: state.currentTrack ? 0 : state.currentTrackIndex });
     } catch (e) {
       if (generation === queueGeneration) console.warn('Wave prefetch failed:', e);
@@ -766,9 +766,7 @@ export const usePlayerStore = create<PlayerStoreState>((set, get) => {
       set({ isWaveActive: true });
       const waveTracks = await loadWaveBatch(true);
       if (generation !== queueGeneration) return false;
-      const excluded = new Set(waveSearch.probes);
-      if (currentTrack) excluded.add(currentTrack.id);
-      const fresh = mergeWaveTracks([], waveTracks, excluded);
+      const fresh = mergeRecommendations([], waveTracks, new Set(waveSearch.probes));
       if (!fresh.length) {
         set({ isWaveActive: wasActive });
         return false;
@@ -922,13 +920,14 @@ export const usePlayerStore = create<PlayerStoreState>((set, get) => {
 
     fetchLyrics: async (trackId: string, force = false) => {
       const session = captureApiSession();
+      const request = ++lyricsRequest;
       set({ isLyricsLoading: true, lyrics: [], rawLyricsText: '' });
       try {
         const data = await apiFetchLyrics(trackId, force);
         if (!isApiSessionCurrent(session)) return;
         // Ответ устаревшего запроса (трек уже переключили) не должен
         // перезаписывать текст актуального трека.
-        if (get().currentTrack?.id !== trackId) return;
+        if (request !== lyricsRequest || get().currentTrack?.id !== trackId) return;
         const { lyrics: parsed, rawLyricsText } = parseLyricsPayload(data);
         const hasLyrics = parsed.length > 0 || Boolean(rawLyricsText && rawLyricsText.trim().length > 0);
 
@@ -948,7 +947,7 @@ export const usePlayerStore = create<PlayerStoreState>((set, get) => {
           set({ rightPanelTab: 'queue' });
         }
       } catch (err) {
-        if (!isApiSessionCurrent(session) || get().currentTrack?.id !== trackId) return;
+        if (request !== lyricsRequest || !isApiSessionCurrent(session) || get().currentTrack?.id !== trackId) return;
         console.warn('Could not fetch lyrics:', err);
         set({ lyrics: [], rawLyricsText: '', isLyricsLoading: false });
         if (get().isRightPanelOpen && get().rightPanelTab === 'lyrics') {
@@ -1065,11 +1064,15 @@ export const usePlayerStore = create<PlayerStoreState>((set, get) => {
         let newCurrent = state.currentTrack;
         let newLyrics = state.lyrics;
         let newRawLyrics = state.rawLyricsText;
+        let isLyricsLoading = state.isLyricsLoading;
 
         if (state.currentTrack?.id === trackId) {
           newCurrent = { ...state.currentTrack, ...updatedTrack };
 
           if (updatedTrack.lyrics !== undefined) {
+            // A lookup started before the save must not overwrite the edited LRC.
+            ++lyricsRequest;
+            isLyricsLoading = false;
             const rawLrc = updatedTrack.lyrics || '';
             newRawLyrics = rawLrc;
             newLyrics = parseLRC(rawLrc);
@@ -1085,6 +1088,7 @@ export const usePlayerStore = create<PlayerStoreState>((set, get) => {
           recentlyPlayed: state.recentlyPlayed.map(update),
           lyrics: newLyrics,
           rawLyricsText: newRawLyrics,
+          isLyricsLoading,
         };
       });
     },
