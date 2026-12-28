@@ -86,6 +86,66 @@ func testDirectoryBytes() throws {
   try requireFallback(root.appendingPathComponent("missing"))
 }
 
+func testOfflineCovers() throws {
+  let fs = FileManager.default
+  let root = fs.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+  let documents = root.appendingPathComponent("Documents", isDirectory: true)
+  let offline = documents.appendingPathComponent("puuk-offline", isDirectory: true)
+  let covers = offline.appendingPathComponent("covers", isDirectory: true)
+  let key = String(repeating: "0123456789abcdef", count: 4)
+  let name = key + ".jpg"
+  let cover = covers.appendingPathComponent(name)
+  func present(_ candidate: String) -> Bool {
+    MediaFileCheck.hasOfflineCover(in: documents.path, name: candidate)
+  }
+  try fs.createDirectory(at: root, withIntermediateDirectories: true)
+  defer { try? fs.removeItem(at: root) }
+  precondition(!present(name))
+  try fs.createDirectory(at: covers, withIntermediateDirectories: true)
+  precondition(!present(name))
+  try Data([1]).write(to: cover)
+  precondition(present(name))
+  try Data().write(to: cover)
+  precondition(!present(name))
+  try fs.removeItem(at: cover)
+  try fs.createDirectory(at: cover, withIntermediateDirectories: false)
+  precondition(!present(name))
+  try fs.removeItem(at: cover)
+  let outside = offline.appendingPathComponent(name)
+  try Data([1]).write(to: outside)
+  try fs.createSymbolicLink(at: cover, withDestinationURL: outside)
+  precondition(!present(name))
+  try fs.removeItem(at: cover)
+  try Data([2]).write(to: cover)
+  precondition(present(name))
+
+  // Malformed names must fail even when they refer to real, nonempty files.
+  for invalid in [key.uppercased() + ".jpg", key + ".JPG", key + ".png",
+                  String(name.dropFirst()), "a" + name, "g" + name.dropFirst(),
+                  "é" + name.dropFirst(2), key + ".jpg.bak"] {
+    try Data([1]).write(to: covers.appendingPathComponent(invalid))
+    precondition(!present(invalid))
+  }
+  for invalid in ["", "./" + name, "../" + name, cover.path, name + "\0.jpg"] {
+    precondition(!present(invalid))
+  }
+
+  // A replaced directory must be re-opened, even if its old contents still exist.
+  for directory in [covers, offline, documents] {
+    let moved = root.appendingPathComponent("moved", isDirectory: true)
+    try fs.moveItem(at: directory, to: moved)
+    precondition(!present(name))
+    try fs.createSymbolicLink(at: directory, withDestinationURL: moved)
+    precondition(!present(name))
+    try fs.removeItem(at: directory)
+    try fs.moveItem(at: moved, to: directory)
+    precondition(present(name))
+  }
+  try fs.removeItem(at: cover)
+  precondition(!present(name))
+}
+
+try testOfflineCovers()
 try testDirectoryBytes()
 try testMediaFiles()
 print("Offline media file checks passed")

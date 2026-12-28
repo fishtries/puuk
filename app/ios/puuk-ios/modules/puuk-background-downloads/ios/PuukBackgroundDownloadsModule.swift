@@ -5,6 +5,7 @@ public final class PuukBackgroundDownloadsModule: Module {
   // Directory checks should not delay audio commands or transfer receipts.
   private static let fileChecks = DispatchQueue(label: "puuk.offline.file-checks", qos: .userInitiated)
   private static let storageChecks = DispatchQueue(label: "puuk.offline.storage-checks", qos: .utility)
+  private static let documentsPath = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first?.path
 
   public func definition() -> ModuleDefinition {
     Name("PuukBackgroundDownloads")
@@ -19,6 +20,10 @@ public final class PuukBackgroundDownloadsModule: Module {
 
     AsyncFunction("prepareStorage") { (promise: Promise) in
       BackgroundTransfers.shared.prepareStorage(promise)
+    }
+    Function("hasOfflineCover") { (name: String) -> Bool in
+      guard let documents = Self.documentsPath else { return false }
+      return MediaFileCheck.hasOfflineCover(in: documents, name: name)
     }
     AsyncFunction("offlineDirectoryBytes") { (folder: String) throws -> Int in
       guard folder == "media" || folder == "covers" else { throw MediaFileCheck.CheckError.invalidBatch }

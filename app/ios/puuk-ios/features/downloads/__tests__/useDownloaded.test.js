@@ -568,6 +568,95 @@ describe('playback notifications', () => {
     }
   });
 
+  describe('favorites refresh', () => {
+    const saved = { type: 'collection', kind: 'favorites', collectionId: 'favorites', ratingsPending: true };
+    const ratings = { type: 'ratings-refreshed', unchangedPlayback: false, overlay: [] };
+    const drained = { type: 'interactions-drained', unchangedPlayback: false };
+    const notify = event => mockListener({ session: mockSession, ...event });
+    const advance = () => act(async () => { await jest.advanceTimersByTimeAsync(0); });
+
+    beforeEach(() => { jest.useFakeTimers(); });
+    afterEach(() => { jest.useRealTimers(); });
+
+    test('one outbox save and its acknowledgements share all checks of the latest data', async () => {
+      await open(true);
+      await act(async () => {
+        notify(saved);
+        await Promise.resolve();
+        notify(ratings);
+        await Promise.resolve();
+        ready.delete('b');
+        excluded.add('0');
+        notify(drained);
+      });
+      await advance();
+      expect([
+        listSavedCollections, readCollection, getRatingOverlay, excludedDownloads,
+        collectionProgress, readStorageBudget, readOfflineWaveStatus,
+      ].map(read => read.mock.calls.length)).toEqual([1, 2, 1, 1, 1, 1, 1]);
+      expect(latest().collections.map(c => c.progress.total)).toEqual([0, 2]);
+      expect(latest().collections[1].progress.ready).toBe(0);
+    });
+
+    test('a save without acknowledgements still refreshes and a failed read can retry', async () => {
+      await open(true);
+      listSavedCollections.mockRejectedValueOnce(new Error('storage'));
+      await emit(saved);
+      await advance();
+      expect(latest()).toBeNull();
+      await emit(saved);
+      await advance();
+      expect(listSavedCollections).toHaveBeenCalledTimes(2);
+      expect(latest().collections[1].progress.ready).toBe(3);
+    });
+
+    test('a local removal bypasses the pending timer and includes the favorites update', async () => {
+      await open(true);
+      await emit(saved);
+      excluded.add('0');
+      await emit({ type: 'download-excluded', trackId: 0 });
+      expect(latest().collections.map(c => c.progress.total)).toEqual([0, 2]);
+      await advance();
+      expect(listSavedCollections).toHaveBeenCalledTimes(1);
+      expect(readStorageBudget).toHaveBeenCalledTimes(1);
+    });
+
+    test('a notification during file checks still starts a fresh full read', async () => {
+      await open(true);
+      let finish;
+      collectionProgress.mockImplementationOnce((_, ids) => new Promise(resolve => {
+        finish = () => resolve({ tracks: ids.map(trackId => ({ trackId, state: 'ready' })) });
+      }));
+      await emit(saved);
+      await advance();
+      ready.delete('b');
+      await emit(ratings);
+      await emit(drained);
+      await act(async () => finish());
+      expect(listSavedCollections).toHaveBeenCalledTimes(2);
+      expect(collectionProgress).toHaveBeenCalledTimes(2);
+      expect(latest().collections[1].progress.ready).toBe(1);
+    });
+
+    test('closing the session or hiding the screen cancels the pending refresh', async () => {
+      await open(true);
+      const previous = mockSession;
+      await emit(saved);
+      mockSession = null;
+      await emit({ type: 'closed', session: previous });
+      await advance();
+      expect(latest()).toBeNull();
+      expect(listSavedCollections).not.toHaveBeenCalled();
+      mockSession = { activationId: 'next' };
+      await emit({ type: 'opened' });
+      expect(latest().session).toBe(mockSession);
+      await emit(saved);
+      await act(async () => tree.update(<Probe enabled={false} render={render} />));
+      await advance();
+      expect(listSavedCollections.mock.calls).toEqual([[mockSession]]);
+    });
+  });
+
   test('one settled listen checks files once without reloading the saved lists for unchanged ratings', async () => {
     await open(true);
     await emit({ type: 'outbox-settled', settled: [

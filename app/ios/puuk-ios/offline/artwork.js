@@ -8,7 +8,7 @@ import {
 } from './session';
 import { withStorageAdmission } from './budget';
 import { startMediaSync } from './mediaSync';
-import { availableCoverUri, offlineCoverFile, prepareOfflineCovers } from './artworkFiles';
+import { availableCoverUri, createCoverCheck, offlineCoverFile, prepareOfflineCovers } from './artworkFiles';
 
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const MAX_COVER_BYTES = 512 * 1024;
@@ -31,9 +31,9 @@ export function getOfflineCoverUri(uri) {
   return null;
 }
 
-async function saveArtwork(session, { trackId, contentVersion }, { signal }) {
+async function saveArtwork(session, { trackId, contentVersion }, { signal }, hasCover) {
   if (!uuid.test(trackId)) return;
-  if (availableCoverUri(session.owner, trackId)) return;
+  if (hasCover(session.owner, trackId)) return;
   const bytes = await boundedMediaOperation(
     async requestSignal => {
       const response = await authFetch(`/api/cover/${trackId}?size=512`, {
@@ -88,4 +88,7 @@ async function saveArtwork(session, { trackId, contentVersion }, { signal }) {
   );
 }
 
-export const startOfflineArtwork = () => startMediaSync(saveArtwork);
+export function startOfflineArtwork() {
+  const hasCover = createCoverCheck();
+  return startMediaSync((session, key, options) => saveArtwork(session, key, options, hasCover));
+}

@@ -176,7 +176,10 @@ export function saveCollection(
         owner, kind, String(collectionId), title, snapshot, updatedAt,
       );
     });
-    notifyOfflineIndex({ type: 'collection', session, kind, collectionId });
+    notifyOfflineIndex({
+      type: 'collection', session, kind, collectionId,
+      ...(captureRetention && key === FAVORITES_COLLECTION && { ratingsPending: true }),
+    });
     // Only the drain serving this refresh holds the pre-serialized reasons.
     return captureRetention ? { session, key, tracks, updatedAt, ...prepared, snapshot } : true;
   });

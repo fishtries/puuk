@@ -187,6 +187,13 @@ export default function useDownloaded(enabled = true, { includeStorageStatus = t
     let session;
     let index = null;
     let snapshot = null;
+    let favoritesTimer;
+
+    const cancelFavoritesTimer = () => {
+      if (favoritesTimer == null) return;
+      clearTimeout(favoritesTimer);
+      favoritesTimer = null;
+    };
 
     const flush = async () => {
       if (running) return;
@@ -278,6 +285,7 @@ export default function useDownloaded(enabled = true, { includeStorageStatus = t
       const owner = getOfflineSession();
       const changedOwner = session !== owner;
       if (changedOwner) {
+        cancelFavoritesTimer();
         session = owner;
         index?.files?.close();
         index = null;
@@ -311,11 +319,26 @@ export default function useDownloaded(enabled = true, { includeStorageStatus = t
         changes.storage = true;
       } else changes.full = true;
       pending = changes;
+      // The outbox saves favorites before it reconciles the rating overlay.
+      // Give its acknowledgements one turn to join the same full read. Never
+      // postpone the deadline, an initial load or an explicit user edit.
+      if (favoritesTimer != null &&
+          (event?.type === 'ratings-refreshed' || event?.type === 'interactions-drained')) return;
+      if (!running && snapshot && event?.session === owner && event.type === 'collection' &&
+          event.kind === FAVORITES_COLLECTION.kind && event.collectionId === FAVORITES_COLLECTION.collectionId &&
+          event.ratingsPending === true) {
+        favoritesTimer ??= setTimeout(() => {
+          favoritesTimer = null;
+          void flush();
+        }, 0);
+        return;
+      }
+      cancelFavoritesTimer();
       void flush();
     };
     refresh();
     const unsubscribe = subscribeOfflineAvailability(refresh);
-    return () => { alive = false; unsubscribe(); index?.files?.close(); };
+    return () => { alive = false; cancelFavoritesTimer(); unsubscribe(); index?.files?.close(); };
   }, [enabled, active, includeStorageStatus]);
   if (data && !isOfflineSessionCurrent(data.session)) return enabled ? undefined : null;
   return data;

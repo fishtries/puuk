@@ -39,16 +39,35 @@ export function offlineCoverFile(owner, trackId) {
   );
 }
 
-export function availableCoverUri(owner, trackId) {
+function readCoverUri(ref) {
   // Keep the read-only handle private. Both metadata getters consult iOS
   // again, so deletions, empty files and repairs are visible on every scan.
-  const ref = coverReference(owner, trackId);
   const file = (ref.reader ??= new File(
     getOfflineRootUri(),
     'covers',
     ref.name,
   ));
   return file.exists && file.size > 0 ? file.uri : null;
+}
+
+export function availableCoverUri(owner, trackId) {
+  return readCoverUri(coverReference(owner, trackId));
+}
+
+// The repair pass needs only a yes/no answer. Keep the UI's URI lookup and
+// the final pre-write check separate. Never cache a positive result.
+export function createCoverCheck() {
+  const { requireOptionalNativeModule } = require('expo');
+  const native = requireOptionalNativeModule('PuukBackgroundDownloads');
+  return (owner, trackId) => {
+    const ref = coverReference(owner, trackId);
+    try {
+      if (native?.hasOfflineCover?.(ref.name) === true) return true;
+    } catch {
+      // An inconclusive native read must not trigger a redundant download.
+    }
+    return Boolean(readCoverUri(ref));
+  };
 }
 
 export function prepareOfflineCovers() {

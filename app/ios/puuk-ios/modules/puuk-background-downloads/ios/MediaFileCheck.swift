@@ -9,6 +9,30 @@ import Glibc
 enum MediaFileCheck {
   enum CheckError: Error { case invalidBatch, unavailable }
 
+  // Documents comes from the OS. Reopen each directory on every probe so
+  // replacing a folder or symlinking an intermediate component cannot hide a miss.
+  static func hasOfflineCover(in documents: String, name: String) -> Bool {
+    let bytes = name.utf8
+    guard bytes.count == 68, bytes.suffix(4).elementsEqual(".jpg".utf8),
+          bytes.prefix(64).allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
+          !documents.hasSuffix("/") else { return false }
+
+    let flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+    let base = open(documents, flags)
+    guard base >= 0 else { return false }
+    defer { close(base) }
+    let offline = openat(base, "puuk-offline", flags)
+    guard offline >= 0 else { return false }
+    defer { close(offline) }
+    let covers = openat(offline, "covers", flags)
+    guard covers >= 0 else { return false }
+    defer { close(covers) }
+
+    var info = stat()
+    return fstatat(covers, name, &info, AT_SYMLINK_NOFOLLOW) == 0 &&
+      info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG) && info.st_size > 0
+  }
+
   // The audio and cover folders are flat. Sum logical sizes, including
   // unindexed and hidden files, without allocating an attributes dictionary
   // for each entry. An incomplete scan must never authorize a download.

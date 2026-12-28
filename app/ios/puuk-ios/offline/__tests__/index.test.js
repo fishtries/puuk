@@ -69,6 +69,7 @@ let mockFileCreations = 0;
 let mockNextId = 0;
 let mockMediaMismatches;
 let mockDirectoryBytes;
+let mockHasOfflineCover;
 let mockFailMediaCommit = false;
 let mockReopenDatabase;
 let mockDisposeDatabase;
@@ -77,7 +78,7 @@ jest.mock('expo/fetch', () => ({ fetch: jest.fn() }));
 jest.mock('expo', () => ({
   ...jest.requireActual('expo'),
   requireOptionalNativeModule: name => name === 'PuukBackgroundDownloads'
-    ? { prepareStorage: async () => {}, mediaMismatches: mockMediaMismatches, offlineDirectoryBytes: mockDirectoryBytes }
+    ? { prepareStorage: async () => {}, mediaMismatches: mockMediaMismatches, offlineDirectoryBytes: mockDirectoryBytes, hasOfflineCover: mockHasOfflineCover }
     : jest.requireActual('expo').requireOptionalNativeModule(name),
 }));
 
@@ -943,6 +944,23 @@ async function checkLargeSnapshot(encoded) {
   expect(await readCollectionHeader(session, FAVORITES_COLLECTION, receipt)).toBeFalsy();
 }
 
+test('only an outbox favorites save announces the pending rating reconciliation', async () => {
+  const session = await login('pending', { ...owner, userId: 'pending' });
+  const markers = [];
+  const stop = subscribeOfflineIndex(event => {
+    if (event.type === 'collection') markers.push(event.ratingsPending);
+  });
+  try {
+    const data = { title: 'Example', tracks: [track] };
+    await saveCollection(session, FAVORITES_COLLECTION, data, { captureRetention: true });
+    await saveCollection(session, FAVORITES_COLLECTION, data);
+    await saveCollection(session, { kind: 'playlist', collectionId: 'mix' }, data, { captureRetention: true });
+    expect(markers).toEqual([true, undefined, undefined]);
+  } finally {
+    stop();
+  }
+});
+
 test('a shared drain reuses one sanitized projection, including duplicate and legacy IDs', async () => {
   const session = await login('first-save', { ...owner, userId: 'first-save' });
   const favorites = [
@@ -1328,6 +1346,7 @@ test('reconnect repairs previously published Wave audio, then a cold offline sta
       ? path.includes(song.id) ? { syncedLyrics: '[00:01.25]Hello' } : { lyricsStatus: 'empty' }
       : { content_version: version } };
   });
+  mockHasOfflineCover = jest.fn(name => (mockFiles.get(Paths.document + '/puuk-offline/covers/' + name) ?? 0) > 0);
   const artwork = startOfflineArtwork();
   const lyrics = startLyricsSync();
   try {
@@ -1337,6 +1356,7 @@ test('reconnect repairs previously published Wave audio, then a cold offline sta
     listeners.forEach(fn => fn(get()));
     await new Promise(resolve => setImmediate(resolve));
     const cover = getOfflineCoverUri(url);
+    expect(mockHasOfflineCover).toHaveBeenCalledWith(cover.split('/').pop());
     expect(cover).toMatch(/^file:.*covers.*jpg$/);
     online = false;
     listeners.forEach(fn => fn(get()));
@@ -1365,6 +1385,7 @@ test('reconnect repairs previously published Wave audio, then a cold offline sta
     await login('different', { ...user, userId: '11' });
     expect(getOfflineCoverUri(url)).toBeNull();
   } finally {
+    mockHasOfflineCover = undefined;
     artwork(); lyrics();
     fetch.mockRestore(); get.mockRestore(); subscribe.mockRestore();
   }
@@ -3540,6 +3561,46 @@ test('a private cover reader rechecks the filesystem even if a writer moves the 
   restored.delete();
   expect(read()).toBeNull();
   writer.delete();
+});
+
+test('automatic cover checks accept only a fresh native hit for this owner and fall back on uncertainty', () => {
+  const { createCoverCheck, offlineCoverFile } = require('../artworkFiles');
+  const profile = Object.freeze({ origin: 'https://cover.test', userId: 'batch' });
+  const second = Object.freeze({ ...profile, userId: 'another' });
+  const id = '81b947ab-8313-416c-8cdb-14528b303043';
+  const writer = offlineCoverFile(profile, id);
+  const other = offlineCoverFile(second, id);
+  const native = jest.fn(name => name === writer.name && mockFiles.get(writer.uri) > 0);
+  mockHasOfflineCover = native;
+  try {
+    const hasCover = createCoverCheck();
+    writer.writeSync(new Uint8Array([1, 2]));
+    const before = mockFileCreations;
+    expect(hasCover(profile, id)).toBe(true);
+    expect(mockFileCreations).toBe(before);
+    expect(hasCover(second, id)).toBe(false);
+    expect(native.mock.calls).toEqual([[writer.name], [other.name]]);
+    writer.delete();
+    expect(hasCover(profile, id)).toBe(false);
+    writer.create();
+    expect(hasCover(profile, id)).toBe(false);
+    native.mockReturnValueOnce(1);
+    expect(hasCover(profile, id)).toBe(false);
+    writer.writeSync(new Uint8Array([1]));
+    native.mockReturnValueOnce(false);
+    expect(hasCover(profile, id)).toBe(true);
+    native.mockImplementationOnce(() => { throw new Error('unavailable'); });
+    expect(hasCover(profile, id)).toBe(true);
+    expect(native).toHaveBeenCalledTimes(7);
+    mockHasOfflineCover = undefined;
+    const fallback = createCoverCheck();
+    expect(fallback(profile, id)).toBe(true);
+    writer.delete();
+    expect(fallback(profile, id)).toBe(false);
+  } finally {
+    mockHasOfflineCover = undefined;
+    writer.delete();
+  }
 });
 
 test('only a successful offline root lookup is reused within one runtime', () => {
