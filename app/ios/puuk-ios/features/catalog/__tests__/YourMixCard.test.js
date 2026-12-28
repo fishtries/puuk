@@ -1,14 +1,5 @@
 import React from 'react';
-import { authFetch } from '../../../shared/api/api';
-import { getArtists, getArtist } from '../../../shared/api/artists';
-jest.mock('../../../shared/api/api', () => ({
-  ...jest.requireActual('../../../shared/api/api'),
-  authFetch: jest.fn(),
-}));
-jest.mock('../../../shared/api/artists', () => ({
-  getArtists: jest.fn(),
-  getArtist: jest.fn(),
-}));
+import { personalArtist } from '../mixSources';
 import TestRenderer, { act } from 'react-test-renderer';
 import {
   ActionSheetIOS,
@@ -116,9 +107,10 @@ describe('YourMixCard', () => {
       .findAllByType(Text)
       .map((node) => node.props.children)
       .join(' ');
-  const other = (tree) => tree.root.findByProps({ testID: 'mood-other' });
+  const genreActive = (tree) =>
+    tree.root.findByProps({ testID: 'your-mix-return' }).props.accessible;
   const chooseGenre = (tree, name) => {
-    other(tree).props.onLongPress();
+    tree.root.findByProps({ testID: 'mood-wave' }).props.onLongPress();
     const [sheet, select] =
       ActionSheetIOS.showActionSheetWithOptions.mock.lastCall;
     const index = sheet.options.findIndex(
@@ -128,7 +120,7 @@ describe('YourMixCard', () => {
     select(index);
   };
   const toggleGenre = (tree, name) =>
-    other(tree).props.accessibilityState.selected
+    genreActive(tree)
       ? tree.root.findByProps({ testID: 'mood-wave' }).props.onPress()
       : chooseGenre(tree, name);
   beforeEach(() => {
@@ -237,13 +229,7 @@ describe('YourMixCard', () => {
         .spyOn(Dimensions, 'get')
         .mockReturnValue({ width, height: width * 2, scale: 3, fontScale: 1 });
       jest.spyOn(settings, 'getSettings').mockReturnValue({ language: 'ru' });
-      const sources = {
-        favorites: [{ id: 1 }],
-        recent: [{ id: 2 }],
-        vault: [{ id: 3 }],
-      };
       const start = jest.fn();
-      const play = jest.fn();
       const pan = jest.spyOn(require('react-native').PanResponder, 'create');
       let tree;
       await act(async () => {
@@ -252,8 +238,6 @@ describe('YourMixCard', () => {
             bottomInset={150}
             onPress={start}
             onPlayGenre={jest.fn()}
-            sources={sources}
-            onPlayTrackList={play}
           />,
         );
       });
@@ -276,73 +260,50 @@ describe('YourMixCard', () => {
       ).toBeCloseTo(width * 0.065, 0);
       expect(caption(tree)).toBe('на основе твоих вкусов');
       tap('favorites');
-      expect(caption(tree)).toBe('только из избранного');
-      expect(play).not.toHaveBeenCalled();
+      expect(caption(tree)).toBe('любимые треки и похожие находки');
+      expect(start).not.toHaveBeenCalled();
       await act(async () => part('card').props.onPress());
-      expect(play).toHaveBeenCalledWith(sources.favorites, 0);
+      expect(start).toHaveBeenCalledWith({ vibe: 'favorites' });
       swipe(110);
       expect(caption(tree)).toBe('на основе твоих вкусов');
       swipe(110);
-      expect(caption(tree)).toBe('по недавним прослушиваниям');
+      expect(caption(tree)).toBe('в духе недавних прослушиваний');
       swipe(110);
-      expect(caption(tree)).toBe('давно не звучало');
+      expect(caption(tree)).toBe('в духе давних увлечений');
       swipe(-110);
       act(() => part('return').props.onPress());
       expect(caption(tree)).toBe('на основе твоих вкусов');
-      expect(start).not.toHaveBeenCalled();
+      expect(start).toHaveBeenCalledTimes(1);
       tap('favorites');
       tap('wave');
       await act(async () => part('card').props.onPress());
-      expect(start).toHaveBeenCalledTimes(1);
+      expect(start).toHaveBeenCalledTimes(2);
+      expect(start).toHaveBeenLastCalledWith({ vibe: 'wave' });
       act(() => tree.unmount());
     },
   );
 
-  test('seven fixed positions route a verified discovery and a Vacations seed without falling back to a genre', async () => {
+  test('all seven positions start their own session with the credited artist shown before playback', async () => {
     jest.spyOn(settings, 'getSettings').mockReturnValue({ language: 'ru' });
-    const tracks = [
-      { id: 1 },
-      { id: 2 },
-      { id: 3 },
-      { id: 4 },
-      { id: 5 },
-      { id: 6 },
-      { id: 7 },
-      { id: 7 },
-    ];
-    const sources = {
-      history: [tracks[0]],
-      favorites: [tracks[1]],
-      vault: [tracks[2]],
-      recent: [],
-      current: tracks[3],
-      ratings: { dislikes: new Set(['5']) },
-      sections: [{ tracks }],
-    };
-    const play = jest.fn(),
-      seed = jest.fn(),
-      wave = jest.fn(),
-      genre = jest.fn();
+    const start = jest.fn().mockResolvedValue(true);
+    const genre = jest.fn();
     let tree;
     await act(async () => {
       tree = TestRenderer.create(
         <YourMixCard
-          onPlayTrack={seed}
-          onPlayTrackList={play}
-          onPress={wave}
+          onPress={start}
           onPlayGenre={genre}
-          sources={sources}
+          artistId="p"
+          artistName="Beach House"
         />,
       );
     });
     const part = (id) => tree.root.findByProps({ testID: id });
-    const tap = (id) => act(() => part('mood-' + id).props.onPress());
-    const start = () => act(async () => part('your-mix-card').props.onPress());
     const ids = [
       'wave',
       'favorites',
       'discoveries',
-      'vacations',
+      'artist',
       'other',
       'vault',
       'recent',
@@ -353,67 +314,75 @@ describe('YourMixCard', () => {
       'Моя волна',
       'Любимое',
       'Открытия',
-      'Vacations',
+      'Beach House',
       'Другое',
       'Архив',
       'Недавнее',
     ]);
-    tap('recent');
-    expect(caption(tree)).toBe('история пока пуста');
-    expect(part('your-mix-card').props.disabled).toBe(true);
-    await start();
-    tap('discoveries');
-    authFetch.mockResolvedValueOnce({
-      ok: true,
-      json: async () => [{ id: '6' }],
-    });
-    await start();
-    expect(play).toHaveBeenCalledWith([{ id: 7 }], 0);
-    authFetch.mockResolvedValueOnce({
-      ok: true,
-      json: async () => Array(2001).fill({ id: 6 }),
-    });
-    await start();
-    expect(caption(tree)).toBe('не удалось проверить всю историю');
-    expect(play).toHaveBeenCalledTimes(1);
-    tap('vacations');
-    getArtists.mockResolvedValueOnce([{ id: 'x', name: 'Summer Vacations' }]);
-    await start();
-    expect(seed).not.toHaveBeenCalled();
-    expect(caption(tree)).toBe('нет доступных треков Vacations');
-    getArtists.mockResolvedValueOnce([{ id: 'v', name: 'VACATIONS' }]);
-    getArtist.mockResolvedValueOnce({
-      artist: { name: 'Vacations' },
-      popular_tracks: [{ id: 5 }, { id: 8 }],
-    });
-    await start();
-    expect(seed).toHaveBeenCalledWith({ id: 8 }, { source: 'search' });
-    tap('other');
-    await start();
-    expect(ActionSheetIOS.showActionSheetWithOptions).toHaveBeenCalled();
+    for (const [index, vibe] of ids.entries()) {
+      act(() => part('mood-' + vibe).props.onPress());
+      expect(start).toHaveBeenCalledTimes(index);
+      await act(async () => {
+        await part('your-mix-card').props.onPress();
+      });
+      expect(start).toHaveBeenLastCalledWith(
+        vibe === 'artist' ? { vibe, artistId: 'p' } : { vibe },
+      );
+    }
+    expect(ActionSheetIOS.showActionSheetWithOptions).not.toHaveBeenCalled();
     expect(genre).not.toHaveBeenCalled();
-    expect(wave).not.toHaveBeenCalled();
     act(() => tree.unmount());
   });
 
-  test('switching vibes cancels a pending discovery before playback', async () => {
-    const play = jest.fn();
-    const sources = {
-      history: [],
-      favorites: [],
-      vault: [],
-      sections: [{ tracks: [{ id: 1 }] }],
-    };
-    let tree, resolve, pending;
-    authFetch.mockReturnValueOnce(
-      new Promise((done) => {
-        resolve = done;
-      }),
+  test('artist selection ignores dislikes, missing identities and repeated entries', () => {
+    const item = (id, artist) => ({
+      id,
+      artists: [{ id: artist, name: 'Group ' + artist }],
+    });
+    const like = item('1', 'A');
+    const repeated = item('2', 'B');
+    expect(personalArtist([like], [repeated, repeated, repeated])).toEqual({
+      id: 'A',
+      name: 'Group A',
+    });
+    expect(personalArtist([like], [repeated], new Set(['1']))).toEqual({
+      id: 'B',
+      name: 'Group B',
+    });
+    expect(personalArtist([], [{ id: '3', artist: 'Uncredited' }])).toBeNull();
+  });
+
+  test('no profile keeps the artist slot and an old server cannot start the wrong music', async () => {
+    jest.spyOn(settings, 'getSettings').mockReturnValue({ language: 'ru' });
+    const start = jest.fn().mockResolvedValue({ error: 'unsupported' });
+    let tree;
+    await act(async () => {
+      tree = TestRenderer.create(<YourMixCard onPress={start} />);
+    });
+    const part = (id) => tree.root.findByProps({ testID: id });
+    act(() => part('mood-artist').props.onPress());
+    expect(part('your-mix-card').props.disabled).toBe(true);
+    expect(caption(tree)).toBe('добавь или послушай пару треков');
+    act(() => part('mood-other').props.onPress());
+    await act(async () => {
+      await part('your-mix-card').props.onPress();
+    });
+    expect(caption(tree)).toBe('нужно обновить сервер');
+    expect(start).toHaveBeenCalledTimes(1);
+    act(() => tree.unmount());
+  });
+
+  test('browsing while a request is pending cannot switch the start or leak an older error', async () => {
+    jest.spyOn(settings, 'getSettings').mockReturnValue({ language: 'ru' });
+    let resolve, tree, pending;
+    const start = jest.fn(
+      () =>
+        new Promise((done) => {
+          resolve = done;
+        }),
     );
     await act(async () => {
-      tree = TestRenderer.create(
-        <YourMixCard onPlayTrackList={play} sources={sources} />,
-      );
+      tree = TestRenderer.create(<YourMixCard onPress={start} />);
     });
     const press = (id) => tree.root.findByProps({ testID: id }).props.onPress();
     act(() => press('mood-discoveries'));
@@ -422,10 +391,11 @@ describe('YourMixCard', () => {
     });
     act(() => press('mood-vault'));
     await act(async () => {
-      resolve({ ok: true, json: async () => [] });
+      resolve({ error: 'exhausted' });
       await pending;
     });
-    expect(play).not.toHaveBeenCalled();
+    expect(start.mock.calls).toEqual([[{ vibe: 'discoveries' }]]);
+    expect(caption(tree)).toBe('в духе давних увлечений');
     act(() => tree.unmount());
   });
 
@@ -904,10 +874,9 @@ describe('YourMixCard', () => {
           <YourMixCard onPress={start} onPlayGenre={play} />,
         );
       });
-      const pill = () => other(tree);
       const hero = () => tree.root.findByProps({ testID: 'your-mix-card' });
       act(() => toggleGenre(tree, id));
-      expect(pill().props.accessibilityState.selected).toBe(true);
+      expect(genreActive(tree)).toBe(true);
       expect(
         tree.root
           .findAllByType(Text)
@@ -918,7 +887,7 @@ describe('YourMixCard', () => {
       expect(play).toHaveBeenCalledWith({ kind: 'family', id });
       expect(start).not.toHaveBeenCalled();
       act(() => toggleGenre(tree, id));
-      expect(pill().props.accessibilityState.selected).toBe(false);
+      expect(genreActive(tree)).toBe(false);
       await act(async () => hero().props.onPress());
       expect(start).toHaveBeenCalledTimes(1);
       act(() => tree.unmount());
@@ -944,13 +913,13 @@ describe('YourMixCard', () => {
     });
     act(() => chooseGenre(tree, 'rock'));
     act(() => tree.update(render([...defaults, rock])));
-    expect(other(tree).props.accessibilityState.selected).toBe(true);
+    expect(genreActive(tree)).toBe(true);
     await act(async () =>
       tree.root.findByProps({ testID: 'your-mix-card' }).props.onPress(),
     );
     expect(play).toHaveBeenCalledWith({ kind: 'family', id: 'rock' });
     act(() => tree.update(render([])));
-    expect(other(tree).props.accessibilityState.selected).toBe(false);
+    expect(genreActive(tree)).toBe(false);
     expect(
       tree.root
         .findAllByType(Text)

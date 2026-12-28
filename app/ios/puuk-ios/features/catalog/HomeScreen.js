@@ -10,6 +10,7 @@ import { SafeAreaInsetsContext } from 'react-native-safe-area-context';
 import { LinearGradient } from 'expo-linear-gradient';
 import { rankHomeMoods } from './homeMoods';
 import YourMixCard from './YourMixCard';
+import { personalArtist } from './mixSources';
 import useTrackMood from './useTrackMood';
 import RecentlyListenedSection from './RecentlyListenedSection';
 import CuratedForYouSection from './CuratedForYouSection';
@@ -49,9 +50,8 @@ const HeroWaveCard = React.memo(function HeroWaveCard({
   account,
   bottomInset,
   rankedMoods,
-  sources,
-  onPlayTrack,
-  onPlayTrackList,
+  artistId,
+  artistName,
   genreStyles,
   trackMoodId,
   trackStyle,
@@ -77,9 +77,8 @@ const HeroWaveCard = React.memo(function HeroWaveCard({
     <View onLayout={onLayout}>
       <YourMixCard
         key={account}
-        sources={sources}
-        onPlayTrack={onPlayTrack}
-        onPlayTrackList={onPlayTrackList}
+        artistId={artistId}
+        artistName={artistName}
         bottomInset={bottomInset}
         rankedMoods={rankedMoods}
         genreStyles={genreStyles}
@@ -207,16 +206,10 @@ const HomeScreen = React.memo(function HomeScreen({
     return () => sub.remove();
   }, []);
 
-  // Read playback context only on an explicit request. Track changes should
-  // not invalidate the artwork and gesture responders.
-  const mixContext = useRef(null);
-  mixContext.current = { history: history ?? [], current: currentTrack, ratings: moodRatings, sections: genreMixes };
-  const sources = useMemo(() => ({
-    context: () => mixContext.current,
-    favorites: favoriteTracks ?? [],
-    vault: vaultTracks ?? [],
-    recent: recentlyListenedTracks,
-  }), [favoriteTracks, vaultTracks, recentlyListenedTracks]);
+  const artist = useMemo(
+    () => personalArtist(favoriteTracks, history, moodRatings?.dislikes),
+    [favoriteTracks, history, moodRatings?.dislikes],
+  );
 
   const handleEllipsisTrack = onAddToPlaylist || onPressEllipsis;
 
@@ -243,9 +236,8 @@ const HomeScreen = React.memo(function HomeScreen({
         scrollEventThrottle={64}
       >
         <HeroWaveCard
-          sources={sources}
-          onPlayTrack={onPlayTrack}
-          onPlayTrackList={onPlayTrackList}
+          artistId={artist?.id}
+          artistName={artist?.name}
           visibilityRef={auroraVisibilityRef}
           account={account}
           bottomInset={bottomInset + miniPlayerHeight}

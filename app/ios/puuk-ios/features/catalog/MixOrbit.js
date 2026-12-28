@@ -118,7 +118,8 @@ function OrbitItem({
         accessibilityState={{ selected: active }}
         accessibilityLabel={item.name}
         onPress={() => onSelect(item.id)}
-        onLongPress={item.genre ? onChoose : undefined}
+        accessibilityHint={item.genreHint}
+        onLongPress={item.genreHint ? onChoose : undefined}
         hitSlop={{ top: 10, bottom: width * 0.08, left: 3, right: 3 }}
         style={styles.button}
       >

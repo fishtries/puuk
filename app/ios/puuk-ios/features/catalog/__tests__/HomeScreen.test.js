@@ -294,6 +294,22 @@ describe('HomeScreen', () => {
     expect(texts).toContain('infinity');
   });
 
+  test('shows the listener’s credited artist independently of the curated and vault shelves', () => {
+    const artist = { id: 'artist-7', name: 'Artist from the profile' };
+    const history = [{ id: 'heard', artists: [artist] }];
+    useRecentlyListened.mockReturnValue({ history, tracks: [], isLoading: false });
+    useHomeVault.mockReturnValue({ tracks: mockVaultTracks, isLoading: false });
+    const screen = dislikes => (
+      <HomeScreen currentUser={{ id: 1 }} genreMixes={mockGenreMixes} moodRatings={{ dislikes }} />
+    );
+    let renderer;
+    act(() => { renderer = TestRenderer.create(screen(new Set())); });
+    expect(YourMixCard.mock.lastCall[0]).toMatchObject({ artistId: artist.id, artistName: artist.name });
+    act(() => renderer.update(screen(new Set(['heard']))));
+    expect(YourMixCard.mock.lastCall[0].artistId).toBeUndefined();
+    act(() => renderer.unmount());
+  });
+
   test('passes onStartWave callback to YourMixCard', () => {
     const onStartWaveMock = jest.fn();
     let renderer;

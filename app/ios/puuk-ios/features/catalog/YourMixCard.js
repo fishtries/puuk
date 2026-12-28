@@ -41,7 +41,6 @@ import {
   PlaybackLoadingContext,
   TrackCardContext,
 } from '../../shared/components/TrackCard';
-import { discoveries, vacationsSeed } from './mixSources';
 import MixOrbit from './MixOrbit';
 import { genreLabel, defaultMoods, visibleMoods } from './homeMoods';
 import MixStyleMenu from './MixStyleMenu';
@@ -66,61 +65,13 @@ const CARD_FADE_COLORS = [
 const CARD_FADE_LOCATIONS = [0, 0.21, 0.45, 0.71, 0.815, 0.93, 1];
 
 const vibes = [
-  [null, 'Моя волна', 'My wave'],
-  [
-    'favorites',
-    'Любимое',
-    'Favorites',
-    'только из избранного',
-    'from your favorites',
-    'в избранном пока нет треков',
-    'no favorites yet',
-  ],
-  [
-    'discoveries',
-    'Открытия',
-    'Discoveries',
-    'новые для тебя треки',
-    'new tracks for you',
-    'нет новых треков в подборках',
-    'no new tracks in your mixes',
-  ],
-  [
-    'vacations',
-    'Vacations',
-    'Vacations',
-    'в духе Vacations',
-    'in the style of Vacations',
-    'нет доступных треков Vacations',
-    'no Vacations tracks available',
-  ],
-  [
-    'other',
-    'Другое',
-    'Other',
-    'для смены настроения',
-    'try a different mood',
-    'нет доступных жанров',
-    'no genres available',
-  ],
-  [
-    'vault',
-    'Архив',
-    'Vault',
-    'давно не звучало',
-    'not played in a while',
-    'в архиве пока нет треков',
-    'no tracks in the vault yet',
-  ],
-  [
-    'recent',
-    'Недавнее',
-    'Recent',
-    'по недавним прослушиваниям',
-    'recently played',
-    'история пока пуста',
-    'no recent plays yet',
-  ],
+  'wave',
+  'favorites',
+  'discoveries',
+  'artist',
+  'other',
+  'vault',
+  'recent',
 ];
 
 const NativeAurora =
@@ -190,9 +141,8 @@ const AuroraMotion = React.memo(function AuroraMotion({
 const YourMixCard = React.memo(function YourMixCard({
   onPress,
   onPlayGenre,
-  sources,
-  onPlayTrack,
-  onPlayTrackList,
+  artistId,
+  artistName,
   bottomInset = 0,
   playingGenre,
   rankedMoods,
@@ -218,38 +168,35 @@ const YourMixCard = React.memo(function YourMixCard({
     [rankedMoods, selectedId],
   );
   const mood = moods.find((item) => item.id === selectedId);
-  const ru = language === 'ru';
   const items = useMemo(
     () =>
-      vibes.map((v, art) => ({
+      vibes.map((id, art) => ({
         art,
-        id: v[0],
-        name: v[ru ? 1 : 2],
-        hint: v[ru ? 3 : 4],
-        empty: v[ru ? 5 : 6],
-        genre: v[0] === 'other',
+        id: id === 'wave' ? null : id,
+        name:
+          id === 'artist' && artistName ? artistName : translate('vibe.' + id),
+        hint: id === 'wave' ? undefined : translate('vibeHint.' + id),
+        genreHint:
+          id === 'wave' && onPlayGenre && moods.length
+            ? translate('vibeGenres')
+            : undefined,
       })),
-    [ru],
+    [artistName, translate, onPlayGenre, moods.length],
   );
-  const active = items.find((item) => item.id === selectedId);
-  const list = active?.id ? active : null;
-  const tracks = sources?.[selectedId];
+  const selectedVibe =
+    selectedId && items.find((item) => item.id === selectedId);
   const unavailable =
-    list &&
-    (list.genre
-      ? !onPlayGenre || !moods.length
-      : list.id === 'vacations'
-        ? !sources || !onPlayTrack
-        : !onPlayTrackList ||
-          !sources ||
-          (list.id !== 'discoveries' && !tracks?.length));
-  const request = useRef(null);
+    selectedVibe?.id === 'artist' && (!artistId || !artistName);
   const [failure, setFailure] = useState(null);
-  useEffect(() => {
-    setFailure(null);
-    return () => request.current?.abort();
-  }, [selectedId]);
-  const waveMood = mood ?? (!list && trackMoodId ? { id: trackMoodId } : null);
+  // Changing the preview must not cancel or retarget an explicit start.
+  const selectionKey = selectedVibe?.id === 'artist' ? artistId : selectedId;
+  const error =
+    failure && failure.key === selectionKey
+      ? translate('vibeError.' + failure.code)
+      : null;
+  useEffect(() => setFailure(null), [selectionKey]);
+  const waveMood =
+    mood ?? (!selectedVibe && trackMoodId ? { id: trackMoodId } : null);
   const options = useMemo(() => {
     if (!selectedId) return [];
     return (genreStyles ?? [])
@@ -267,9 +214,9 @@ const YourMixCard = React.memo(function YourMixCard({
   }, [genreStyles, selectedId, language]);
   const chosen = options.find((option) => option.id === selection?.styleId);
   useEffect(() => {
-    if (selection && !mood && !list) setSelection(null);
+    if (selection && !mood && !selectedVibe) setSelection(null);
     else if (selection?.styleId && !chosen) setSelection({ id: selectedId });
-  }, [selection, selectedId, mood, list, chosen]);
+  }, [selection, selectedId, mood, selectedVibe, chosen]);
 
   const title = translate('yourMix');
   const family = waveMood && translate('mood.' + waveMood.id);
@@ -284,13 +231,14 @@ const YourMixCard = React.memo(function YourMixCard({
       : null;
   const showMenu =
     Platform.OS === 'ios' && mood && onPlayGenre && options.length > 0;
-  const detail =
-    chosen?.label ||
-    detectedStyle ||
-    (showMenu ? translate('genreMixAllStyles') : null);
+  const detail = error
+    ? null
+    : chosen?.label ||
+      detectedStyle ||
+      (showMenu ? translate('genreMixAllStyles') : null);
   const label =
-    failure ||
-    (unavailable ? list.empty : list?.hint) ||
+    error ||
+    (unavailable ? translate('vibeMissingArtist') : selectedVibe?.hint) ||
     mixName ||
     family ||
     translate('mixTaste');
@@ -382,52 +330,26 @@ const YourMixCard = React.memo(function YourMixCard({
   const play = useCallback(
     async (option) => {
       if (starting.current || unavailable) return;
-      if (list?.genre) return chooseGenre();
-      if (!list && !(mood ? onPlayGenre : onPress)) return;
+      if (!(mood ? onPlayGenre : onPress)) return;
       Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
       starting.current = true;
       setStarting(true);
       try {
-        if (list?.id === 'discoveries' || list?.id === 'vacations') {
-          const controller = new AbortController();
-          request.current = controller;
-          const timeout = setTimeout(() => {
-            if (!controller.signal.aborted)
-              setFailure(ru ? 'нет ответа · повторить' : 'no response · retry');
-            controller.abort();
-          }, 12000);
+        if (!mood) {
           setFailure(null);
+          const vibe = selectedVibe?.id || 'wave';
           try {
-            const seed = list.id === 'vacations';
-            const result = await (seed ? vacationsSeed : discoveries)(
-              { ...sources, ...sources.context?.() },
-              controller.signal,
+            const result = await onPress(
+              vibe === 'artist' ? { vibe, artistId } : { vibe },
             );
-            if (controller.signal.aborted) return;
-            if (!seed && result === null)
-              return setFailure(
-                ru
-                  ? 'не удалось проверить всю историю'
-                  : 'could not verify full history',
-              );
-            if (seed ? !result : !result.length) return setFailure(list.empty);
-            return seed
-              ? onPlayTrack(result, { source: 'search' })
-              : onPlayTrackList(result, 0);
+            if (result?.error)
+              setFailure({ key: selectionKey, code: result.error });
+            return result;
           } catch {
-            if (!controller.signal.aborted)
-              setFailure(
-                ru
-                  ? 'не удалось загрузить · повторить'
-                  : 'could not load · retry',
-              );
-          } finally {
-            clearTimeout(timeout);
-            request.current = null;
+            setFailure({ key: selectionKey, code: 'unavailable' });
+            return false;
           }
         }
-        if (list) return await onPlayTrackList(tracks, 0);
-        if (!mood) return await onPress();
         if (!option) return await onPlayGenre({ kind: 'family', id: mood.id });
         const parent = rankedMoods?.find((item) => item.id === mood.id);
         return await onPlayGenre({
@@ -441,18 +363,14 @@ const YourMixCard = React.memo(function YourMixCard({
       }
     },
     [
-      list,
-      onPlayTrackList,
+      selectedVibe,
       mood,
       rankedMoods,
       onPlayGenre,
       onPress,
       unavailable,
-      chooseGenre,
-      sources,
-      ru,
-      onPlayTrack,
-      tracks,
+      artistId,
+      selectionKey,
     ],
   );
   const handlePress = useCallback(() => play(chosen), [play, chosen]);
@@ -545,12 +463,14 @@ const YourMixCard = React.memo(function YourMixCard({
             playing
               ? translate('pause')
               : translate('genreMixPlay', {
-                  name: list?.name || (mixName ? subtitle : title),
+                  name: selectedVibe?.name || (mixName ? subtitle : title),
                 })
           }
           accessibilityState={cardAccessibilityState}
           accessibilityValue={
-            list || (!mood && family) ? { text: subtitle } : undefined
+            error || selectedVibe || (!mood && family)
+              ? { text: subtitle }
+              : undefined
           }
           disabled={Boolean(isStarting || unavailable)}
           testID="your-mix-card"
@@ -679,15 +599,11 @@ const YourMixCard = React.memo(function YourMixCard({
       </View>
       <MixOrbit
         items={items}
-        selectedId={mood ? 'other' : (selectedId ?? null)}
+        selectedId={mood ? null : (selectedId ?? null)}
         width={width}
         reduceMotion={reduceMotion}
         paused={!mountAurora || pauseAurora}
-        onSelect={(id) =>
-          id === 'other' && (mood || list?.genre)
-            ? chooseGenre()
-            : handleSelectMood(id)
-        }
+        onSelect={handleSelectMood}
         onChoose={chooseGenre}
       />
     </Animated.View>
