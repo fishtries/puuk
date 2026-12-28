@@ -337,6 +337,122 @@ test('empty provider responses survive short iOS interruptions and retry only on
   }
 });
 
+test.each(['foreground', 'reconnect'])('%s after two empty lookups does not restart a library of misses', async event => {
+  jest.useFakeTimers();
+  const t = setup();
+  const rows = Array.from({ length: 852 }, (_, i) => ({
+    ...t.key, trackId: String(i).padStart(4, '0'),
+  }));
+  t.listUnknown.mockImplementation(async (_, cursor, limit) =>
+    rows.filter(row => row.trackId > cursor).slice(0, limit));
+  t.refresh.mockResolvedValue({ state: 'unknown', retryLater: true });
+  const stop = t.start();
+  try {
+    await jest.advanceTimersByTimeAsync(22 * 60_000);
+    expect(t.refresh).toHaveBeenCalledTimes(1704);
+    if (event === 'foreground') t.app('background');
+    else t.network(false);
+    await jest.advanceTimersByTimeAsync(10_000);
+    if (event === 'foreground') t.app('active');
+    else t.network(true);
+    await jest.advanceTimersByTimeAsync(12 * 60_000);
+    expect(t.refresh).toHaveBeenCalledTimes(1704);
+    const fresh = { ...t.key, trackId: 'fresh' };
+    t.index({ type: 'published', session: t.session, mediaKey: fresh });
+    await flush();
+    expect(t.refresh).toHaveBeenCalledTimes(1705);
+    expect(t.refresh.mock.calls.at(-1)[1]).toBe(fresh);
+  } finally {
+    stop();
+    jest.useRealTimers();
+  }
+});
+
+test('two empty lookups cool down from the last response, then recheck on demand without another timer', async () => {
+  jest.useFakeTimers();
+  const t = setup();
+  t.refresh.mockResolvedValue({ state: 'unknown', retryLater: true });
+  const resume = async () => {
+    t.app('inactive');
+    t.app('active');
+    await flush();
+  };
+  const stop = t.start();
+  try {
+    await jest.advanceTimersByTimeAsync(10 * 60_000);
+    await jest.advanceTimersByTimeAsync(60 * 60_000 - 1);
+    await resume();
+    expect(t.refresh).toHaveBeenCalledTimes(2);
+    await jest.advanceTimersByTimeAsync(1);
+    expect(t.refresh).toHaveBeenCalledTimes(2);
+    await resume();
+    expect(t.refresh).toHaveBeenCalledTimes(3);
+    await jest.advanceTimersByTimeAsync(12 * 60_000);
+    await resume();
+    expect(t.refresh).toHaveBeenCalledTimes(3);
+    t.refresh.mockResolvedValue({ state: 'ready' });
+    await jest.advanceTimersByTimeAsync(48 * 60_000);
+    await resume();
+    expect(t.refresh).toHaveBeenCalledTimes(4);
+    await jest.advanceTimersByTimeAsync(10 * 60_000);
+    expect(t.refresh).toHaveBeenCalledTimes(4);
+  } finally {
+    stop();
+    jest.useRealTimers();
+  }
+});
+
+test('a new version, a later publication or another session bypasses a repeated lookup delay', async () => {
+  jest.useFakeTimers();
+  const t = setup();
+  t.refresh.mockResolvedValue({ state: 'unknown', retryLater: true });
+  const keys = ['version', 'publish', 'session'].map(trackId => ({ ...t.key, trackId }));
+  const original = keys[0];
+  t.listUnknown.mockImplementation(async () => keys.slice());
+  const stop = t.start();
+  try {
+    await jest.advanceTimersByTimeAsync(22 * 60_000);
+    expect(t.refresh).toHaveBeenCalledTimes(6);
+    keys[0] = { ...original, contentVersion: 'b'.repeat(64) };
+    t.app('inactive');
+    t.app('active');
+    await flush();
+    expect(t.refresh.mock.calls.slice(6).map(call => call[1])).toEqual([keys[0]]);
+    t.index({ type: 'published', session: t.session, mediaKey: keys[1] });
+    await flush();
+    expect(t.refresh.mock.calls.at(-1)[1]).toBe(keys[1]);
+    t.index({ type: 'closed' });
+    t.index({ type: 'opened' });
+    await flush();
+    expect(t.refresh.mock.calls.slice(8).map(call => call[1])).toEqual(keys);
+  } finally {
+    stop();
+    jest.useRealTimers();
+  }
+});
+
+test('a timeout after a long lookup delay still gets a one-minute retry', async () => {
+  jest.useFakeTimers();
+  const t = setup();
+  t.refresh.mockResolvedValueOnce({ state: 'unknown', retryLater: true })
+    .mockResolvedValueOnce({ state: 'unknown', retryLater: true })
+    .mockRejectedValueOnce(new Error('timeout'));
+  const stop = t.start();
+  try {
+    await jest.advanceTimersByTimeAsync(70 * 60_000);
+    t.app('background');
+    t.app('active');
+    await jest.advanceTimersByTimeAsync(59_999);
+    expect(t.refresh).toHaveBeenCalledTimes(3);
+    await jest.advanceTimersByTimeAsync(1);
+    expect(t.refresh).toHaveBeenCalledTimes(4);
+    expect(t.local()).toBe('ready');
+  } finally {
+    stop();
+    jest.useRealTimers();
+  }
+});
+
 test('new versions, republication and activation can immediately repair a previous miss', async () => {
   jest.useFakeTimers();
   const t = setup();

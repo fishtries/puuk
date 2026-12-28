@@ -7,6 +7,7 @@ import { getOfflineSession, isOfflineSessionCurrent, ownerKey, subscribeOfflineI
 const batchSize = 50;
 const retryDelay = 60_000;
 const lookupDelay = 10 * 60_000;
+const repeatedLookupDelay = 60 * 60_000;
 const maxDeferred = 16_384;
 
 // Each asset type has its own single request slot. A slow lyrics lookup must
@@ -161,10 +162,14 @@ export function createMediaSync({ getSession, isCurrent, listUnknown, refresh, s
           if (delay) {
             const checkedAt = Date.now();
             if (deferred.size < maxDeferred) {
-              // A newly free slot can belong to a tail entry that is
-              // already on its second attempt.
-              const pending = !previous?.pending && (!fromScan || retryScan !== 'overflow');
-              deferred.set(id, { checkedAt, delay, pending, connection });
+              // Two completed misses should not restart the whole library
+              // on every foreground or reconnect. A later scan can try again
+              // without scheduling another timer. Publications bypass this map.
+              const repeated = delay === lookupDelay &&
+                (previous?.delay === lookupDelay || previous?.delay === repeatedLookupDelay);
+              // A free slot can also belong to a tail entry on its second attempt.
+              const pending = !repeated && !previous?.pending && (!fromScan || retryScan !== 'overflow');
+              deferred.set(id, { checkedAt, delay: repeated ? repeatedLookupDelay : delay, pending, connection });
               if (pending) noteRetry(checkedAt, delay);
             } else if (!retryScan || !fromScan) {
               // The untracked tail can share one final scan once all of it is due.
