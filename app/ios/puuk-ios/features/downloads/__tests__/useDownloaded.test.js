@@ -638,6 +638,126 @@ describe('playback notifications', () => {
       expect(latest().collections[1].progress.ready).toBe(1);
     });
 
+    const retained = {
+      type: 'collection', kind: 'favorites', collectionId: 'favorites', snapshotChanged: false,
+    };
+
+    test('a full refresh queued before the storage scan counts the latest files once', async () => {
+      await open(true);
+      let finish;
+      collectionProgress.mockImplementationOnce((_, ids) => new Promise(resolve => {
+        finish = () => resolve({ tracks: ids.map(trackId => ({ trackId, state: 'ready' })) });
+      }));
+      await emit(saved);
+      await emit(ratings);
+      await emit(drained);
+      await advance();
+      const first = collectionProgress.mock.lastCall[2];
+      ready.delete('b');
+      excluded.add('0');
+      readStorageBudget.mockResolvedValue({ usedBytes: 20 });
+      await emit(retained);
+      await act(async () => finish());
+      expect(first.close).toHaveBeenCalledTimes(1);
+      expect(listSavedCollections).toHaveBeenCalledTimes(2);
+      expect(getRatingOverlay).toHaveBeenCalledTimes(2);
+      expect(excludedDownloads).toHaveBeenCalledTimes(2);
+      expect(collectionProgress).toHaveBeenCalledTimes(2);
+      expect(collectionProgress.mock.lastCall[1]).toEqual(['b']);
+      expect(readStorageBudget).toHaveBeenCalledTimes(1);
+      expect(readOfflineWaveStatus).toHaveBeenCalledTimes(1);
+      expect(render).toHaveBeenCalledTimes(1);
+      expect(latest().collections.map(c => c.progress.total)).toEqual([0, 2]);
+      expect(latest().collections[1].progress.ready).toBe(0);
+      expect(latest().usedBytes).toBe(20);
+    });
+
+    test('the next full read publishes the latest order, titles and covers', async () => {
+      await open(true);
+      collectionProgress.mockImplementationOnce(async (_, ids) => {
+        readCollection.mockImplementation(async (_, key) => ({
+          tracks: key.kind === 'favorites' ? [{ id: 0 }] : [
+            { id: 'b', title: 'Edited', coverArt: 'file:///new.jpg' }, { id: '0' }, { id: 'b' },
+          ],
+        }));
+        notify(retained);
+        return { tracks: ids.map(trackId => ({ trackId, state: 'ready' })) };
+      });
+      await emit(saved);
+      await advance();
+      const { tracks } = latest().collections[1];
+      expect(tracks.map(track => track.id)).toEqual(['b', '0', 'b']);
+      expect(tracks[0]).toMatchObject({ title: 'Edited', coverArt: 'file:///new.jpg' });
+      expect(render).toHaveBeenCalledTimes(1);
+    });
+
+    test('a superseding refresh cannot publish after switching accounts', async () => {
+      await open(true);
+      const old = mockSession;
+      let resume;
+      collectionProgress.mockImplementationOnce(async (_, ids) => {
+        listSavedCollections.mockImplementationOnce(() => new Promise(resolve => {
+          resume = () => resolve([]);
+        }));
+        notify(retained);
+        return { tracks: ids.map(trackId => ({ trackId, state: 'ready' })) };
+      });
+      await emit(saved);
+      await advance();
+      expect(readStorageBudget).not.toHaveBeenCalled();
+      mockSession = { activationId: 'new' };
+      await emit({ type: 'opened' });
+      await act(async () => resume());
+      expect(readStorageBudget.mock.calls.map(([session]) => session)).toEqual([mockSession]);
+      expect(latest().session).toBe(mockSession);
+      expect(render.mock.calls.some(([value]) => value?.session === old)).toBe(false);
+    });
+
+    test('a refresh during the storage scan must count files again', async () => {
+      await open(true);
+      let finish;
+      readStorageBudget.mockImplementationOnce(() => new Promise(resolve => {
+        finish = () => resolve({ usedBytes: 15 });
+      }));
+      await emit(saved);
+      await advance();
+      await emit(retained);
+      readStorageBudget.mockResolvedValue({ usedBytes: 25 });
+      await act(async () => finish());
+      expect(readStorageBudget).toHaveBeenCalledTimes(2);
+      expect(readOfflineWaveStatus).toHaveBeenCalledTimes(2);
+      expect(latest().usedBytes).toBe(25);
+    });
+
+    test('successive full refreshes cannot indefinitely postpone storage or rendering', async () => {
+      await open(true);
+      const queue = async (_, ids) => {
+        notify(retained);
+        return { tracks: ids.map(trackId => ({ trackId, state: 'ready' })) };
+      };
+      collectionProgress.mockImplementationOnce(queue).mockImplementationOnce(queue);
+      await emit(saved);
+      await advance();
+      expect(collectionProgress).toHaveBeenCalledTimes(3);
+      expect(readStorageBudget).toHaveBeenCalledTimes(2);
+      expect(readOfflineWaveStatus).toHaveBeenCalledTimes(2);
+      expect(latest().collections[1].progress.ready).toBe(3);
+    });
+
+    test('a partial event cannot substitute for the storage scan after a save', async () => {
+      await open(true);
+      collectionProgress.mockImplementationOnce(async (_, ids) => {
+        notify({ type: 'transfer-progress' });
+        return { tracks: ids.map(trackId => ({ trackId, state: 'ready' })) };
+      });
+      readStorageBudget.mockResolvedValue({ usedBytes: 27, readProgressUsedBytes: () => 29 });
+      await emit(saved);
+      await advance();
+      expect(readStorageBudget).toHaveBeenCalledTimes(1);
+      expect(readOfflineWaveStatus).toHaveBeenCalledTimes(1);
+      expect(latest().usedBytes).toBe(29);
+    });
+
     test('closing the session or hiding the screen cancels the pending refresh', async () => {
       await open(true);
       const previous = mockSession;

@@ -246,6 +246,10 @@ export default function useDownloaded(enabled = true, { includeStorageStatus = t
             if (!current()) continue;
           }
           if (includeStorageStatus) {
+            // Reconciliation can queue another full read while the outbox
+            // refresh checks files. Count storage only for the newer result.
+            // Only the timer marks a pass, so the next one cannot defer again.
+            if (changes.fromFavoritesTimer && pending?.full) continue;
             const checkStorage = checkAll || changes.storage || changes.ids.size > 0;
             if (!checkStorage) usedBytes = budget?.readProgressUsedBytes?.();
             if (checkStorage || usedBytes == null) {
@@ -329,6 +333,7 @@ export default function useDownloaded(enabled = true, { includeStorageStatus = t
           event.ratingsPending === true) {
         favoritesTimer ??= setTimeout(() => {
           favoritesTimer = null;
+          changes.fromFavoritesTimer = true;
           void flush();
         }, 0);
         return;
