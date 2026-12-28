@@ -9,6 +9,7 @@ import {
   collectionProgress,
 } from '..';
 import {
+  batchBackgroundDownloads,
   enqueueBackgroundDownload,
   enqueueBackgroundDownloads,
   cancelBackgroundDownload,
@@ -29,7 +30,7 @@ jest.mock('../../session', () => ({
   notifyOfflineIndex: jest.fn(),
 }));
 jest.mock('../../downloads/runtime', () => ({
-  batchBackgroundDownloads: work => work(),
+  batchBackgroundDownloads: jest.fn(work => work()),
   enqueueBackgroundDownload: jest.fn(async () => ({ status: 'queued' })),
   enqueueBackgroundDownloads: jest.fn(),
   cancelBackgroundDownload: jest.fn(async () => true),
@@ -720,4 +721,13 @@ test('a filtered reason read preserves owner, kind, collection, unique IDs and S
   expect(await listReasonTracks({ ...session, activationId: 'expired' }, a, requested)).toEqual([]);
   mockCurrent = false;
   expect(await listReasonTracks(session, a, requested)).toEqual([]);
+});
+
+test('only a user download can wake a paused batch when a collection is restored', async () => {
+  await saveOfflineCollection(session, a, { tracks: [one] }, { includeExcluded: true });
+  expect(batchBackgroundDownloads.mock.lastCall[1]?.requestedBy).toBe(session);
+  await saveOfflineCollection(session, a, { tracks: [one] });
+  expect(batchBackgroundDownloads.mock.lastCall[1]?.requestedBy).toBeUndefined();
+  await reconcileRetention(session);
+  expect(batchBackgroundDownloads.mock.lastCall[1]?.requestedBy).toBeUndefined();
 });

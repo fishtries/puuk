@@ -8,12 +8,12 @@ import {
 } from './session';
 import { withStorageAdmission } from './budget';
 import { startMediaSync } from './mediaSync';
-import { offlineCoverFile, prepareOfflineCovers } from './artworkFiles';
+import { availableCoverUri, offlineCoverFile, prepareOfflineCovers } from './artworkFiles';
 
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const MAX_COVER_BYTES = 512 * 1024;
 
-function resolveFile(uri) {
+export function getOfflineCoverUri(uri) {
   const session = getOfflineSession();
   if (!session || typeof uri !== 'string') return null;
   try {
@@ -24,26 +24,16 @@ function resolveFile(uri) {
       url.pathname === `/api/cover/${trackId}` &&
       uuid.test(trackId)
     )
-      return offlineCoverFile(session.owner, trackId);
+      return availableCoverUri(session.owner, trackId);
   } catch {
     /* An invalid source cannot identify local artwork. */
   }
   return null;
 }
 
-export function getOfflineCoverUri(uri) {
-  try {
-    const file = resolveFile(uri);
-    return file?.exists && file.size > 0 ? file.uri : null;
-  } catch {
-    return null;
-  }
-}
-
 async function saveArtwork(session, { trackId, contentVersion }, { signal }) {
   if (!uuid.test(trackId)) return;
-  const file = offlineCoverFile(session.owner, trackId);
-  if (file.exists && file.size > 0) return;
+  if (availableCoverUri(session.owner, trackId)) return;
   const bytes = await boundedMediaOperation(
     async requestSignal => {
       const response = await authFetch(`/api/cover/${trackId}?size=512`, {
@@ -68,6 +58,7 @@ async function saveArtwork(session, { trackId, contentVersion }, { signal }) {
   );
   if (!bytes) return { state: 'unknown' };
   if (signal.aborted || !(await readMediaKey(session, trackId, contentVersion))) return;
+  const file = offlineCoverFile(session.owner, trackId);
   await withStorageAdmission(
     session,
     bytes.byteLength,

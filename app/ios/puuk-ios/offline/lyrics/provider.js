@@ -4,8 +4,12 @@ import {
 import { validateAndParseWordLyrics } from '../../components/fullplayer/lyrics/wordLyricsParser';
 
 const UNKNOWN = Object.freeze({ state: 'unknown' });
+// A successful lookup may still return an unresolved provider snapshot.
+// Preserve the public unknown result, even if a screen shares the request.
+const DEFERRED_LOOKUP = Object.freeze({ state: 'unknown', retryLater: true });
 const EMPTY = Object.freeze({ lines: [], plainText: '', isSynced: false, hasWords: false });
 const SHA256 = /^[a-f0-9]{64}$/;
+const isVersion = value => typeof value === 'string' && SHA256.test(value);
 const hasText = value => typeof value === 'string' && value.trim().length > 0;
 
 // Each owner/session-checked read produces its own result object. Only its
@@ -62,18 +66,23 @@ export function parseLyricsResult(result, trackId) {
   return parsePayload(result.payload, trackId, result.contentVersion);
 }
 
+function isEmptyLookup(payload) {
+  return hasText(payload?.lyricsStatus) && payload.wordLyrics == null &&
+    [payload.lyrics, payload.syncedLyrics, payload.plainLyrics]
+      .every(value => value == null || (typeof value === 'string' && !value.trim()));
+}
+
 function classifyPayload(payload, parsed) {
   if (parsed !== EMPTY) return 'ready';
   // Both "empty" and "failed" can follow a failed provider lookup on legacy brain.
-  if (payload?.lyricsStatus === 'absent' && !payload.wordLyrics &&
-      ![payload.lyrics, payload.syncedLyrics, payload.plainLyrics].some(hasText)) return 'absent';
+  if (payload?.lyricsStatus === 'absent' && isEmptyLookup(payload)) return 'absent';
   return 'unknown';
 }
 
 function matchesKey(session, key, trackId, version) {
   return Boolean(session?.owner && key?.owner && key.owner.origin === session.owner.origin &&
     key.owner.userId === session.owner.userId && String(key.trackId) === String(trackId) &&
-    SHA256.test(key.contentVersion) && (!version || version === key.contentVersion));
+    isVersion(key.contentVersion) && (!version || version === key.contentVersion));
 }
 
 function requestKey(session, trackId, version, authGeneration, persisted) {
@@ -127,14 +136,14 @@ export function createLyricsProvider({
     return isOfflineSessionCurrent(session) && matchesKey(session, key, trackId, version) ? key : null;
   }
 
-  function refreshLyrics(session, mediaKey, { signal } = {}) {
+  function refreshLyrics(session, mediaKey, { signal, automatic = false } = {}) {
     const { trackId, contentVersion } = mediaKey ?? {};
     if (!isOnline() || !matchesKey(session, mediaKey, trackId) || !isOfflineSessionCurrent(session)) {
       return Promise.resolve(UNKNOWN);
     }
     const generation = getAuthGeneration();
     const key = requestKey(session, String(trackId), contentVersion, generation, true);
-    return shareRequest(key, signal, async requestSignal => {
+    const request = shareRequest(key, signal, async requestSignal => {
       const current = () => !requestSignal.aborted && getAuthGeneration() === generation &&
         isOfflineSessionCurrent(session);
       if (!current() || !await getMediaKey(session, trackId, contentVersion) || !current()) return UNKNOWN;
@@ -143,11 +152,23 @@ export function createLyricsProvider({
       if (!current()) return UNKNOWN;
       const parsed = parsePayload(payload, trackId, contentVersion);
       const state = classifyPayload(payload, parsed);
-      if (state === 'unknown') return UNKNOWN;
+      if (state === 'unknown') {
+        // A completed legacy search can have different status names. Only
+        // delay a well-formed empty response, never a rejected document.
+        const empty = isEmptyLookup(payload);
+        return empty ? DEFERRED_LOOKUP : UNKNOWN;
+      }
 
       // Contract v1 binds word timings directly to audio. Legacy responses
       // need confirmation from track metadata before they can be saved.
-      if (!parsed.hasWords && await fetchContentVersion(trackId, requestSignal) !== contentVersion) return UNKNOWN;
+      if (!parsed.hasWords) {
+        const version = await fetchContentVersion(trackId, requestSignal);
+        if (!current()) return UNKNOWN;
+        if (version !== contentVersion) {
+          // A new publication or version bypasses this delay immediately.
+          return isVersion(version) ? DEFERRED_LOOKUP : UNKNOWN;
+        }
+      }
       if (!current() || !await getMediaKey(session, trackId, contentVersion) || !current()) return UNKNOWN;
 
       const checkedAt = Date.now();
@@ -159,6 +180,7 @@ export function createLyricsProvider({
       await saveLyricsResult(session, mediaKey, result).catch(() => false);
       return current() ? selected : UNKNOWN;
     });
+    return automatic ? request : request.then(result => result === DEFERRED_LOOKUP ? UNKNOWN : result);
   }
 
   async function readSelectedLyrics(session, trackId, version, { signal } = {}) {

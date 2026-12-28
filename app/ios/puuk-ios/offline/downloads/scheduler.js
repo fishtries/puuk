@@ -8,7 +8,7 @@ const RETRY_DELAY = [5_000, 30_000, 120_000];
 const WAIT_FOR_SPACE = [30_000, 60_000, 120_000, 240_000, 480_000, 900_000];
 const WAIT_FOR_TRANSFER = [2_000, 4_000, 8_000, 16_000, 30_000];
 // Bound admission work per pass. Slow down consecutive batches waiting for
-// space or an existing transfer, while keeping a free slot usable.
+// space, an existing transfer or transient ticket failures.
 const NEXT_BATCH = [250, 1_000, 5_000, 15_000, 30_000];
 const VERIFY_DELAY = 30_000;
 const sameOwner = (a, b) => a?.origin === b?.origin && a?.userId === b?.userId;
@@ -19,7 +19,7 @@ const isDetached = job => !job.operationId && isIdle(job);
 const isWaitingToStart = job => !job.operationId && (job.state === 'queued' || job.state === 'network');
 function waitDeadline(job) {
   if (job.retryNow && job.wait?.state === 'retry') return -1;
-  if (job.state === 'space' || job.wait) return job.nextAttemptAt || 1;
+  if (job.state === 'space' || job.state === 'retry' || job.wait) return job.nextAttemptAt || 1;
   return 0;
 }
 
@@ -29,6 +29,11 @@ function validTicket(ticket, trackId, session) {
     Number.isSafeInteger(ticket.contentLength) && ticket.contentLength > 0 && ticket.contentLength <= MAX_BYTES &&
     ((ticket.delivery === 'direct' && ticket.downloadBinding === 'if-match') ||
       (ticket.delivery === 'cdn' && ticket.downloadBinding === 'immutable-path'));
+}
+
+function validReceipt({ receipt, contentLength, contentVersion, stagingPath }) {
+  return receipt && !receipt.failure && receipt.status === 200 && receipt.bytes === contentLength &&
+    receipt.sha256 === contentVersion && receipt.stagingPath === stagingPath;
 }
 
 function failureKind(failure, status) {
@@ -57,6 +62,7 @@ export function createDownloadScheduler({
   const monitored = new Set();
   let latestWaitingTime = 0;
   const attached = new Set();
+  let verifying = new Map();
   let trackSnapshot;
   let timer;
   let dirty = false;
@@ -137,6 +143,7 @@ export function createDownloadScheduler({
     monitored.clear();
     latestWaitingTime = 0;
     attached.clear();
+    verifying.clear();
   }
 
   function register(session, job) {
@@ -327,19 +334,27 @@ export function createDownloadScheduler({
   }
 
   // iOS uses the same notification for byte progress and completed transfers.
-  // Only a known set of attached, unchanged tasks can bypass journal recovery.
+  // Only a known set of unchanged tasks can bypass journal recovery.
   function knownTransfers(session, transfers, allowReceipt = false) {
-    if (trackSnapshot?.session !== session || !transfers.length || transfers.length !== attached.size)
-      return false;
+    if (trackSnapshot?.session !== session || !transfers.length) return false;
     const expected = networkAllows(getNetworkPolicy()) ? 'transferring' : 'network';
     const remaining = new Set(attached);
+    // A transfer that completed before JS restarted was never attached here.
+    for (const id of verifying.keys()) remaining.add(id);
+    if (transfers.length !== remaining.size) return false;
     return transfers.every(transfer => {
       const job = jobs.get(transfer.jobId);
+      if (!job || !belongsTo(transfer, session) || !compatible(transfer) ||
+          !remaining.delete(transfer.operationId) || job.operationId !== transfer.operationId ||
+          job.trackId !== transfer.trackId) return false;
+      // iOS also returns completed transfers while their ticket is in
+      // backoff. Bytes advancing on a sibling task do not change that receipt.
+      const prior = verifying.get(transfer.operationId);
+      if (prior) return job.state === 'verifying' && job.verifyAfter > now() &&
+        prior.contentLength === transfer.contentLength && prior.contentVersion === transfer.contentVersion &&
+        prior.stagingPath === transfer.stagingPath && validReceipt(transfer);
       const progress = !transfer.receipt && Number.isFinite(transfer.bytesReceived) && transfer.bytesReceived >= 0;
-      return (progress || (allowReceipt && transfer.receipt)) &&
-        belongsTo(transfer, session) && compatible(transfer) &&
-        remaining.delete(transfer.operationId) && job?.operationId === transfer.operationId &&
-        job.trackId === transfer.trackId && job.state === expected;
+      return job.state === expected && (progress || (allowReceipt && transfer.receipt));
     });
   }
 
@@ -404,6 +419,7 @@ export function createDownloadScheduler({
     if (!current(session)) return;
     onTransferSnapshot(transfers);
     const tasks = [];
+    const pendingVerification = new Map();
     const clean = [];
     const removedOperations = new Set();
     let occupied = 0;
@@ -446,8 +462,7 @@ export function createDownloadScheduler({
         if (job.state !== state) await update(session, job, state);
         continue;
       }
-      if (receipt.failure || receipt.status !== 200 || receipt.bytes !== transfer.contentLength ||
-          receipt.sha256 !== transfer.contentVersion || receipt.stagingPath !== transfer.stagingPath) {
+      if (!validReceipt(transfer)) {
         const kind = receipt.failure == null && receipt.status === 200
           ? 'terminal' : failureKind(receipt.failure, receipt.status);
         if (job.handledOperation !== operationId) {
@@ -496,6 +511,7 @@ export function createDownloadScheduler({
       }
       tasks.push(identity);
       occupied += 1;
+      pendingVerification.set(operationId, transfer);
       await update(session, job, 'verifying');
     }
 
@@ -510,6 +526,7 @@ export function createDownloadScheduler({
     if (!current(session)) return;
     await index.reconcileTransfers(session, { receipts: [], tasks, backgroundOnly: true });
     if (!current(session)) return;
+    verifying = pendingVerification;
     const liveOperations = new Set(tasks.map(task => task.operationId));
     for (const operationId of attached) if (!liveOperations.has(operationId)) attached.delete(operationId);
     const busy = new Set(tasks.map(task => task.jobId));
@@ -588,7 +605,9 @@ export function createDownloadScheduler({
         job = register(session, latest);
       }
       if (await start(session, job) === 'started') occupied += 1;
-      if (job.state !== 'space' && job.wait?.state !== 'retry') allBlocked = false;
+      // A reachable Wi-Fi network can still return a fast 429 or 503 for
+      // every ticket. Back off the batch as well as each affected track.
+      if (job.state !== 'space' && job.state !== 'retry') allBlocked = false;
     }
     pressureStep = 0;
   }
@@ -710,10 +729,14 @@ export function createDownloadScheduler({
   const subscription = transport.addListener?.(() => { void wake({ native: true }); });
   return {
     // Reconcile once after a collection edit. Native and network events can still wake the scheduler.
-    async batchMutations(work) {
+    async batchMutations(work, { requestedBy } = {}) {
       mutationBatches += 1;
       try {
-        return await work();
+        const result = await work();
+        // A user can re-add a cancelled collection without inserting any
+        // new job IDs. Only lift the batch pause, never a track's retry time.
+        if (dirty && requestedBy && sameSession(requestedBy)) nextBatchAt = 0;
+        return result;
       } catch (error) {
         reloadQueue = true;
         throw error;

@@ -36,8 +36,10 @@ export function subscribeBackgroundDownloadStatus(listener) {
   return () => listeners.delete(listener);
 }
 
-export function batchBackgroundDownloads(work) {
-  return runtime?.restored ? runtime.scheduler.batchMutations(work) : work();
+export function batchBackgroundDownloads(work, options) {
+  return runtime?.restored
+    ? runtime.scheduler.batchMutations(work, options)
+    : work();
 }
 
 export async function enqueueBackgroundDownload(session, track, reason) {

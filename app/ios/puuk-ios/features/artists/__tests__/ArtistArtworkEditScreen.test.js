@@ -22,6 +22,7 @@ jest.mock('react-native-reanimated', () => ({
   __esModule: true,
   default: { createAnimatedComponent: component => component },
   useReducedMotion: () => false,
+  useAnimatedReaction: jest.fn(),
 }));
 jest.mock('../../../shared/api/artistCredits', () => ({ renameArtist: jest.fn() }));
 jest.mock('@react-navigation/native-stack', () => ({

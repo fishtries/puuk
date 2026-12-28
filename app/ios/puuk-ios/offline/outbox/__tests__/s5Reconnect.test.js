@@ -468,3 +468,95 @@ test('unchanged playback defers repair, while missing files, ratings, network sw
     stopCollections();
   }
 });
+
+test('a saved playlist 304 still repairs local state, preserving order, duplicates and audio hints', async () => {
+  await getRatingOverlay(ownerA);
+  const { startCollectionSync } = require('../../collections/runtime');
+  const collections = require('../../collections');
+  const { probeReadyVersions } = require('../../collections/versionProbe');
+  const index = require('../..');
+  index.getOfflineSession = () => mockActive;
+  index.isOfflineSessionCurrent = session => session === mockActive;
+  index.readCollection = async () => ({ tracks: [], updatedAt: 1 });
+  index.readCollectionHeader = async () => ({ title: 'Local', updatedAt: 3 });
+  index.subscribeOfflineIndex = require('../../session').subscribeOfflineIndex;
+  const app = jest.spyOn(require('react-native').AppState, 'addEventListener')
+    .mockClear().mockReturnValue({ remove() {} });
+  const key = { kind: 'playlist', collectionId: '1' };
+  const album = { kind: 'album', collectionId: '1' };
+  collections.listSavedCollections.mockResolvedValue([key, album]);
+  let tag = 'W/"' + '1'.repeat(64) + '"';
+  const original = { id: 't', title: 'Трек', content_version: 'a'.repeat(64), audio_unavailable: false };
+  let tracks = [{ ...original, playlist_entry_id: 3 }, { ...original, playlist_entry_id: 5 }];
+  const sent = [];
+  const albumTags = [];
+  let denied = false;
+  authFetch.mockImplementation(async (path, { headers }) => {
+    if (!path.endsWith('/playlists/1')) {
+      if (path.endsWith('/albums/1')) albumTags.push(headers?.['If-None-Match']);
+      return response(path.endsWith('/albums/1') ? { tracks: [] } : []);
+    }
+    const match = headers?.['If-None-Match'];
+    sent.push(match);
+    if (denied) return { ok: false, status: 403 };
+    const etag = { get: () => tag };
+    if (tag === match) return { status: 304, headers: etag, ok: false };
+    return {
+      ok: true, status: 200, headers: etag,
+      text: async () => JSON.stringify({ playlist: { name: 'Remote' }, tracks }),
+    };
+  });
+  const stopCollections = startCollectionSync();
+  const saved = () => collections.saveOfflineCollection.mock.calls.filter(([, item]) => item === key);
+  const resume = async () => {
+    app.mock.calls[0][1]('active');
+    await flush();
+  };
+  try {
+    await flush();
+    reconnect();
+    await flush();
+    expect(sent).toEqual([undefined]);
+    const first = saved()[0][2];
+    expect(first.tracks).toEqual(tracks);
+    first.tracks[0].title = 'Consumer edited a response';
+    await resume();
+    expect(sent).toEqual([undefined, tag]);
+    expect(saved()[1]).toEqual([ownerA, key, { title: 'Remote', tracks },
+      expect.objectContaining({ requireSaved: true, expectedUpdatedAt: 3, replaceSnapshot: true })]);
+    expect(probeReadyVersions).toHaveBeenCalledWith(
+      ownerA, tracks, expect.objectContaining({ session: ownerA }), { fresh: true },
+    );
+    tracks = tracks.slice().reverse().map(item => ({ ...item, audio_unavailable: true, content_version: null }));
+    tag = 'W/"' + '2'.repeat(64) + '"';
+    await resume();
+    expect(saved()[2][2].tracks).toEqual(tracks);
+    expect(probeReadyVersions).toHaveBeenCalledWith(
+      ownerA, tracks, expect.objectContaining({ session: ownerA }), { fresh: true },
+    );
+    denied = true;
+    await resume();
+    expect(sent.at(-1)).toBe(tag);
+    expect(saved()).toHaveLength(3);
+    denied = false;
+    await resume();
+    expect(sent.at(-1)).toBeUndefined();
+    expect(saved()).toHaveLength(4);
+    activate(ownerB);
+    await flush();
+    expect(sent.at(-1)).toBeUndefined();
+    expect(saved()[4][0]).toBe(ownerB);
+    expect(albumTags).toEqual(Array(6).fill(undefined));
+    const oversized = { ...original, title: 'a'.repeat(4 * 1024 * 1024) };
+    tracks = [oversized];
+    tag = 'W/"' + '3'.repeat(64) + '"';
+    await resume();
+    await resume();
+    expect(sent.at(-1)).toBeUndefined();
+    expect(saved().at(-1)[2].tracks[0].title).toHaveLength(4 * 1024 * 1024);
+  } finally {
+    stopCollections();
+    collections.listSavedCollections.mockResolvedValue([]);
+    app.mockRestore();
+  }
+});

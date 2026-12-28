@@ -4,6 +4,7 @@ import {
   StyleSheet, Text, TouchableOpacity, useWindowDimensions, View,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { runOnJS, useAnimatedReaction } from 'react-native-reanimated';
 import { Ionicons } from '@expo/vector-icons';
 import { requireOptionalNativeModule } from 'expo';
 import { CollectionPlayButton } from '../../shared/components/CollectionActions';
@@ -60,7 +61,23 @@ function label(item) {
   return preferred || item?.name_en || item?.name_ru || '';
 }
 
+const GenreCoveredContext = React.createContext(false);
+
+// The player slides the entire navigator offscreen without changing route focus.
+// Only publish the crossing, so the gesture never renders the stack per frame.
+export function GenreMotionProvider({ expandProgress, children }) {
+  const [covered, setCovered] = useState(false);
+  useAnimatedReaction(
+    () => (expandProgress?.value ?? 0) >= 0.999,
+    (next, previous) => {
+      if (next !== Boolean(previous)) runOnJS(setCovered)(next);
+    },
+  );
+  return <GenreCoveredContext.Provider value={covered}>{children}</GenreCoveredContext.Provider>;
+}
+
 function useGenreMotion(navigation, initiallyFocused) {
+  const covered = React.useContext(GenreCoveredContext);
   const [focused, setFocused] = useState(initiallyFocused);
   const [foreground, setForeground] = useState(AppState.currentState === 'active');
   const [reduceMotion, setReduceMotion] = useState(true);
@@ -79,7 +96,7 @@ function useGenreMotion(navigation, initiallyFocused) {
     const blur = navigation?.addListener?.('blur', () => setFocused(false));
     return () => { focus?.(); blur?.(); };
   }, [navigation, initiallyFocused]);
-  return focused && foreground && !reduceMotion;
+  return !covered && focused && foreground && !reduceMotion;
 }
 
 export function GenreWaveCapsule({ item, isActive, index = 0, capsuleRef, hidden }) {

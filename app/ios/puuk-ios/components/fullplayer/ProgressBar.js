@@ -1,37 +1,53 @@
 import React, { useState, useCallback, useMemo, useEffect, useLayoutEffect, useRef } from 'react';
-import { View, Text } from 'react-native';
+import {
+  Animated as NativeAnimated, Easing as NativeEasing, Text, useAnimatedValue, View,
+} from 'react-native';
 import { useTranslation } from '../../shared/localization/useLanguage';
 import Animated, {
   cancelAnimation, Easing, runOnJS, useAnimatedStyle, useReducedMotion,
   useSharedValue, withRepeat, withTiming,
 } from 'react-native-reanimated';
-import { usePlaybackPosition, usePlaybackSecond } from '../../hooks/playbackStatus';
+import { getPlaybackSnapshot, subscribePlaybackSnapshot, usePlaybackSecond } from '../../hooks/playbackStatus';
 import useAppActive from '../../hooks/useAppActive';
 import { Gesture, GestureDetector } from 'react-native-gesture-handler';
 
 export const PlaybackProgressClock = React.memo(function PlaybackProgressClock({
   player, currentTime = 0, duration = 0, isPlayerVisible,
-  isSlidingShared, slideProgressShared,
+  isSlidingShared, playbackProgress,
 }) {
   const active = useAppActive();
+  const reduceMotion = useReducedMotion();
   const resuming = useRef(!active);
-  const position = usePlaybackPosition(player, isPlayerVisible);
-  const time = player ? position.currentTime : currentTime;
-  const total = player ? position.duration : duration;
   useLayoutEffect(() => {
-    if (!active) {
+    if (!active || !isPlayerVisible) {
       resuming.current = true;
-      cancelAnimation(slideProgressShared);
+      playbackProgress.stopAnimation();
+      return;
     }
-  }, [active, slideProgressShared]);
-  useLayoutEffect(() => {
-    if (!active || !isPlayerVisible || !(total > 0) || isSlidingShared.value) return;
-    const ratio = Math.max(0, Math.min(1, time / total));
-    slideProgressShared.value = resuming.current
-      ? ratio
-      : withTiming(ratio, { duration: 100, easing: Easing.linear });
-    resuming.current = false;
-  }, [active, time, total, isPlayerVisible, isSlidingShared, slideProgressShared]);
+
+    // The native driver updates the visible fill without asking Fabric for
+    // a new tree each frame. Only second labels need a React subscription.
+    let lastTime, lastDuration;
+    const update = (position) => {
+      const time = position.currentTime || 0;
+      const total = position.duration || 0;
+      if (time === lastTime && total === lastDuration) return;
+      lastTime = time;
+      lastDuration = total;
+      if (!(total > 0) || isSlidingShared.value) return;
+      const ratio = Math.max(0, Math.min(1, time / total));
+      if (resuming.current || reduceMotion) playbackProgress.setValue(ratio);
+      else {
+        NativeAnimated.timing(playbackProgress, {
+          toValue: ratio, duration: 100, easing: NativeEasing.linear,
+          useNativeDriver: true, isInteraction: false,
+        }).start();
+      }
+      resuming.current = false;
+    };
+    if (player) return subscribePlaybackSnapshot(player, update);
+    update({ currentTime, duration });
+  }, [active, isPlayerVisible, player, currentTime, duration, isSlidingShared, playbackProgress, reduceMotion]);
   return null;
 });
 
@@ -43,12 +59,12 @@ const ProgressBar = ({
   duration = 0,
   isSlidingShared,
   sliderWidthShared,
-  slideProgressShared,
+  playbackProgress,
   durationShared,
   isLoading = false,
+  setIsSliding,
   // Props kept for backwards compatibility with tests / callers:
   isSliding: _isSlidingProp,
-  setIsSliding: _setIsSlidingProp,
   setSlideValue: _setSlideValueProp,
   slideValue: _slideValueProp,
 }) => {
@@ -57,6 +73,14 @@ const ProgressBar = ({
   const active = useAppActive();
   const reduceMotion = useReducedMotion();
   const trackOpacity = useSharedValue(1);
+  const slideProgressShared = useSharedValue(0);
+  const preview = useSharedValue(false);
+  const fillWidth = useAnimatedValue(1, { useNativeDriver: true });
+  const fillStyle = useMemo(() => ({
+    width: '100%', height: '100%',
+    transform: [{ translateX: NativeAnimated.multiply(fillWidth,
+      playbackProgress.interpolate({ inputRange: [0, 1], outputRange: [-1, 0] })) }],
+  }), [fillWidth, playbackProgress]);
 
   useEffect(() => {
     if (!active || reduceMotion) {
@@ -74,25 +98,41 @@ const ProgressBar = ({
     return () => cancelAnimation(trackOpacity);
   }, [active, isLoading, reduceMotion, trackOpacity]);
 
+  // Hold the lyrics controls open for the entire pan, including a pause
+  // under the finger. No modal updates are needed for individual moves.
+  const handleSeekStart = useCallback((seconds) => {
+    setIsSliding?.(true);
+    setScrubSeconds(seconds);
+  }, [setIsSliding]);
+  useEffect(() => () => setIsSliding?.(false), [setIsSliding]);
+
   const handleSeekEnd = useCallback(
-    (targetTime) => {
+    (targetTime, ratio) => {
+      setIsSliding?.(false);
       setScrubSeconds(null);
-      if (targetTime !== null && targetTime !== undefined) {
-        seekTo?.(targetTime);
+      // Keep the drag preview up until the native fill is at the release
+      // point. An interrupted drag may have missed the final pause event.
+      if (targetTime != null) playbackProgress.setValue(ratio);
+      else if (player) {
+        const { currentTime: position, duration: total } = getPlaybackSnapshot(player);
+        if (total > 0) playbackProgress.setValue(Math.max(0, Math.min(1, (position || 0) / total)));
       }
+      if (!isSlidingShared.value) preview.value = false;
+      if (targetTime != null) seekTo?.(targetTime);
     },
-    [seekTo],
+    [seekTo, playbackProgress, isSlidingShared, preview, player, setIsSliding],
   );
 
   const scrubGesture = useMemo(() => Gesture.Pan()
     .onBegin((event) => {
       'worklet';
       isSlidingShared.value = true;
+      preview.value = true;
       const width = sliderWidthShared.value || 1;
       const ratio = Math.max(0, Math.min(1, event.x / width));
       slideProgressShared.value = ratio;
       const targetSec = Math.floor(ratio * durationShared.value);
-      runOnJS(setScrubSeconds)(targetSec);
+      runOnJS(handleSeekStart)(targetSec);
     })
     .onUpdate((event) => {
       'worklet';
@@ -103,11 +143,12 @@ const ProgressBar = ({
       const targetSec = Math.floor(ratio * durationShared.value);
       if (targetSec !== previousSec) runOnJS(setScrubSeconds)(targetSec);
     })
-    .onEnd(() => {
+    .onEnd((_event, success) => {
       'worklet';
+      if (success === false) return;
       isSlidingShared.value = false;
       const targetTime = slideProgressShared.value * durationShared.value;
-      runOnJS(handleSeekEnd)(targetTime);
+      runOnJS(handleSeekEnd)(targetTime, slideProgressShared.value);
     })
     .onFinalize(() => {
       'worklet';
@@ -116,27 +157,26 @@ const ProgressBar = ({
         runOnJS(handleSeekEnd)(null);
       }
     }), [isSlidingShared, sliderWidthShared, slideProgressShared, durationShared,
-      handleSeekEnd]);
+      handleSeekStart, handleSeekEnd, preview]);
 
-  // Hardware-accelerated GPU transforms — NO LAYOUT RECALCULATIONS
+  // Dragging remains entirely on the UI thread. Keep the native driver
+  // and Reanimated on separate views so their transforms never compete.
+  const playbackStyle = useAnimatedStyle(() => ({ opacity: preview.value ? 0 : 1 }));
   const progressFillStyle = useAnimatedStyle(() => {
+    if (!preview.value) return { opacity: 0 };
     const width = sliderWidthShared.value || 1;
     const progress = Math.max(0, Math.min(1, slideProgressShared.value));
     return {
-      transform: [{ translateX: (progress - 1) * width }],
+      opacity: 1, transform: [{ translateX: (progress - 1) * width }],
     };
   });
 
   const progressThumbStyle = useAnimatedStyle(() => {
+    // A new transform array would update the invisible thumb on every fill frame.
+    if (!isSlidingShared.value) return { opacity: 0 };
     const width = sliderWidthShared.value || 1;
     const progress = Math.max(0, Math.min(1, slideProgressShared.value));
-    return {
-      opacity: isSlidingShared.value ? 1 : 0,
-      transform: [
-        { translateX: progress * width },
-        { scale: isSlidingShared.value ? 1 : 0.001 },
-      ],
-    };
+    return { opacity: 1, transform: [{ translateX: progress * width }] };
   });
 
   const barHeightAnimatedStyle = useAnimatedStyle(() => {
@@ -164,7 +204,9 @@ const ProgressBar = ({
       <Animated.View
         style={styles.progressContainer}
         onLayout={(e) => {
-          sliderWidthShared.value = e.nativeEvent.layout.width;
+          const width = e.nativeEvent.layout.width;
+          sliderWidthShared.value = width;
+          fillWidth.setValue(width);
         }}
       >
         <View style={{ justifyContent: 'center' }}>
@@ -180,6 +222,9 @@ const ProgressBar = ({
               { overflow: 'hidden' },
             ]}
           >
+            <Animated.View style={[{ width: '100%', height: '100%' }, playbackStyle]}>
+              <NativeAnimated.View style={[styles.progressBarFill, fillStyle]} />
+            </Animated.View>
             <Animated.View
               style={[
                 styles.progressBarFill,

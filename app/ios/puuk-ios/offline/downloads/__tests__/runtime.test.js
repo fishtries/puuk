@@ -10,6 +10,7 @@ import {
   getIOSBackgroundDownloadTransport,
 } from '../index';
 import {
+  batchBackgroundDownloads,
   cancelBackgroundDownload,
   enqueueBackgroundDownload,
   enqueueBackgroundDownloads,
@@ -96,6 +97,7 @@ test('gates startup on auth restore and wires the singleton to session, network 
     sessionChanged: jest.fn().mockResolvedValue(),
     enqueue: jest.fn().mockResolvedValue({ jobId: 'job' }),
     enqueueMissing: jest.fn().mockResolvedValue(true),
+    batchMutations: jest.fn(work => work()),
     cancel: jest.fn().mockResolvedValue(true),
     stop: jest.fn(),
   };
@@ -146,6 +148,9 @@ test('gates startup on auth restore and wires the singleton to session, network 
     finishBackgroundDownloadRestore();
     expect(scheduler.sessionChanged).toHaveBeenCalledTimes(1);
     expect(options.index.getOfflineSession()).toBe(session);
+    const edit = jest.fn().mockResolvedValue('restored');
+    await expect(batchBackgroundDownloads(edit, { requestedBy: session })).resolves.toBe('restored');
+    expect(scheduler.batchMutations).toHaveBeenCalledWith(edit, { requestedBy: session });
     expect(options.getNetworkPolicy()).toEqual({
       connected: true,
       type: 'CELLULAR',

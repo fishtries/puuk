@@ -15,8 +15,7 @@ import {
   captureFavoritesSnapshotGuard,
   waitForOutboxDrain,
 } from '../outbox/runtime';
-import { authFetch } from '../../shared/api/api';
-import { fetchFavorites } from '../../shared/api/conditionalJson';
+import { fetchConditionalJson, fetchFavorites } from '../../shared/api/conditionalJson';
 import { subscribeBackgroundDownloadStatus } from '../downloads/runtime';
 import {
   saveOfflineCollection,
@@ -93,6 +92,33 @@ async function applyFavoritesOverlay(session, files, shared) {
 // feedback receipt with identical ratings need not repair the whole library.
 const REPAIR_INTERVAL = 30 * 60 * 1000;
 
+// Only exact wire text is safe to replay. The SQLite projection omits
+// content versions and availability, and a track array could be mutated.
+const MAX_BODIES = 16;
+const MAX_BODY_CHARS = 4 * 1024 * 1024;
+
+async function fetchSavedCollection(key, previous, cache, current) {
+  const resource = key.kind === 'album' ? 'albums' : 'playlists';
+  const path = `/api/${resource}/${encodeURIComponent(key.collectionId)}`;
+  const prior = previous.get(path);
+  previous.delete(path);
+  const { response, validator, notModified } = await fetchConditionalJson(
+    path,
+    { retry: 0, headers: { 'Cache-Control': 'no-cache', 'X-Puuk-Revalidate': '1' } },
+    prior?.validator,
+  );
+  if (!notModified && !response.ok) return;
+  if (!validator) return response.json();
+  const text = notModified ? prior.text : await response.text();
+  if (!current()) return;
+  const data = JSON.parse(text);
+  if (Array.isArray(data?.tracks) && cache.bodies.size < MAX_BODIES && text.length <= cache.remaining) {
+    cache.bodies.set(path, { validator, text });
+    cache.remaining -= text.length;
+  }
+  return data;
+}
+
 // Version probes are bounded to three requests and can outlive this refresh.
 // Keep one watcher until the final queued capture, or invalidate it on stop.
 function watchRefresh(session, open) {
@@ -126,6 +152,7 @@ export function startCollectionSync() {
     needsNetwork = false;
   let connected = getCurrentNetworkPolicy()?.isConnected !== false;
   let lastRepair = -Infinity;
+  let bodies = new Map();
   let files;
   const watchers = new Set();
   const refresh = async (networkRefresh = false) => {
@@ -174,6 +201,11 @@ export function startCollectionSync() {
               (key) => key.kind === 'album' || key.kind === 'playlist',
             ),
           ];
+          // Drop unsaved or failed collections on every pass. Even a 304
+          // must still repair local state and check the latest version hints.
+          const previous = bodies;
+          bodies = new Map();
+          const cache = { bodies, remaining: MAX_BODY_CHARS };
           for (const key of keys) {
             if (stopped || !connected || !isOfflineSessionCurrent(session)) break;
             try {
@@ -186,13 +218,9 @@ export function startCollectionSync() {
               if (key === FAVORITES_COLLECTION) {
                 data = await fetchFavorites(session.owner, { retry: 0 });
               } else {
-                const path = `/api/${key.kind === 'album' ? 'albums' : 'playlists'}/${encodeURIComponent(key.collectionId)}`;
-                const response = await authFetch(path, {
-                  retry: 0,
-                  headers: { 'Cache-Control': 'no-cache', 'X-Puuk-Revalidate': '1' },
-                });
-                if (!response.ok) continue;
-                data = await response.json();
+                data = await fetchSavedCollection(
+                  key, previous, cache, () => !stopped && isOfflineSessionCurrent(session),
+                );
               }
               const tracks = key === FAVORITES_COLLECTION ? data : data?.tracks;
               if (
@@ -254,6 +282,7 @@ export function startCollectionSync() {
     }
   };
   const unsub = subscribeOfflineIndex((event) => {
+    if (event.type === 'closed' || event.type === 'opened') bodies.clear();
     if (event.type === 'closed') for (const close of watchers) close();
     if (event.type === 'opened') lastRepair = -Infinity;
     if (['missing', 'published', 'version'].includes(event.type)) {
@@ -289,6 +318,7 @@ export function startCollectionSync() {
   });
   running = () => {
     stopped = true;
+    bodies.clear();
     for (const close of watchers) close();
     unsub();
     network();

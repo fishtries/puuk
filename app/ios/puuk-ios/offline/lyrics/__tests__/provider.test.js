@@ -174,6 +174,21 @@ describe('versioned lyrics provider', () => {
     await expect(provider.refreshLyrics(initialSession, mediaKey)).resolves.toMatchObject({ state });
   });
 
+  it.each([
+    { lyricsStatus: 'absent', lyrics: [] },
+    { lyricsStatus: 'absent', wordLyrics: false },
+    { lyricsStatus: 'failed', wordLyrics: false },
+  ])('keeps saved lyrics after a malformed empty response %#', async payload => {
+    const { saved, index, provider, fetchLyrics } = setup();
+    const previous = { state: 'ready', payload: lrc, checkedAt: 1 };
+    saved.set(mediaKey.contentVersion, previous);
+    fetchLyrics.mockResolvedValue(payload);
+    await expect(provider.refreshLyrics(initialSession, mediaKey, { automatic: true }))
+      .resolves.toEqual({ state: 'unknown' });
+    expect(index.saveLyricsResult).not.toHaveBeenCalled();
+    expect(saved.get(mediaKey.contentVersion)).toBe(previous);
+  });
+
   it('keeps the previous ready result after a transient network error', async () => {
     const { saved, index, provider, fetchLyrics } = setup();
     const previous = { state: 'ready', payload: lrc, checkedAt: 1 };
@@ -274,6 +289,59 @@ describe('versioned lyrics provider', () => {
     fetchLyrics.mockResolvedValueOnce(plain);
     await expect(provider.readSelectedLyrics(initialSession, mediaKey.trackId))
       .resolves.toMatchObject({ state: 'ready', payload: plain });
+    expect(index.saveLyricsResult).not.toHaveBeenCalled();
+  });
+
+  it.each(['empty', 'failed', 'not_found'])('delays only automated checks of a shared %s response', async lyricsStatus => {
+    const { provider, fetchLyrics, index } = setup();
+    const response = deferred();
+    const started = deferred();
+    fetchLyrics.mockImplementationOnce(() => {
+      started.resolve();
+      return response.promise;
+    });
+    const view = provider.readSelectedLyrics(initialSession, mediaKey.trackId);
+    // Wait until the screen owns the request before a scan joins it.
+    await started.promise;
+    const background = provider.refreshLyrics(initialSession, mediaKey, { automatic: true });
+    response.resolve({ lyricsStatus, lyrics: null, wordLyrics: null });
+    await expect(view).resolves.toEqual({ state: 'unknown' });
+    await expect(background).resolves.toEqual({ state: 'unknown', retryLater: true });
+    expect(fetchLyrics).toHaveBeenCalledTimes(1);
+    expect(index.saveLyricsResult).not.toHaveBeenCalled();
+    fetchLyrics.mockResolvedValueOnce(lrc);
+    await expect(provider.readSelectedLyrics(initialSession, mediaKey.trackId)).resolves.toMatchObject({ state: 'ready' });
+    expect(fetchLyrics).toHaveBeenCalledTimes(2);
+  });
+
+  it('defers only a confirmed different audio version and still allows an immediate screen read', async () => {
+    const { provider, index, fetchLyrics, fetchContentVersion } = setup();
+    fetchLyrics.mockResolvedValue(lrc);
+    fetchContentVersion.mockResolvedValueOnce(nextKey.contentVersion)
+      .mockResolvedValueOnce(null).mockResolvedValueOnce([nextKey.contentVersion])
+      .mockResolvedValueOnce(mediaKey.contentVersion);
+    await expect(provider.refreshLyrics(initialSession, mediaKey, { automatic: true }))
+      .resolves.toEqual({ state: 'unknown', retryLater: true });
+    await expect(provider.refreshLyrics(initialSession, mediaKey, { automatic: true }))
+      .resolves.toEqual({ state: 'unknown' });
+    await expect(provider.refreshLyrics(initialSession, mediaKey, { automatic: true }))
+      .resolves.toEqual({ state: 'unknown' });
+    expect(index.saveLyricsResult).not.toHaveBeenCalled();
+    await expect(provider.readSelectedLyrics(initialSession, mediaKey.trackId))
+      .resolves.toMatchObject({ state: 'ready', payload: lrc });
+    expect(fetchLyrics).toHaveBeenCalledTimes(4);
+  });
+
+  it('keeps transient errors and rejected documents on the regular retry path', async () => {
+    const { provider, fetchLyrics, index } = setup();
+    fetchLyrics.mockRejectedValueOnce(new Error('timeout'))
+      .mockResolvedValueOnce({ lyricsStatus: 'failed', wordLyrics: { ...wordLyrics, schemaVersion: 2 } })
+      .mockResolvedValueOnce({ lyricsStatus: 'empty', lyrics: '[ar:unknown]' })
+      .mockResolvedValueOnce({ lyricsStatus: 'failed', lyrics: [] })
+      .mockResolvedValueOnce({});
+    for (let i = 0; i < 5; ++i)
+      await expect(provider.refreshLyrics(initialSession, mediaKey, { automatic: true }))
+        .resolves.toEqual({ state: 'unknown' });
     expect(index.saveLyricsResult).not.toHaveBeenCalled();
   });
 });

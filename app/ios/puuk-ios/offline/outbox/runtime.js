@@ -208,10 +208,44 @@ async function matchesSavedRatings(job, body, previous, favoriteIds, dislikes) {
 
 // Never retain a track array or a mutable receipt from a drain. Protect the
 // serialized projection from edits to an event or a collection's byte buffer.
-function rememberProjection(job, bodyKey, snapshot, ids, favoriteIds) {
+function rememberProjection(job, bodyKey, snapshot, ids, favoriteIds, receipt) {
   job.projection = bodyKey && snapshot?.length + 2 * ids.length <= 2 * 1024 * 1024
     ? { bodyKey, snapshot: snapshot.slice(), ids, favoriteIds: favoriteIds.slice() }
     : null;
+  if (job.projection && receipt?.uniqueSnapshot && favoriteIds.length >= 256 &&
+      snapshot.length + 2 * ids.length + 4 * favoriteIds.length <= 2 * 1024 * 1024) {
+    // Preserve only UTF-16 boundaries into the private display JSON. A 304
+    // can rebuild the same lookup without another DTO pass or a second cache.
+    const lengths = new Uint32Array(favoriteIds.length);
+    let i = 0;
+    for (const text of receipt.byId.values()) lengths[i++] = text.length;
+    job.projection.lengths = lengths;
+  }
+}
+
+async function reuseProjection(previous, current) {
+  const { snapshot, lengths, favoriteIds } = previous;
+  let text = snapshot;
+  if (typeof text !== 'string') {
+    try {
+      text = new globalThis.TextDecoder('utf-8', { fatal: true }).decode(snapshot);
+    } catch {
+      return;
+    }
+  }
+  const byId = new Map();
+  let position = 1;
+  for (let i = 0; i < lengths.length; i++) {
+    if (i % 1024 === 0) {
+      await new Promise(resolve => setTimeout(resolve, 0));
+      if (!current()) return;
+    }
+    const end = position + lengths[i];
+    byId.set(favoriteIds[i], text.slice(position, end));
+    position = end + 1;
+  }
+  if (position !== text.length) return;
+  return { snapshot: snapshot.slice(), byId, uniqueSnapshot: true };
 }
 
 async function refreshRatings(job, feedbackOnly) {
@@ -249,16 +283,20 @@ async function refreshRatings(job, feedbackOnly) {
   const isCurrent = () => validSnapshot() && body.isCurrent();
   let savedSnapshot;
   if (!unchanged) {
+    const guard = () => current(job) && isCurrent();
+    const projection = previous?.lengths && await reuseProjection(previous, guard);
+    if (!current(job)) return;
+    checkBody();
     savedSnapshot = await saveCollection(session, FAVORITES_COLLECTION, {
       title: 'Favorites',
       tracks: body.tracks,
-    }, { captureRetention: true, guard: () => current(job) && isCurrent() });
+    }, { captureRetention: true, guard, ...(projection && { projection }) });
     if (!current(job)) return;
     checkBody();
     if (!savedSnapshot) throw new Error('Could not save rating snapshot');
     const ids = await outbox.reconcileRatings(session, reconciled, favoriteIds, dislikes);
     if (!current(job)) return;
-    rememberProjection(job, body.key, savedSnapshot.snapshot, ids, favoriteIds);
+    if (!projection) rememberProjection(job, body.key, savedSnapshot.snapshot, ids, favoriteIds, savedSnapshot);
   }
   // A rating commit during SQLite reconciliation also belongs in this projection.
   const ratings = await getRatingOverlay(session);

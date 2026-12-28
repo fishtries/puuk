@@ -5,6 +5,9 @@ import { offlineDatabase } from './storage';
 import { getOfflineSession, isOfflineSessionCurrent, ownerKey, subscribeOfflineIndex } from './session';
 
 const batchSize = 50;
+const retryDelay = 60_000;
+const lookupDelay = 10 * 60_000;
+const maxDeferred = 16_384;
 
 // Each asset type has its own single request slot. A slow lyrics lookup must
 // not delay cover downloads or audio. New publications jump ahead of repairs.
@@ -16,6 +19,7 @@ export function createMediaSync({ getSession, isCurrent, listUnknown, refresh, s
     const initialState = getAppState?.();
     // iOS may restore the JS runtime for a background transfer.
     let active = initialState !== 'inactive' && initialState !== 'background';
+    let connection = 0;
     let controller = new AbortController();
     let busy = false;
     let scanning = false;
@@ -23,16 +27,46 @@ export function createMediaSync({ getSession, isCurrent, listUnknown, refresh, s
     let cursor = '';
     let timer;
     let retryTimer;
-    let retry = false;
-    let retried = false;
+    let retryAt = Infinity;
+    let retryScan;
+    let resumeRead = false;
+    let transientAt;
+    let lookupAt;
+    let overflowAt;
     let inFlight;
+    // Keep only misses. An unresolved provider search and a transport error
+    // have separate deadlines, but each audio version gets just one retry.
+    const deferred = new Map();
     const publications = new Map();
     const identity = key => JSON.stringify([key.trackId, key.contentVersion]);
 
-    function reset() {
+    function noteRetry(checkedAt, delay) {
+      if (delay === lookupDelay) lookupAt = Math.max(lookupAt ?? 0, checkedAt + delay);
+      else transientAt = Math.max(transientAt ?? 0, checkedAt + delay);
+    }
+
+    function scheduleRetry() {
+      const at = Math.min(transientAt ?? Infinity, lookupAt ?? Infinity, overflowAt ?? Infinity);
+      if (at >= retryAt) return;
+      clearTimeout(retryTimer);
+      retryAt = at;
+      retryTimer = setTimeout(() => {
+        retryAt = Infinity;
+        if (transientAt <= at) transientAt = undefined;
+        if (lookupAt <= at) lookupAt = undefined;
+        if (restartScan || scanning) resumeRead = true;
+        retryScan = overflowAt <= at ? 'overflow' : 'pending';
+        if (retryScan === 'overflow') overflowAt = undefined;
+        restartScan = true;
+        scan();
+      }, Math.max(0, at - Date.now()));
+    }
+
+    function reset(pause = false) {
       clearTimeout(timer);
       timer = null;
       clearTimeout(retryTimer);
+      retryAt = Infinity;
       // Queued publications are newer than the repair cursor. If a priority
       // request was interrupted it must be discoverable on reconnect.
       if (restartScan || publications.size || inFlight?.publication) cursor = '';
@@ -42,7 +76,12 @@ export function createMediaSync({ getSession, isCurrent, listUnknown, refresh, s
       inFlight = null;
       scanning = false;
       restartScan = false;
-      retry = retried = false;
+      retryScan = undefined;
+      resumeRead = false;
+      // A resumed scan starts after cursor. Preserve deadlines for earlier
+      // misses, including entries skipped just before an interruption.
+      if (!pause || !cursor) transientAt = lookupAt = overflowAt = undefined;
+      if (!pause) deferred.clear();
     }
 
     async function run() {
@@ -89,21 +128,62 @@ export function createMediaSync({ getSession, isCurrent, listUnknown, refresh, s
             continue;
           }
           seen.add(id);
+          let previous = deferred.get(id);
+          // A new connection can resolve transport errors immediately. It
+          // cannot change a completed search or the published audio version.
+          if (previous?.delay === retryDelay && previous.connection !== connection) previous = undefined;
+          if (fromScan) {
+            const age = previous && Date.now() - previous.checkedAt;
+            const waiting = previous && age >= 0 && age < previous.delay;
+            // A read failure or a burst of publications can leave new rows
+            // to discover even during a pass restricted to pending retries.
+            const skip = previous ? !previous.pending : retryScan === 'pending' && !resumeRead;
+            if (waiting || (retryScan && skip)) {
+              if (waiting && previous.pending) noteRetry(previous.checkedAt, previous.delay);
+              cursor = key.cursor ?? key.trackId;
+              continue;
+            }
+          }
           inFlight = { id, publication: !fromScan };
+          let delay;
           try {
-            const result = await refresh(session, key, { signal });
-            if (current() && result?.state === 'unknown') retry = true;
+            const result = await refresh(session, key, { signal, automatic: true });
+            if (result?.state === 'unknown') delay = result.retryLater ? lookupDelay : retryDelay;
           } catch {
-            if (current()) retry = true;
+            delay = retryDelay;
           }
           if (!current()) return;
+          // A provider can succeed without persisting its result (low disk
+          // space). Mark this attempt consumed until the overflow pass, so
+          // a row still on disk cannot get a third request in that pass.
+          if (previous && !delay && overflowAt != null) previous.pending = false;
+          else deferred.delete(id);
+          if (delay) {
+            const checkedAt = Date.now();
+            if (deferred.size < maxDeferred) {
+              // A newly free slot can belong to a tail entry that is
+              // already on its second attempt.
+              const pending = !previous?.pending && (!fromScan || retryScan !== 'overflow');
+              deferred.set(id, { checkedAt, delay, pending, connection });
+              if (pending) noteRetry(checkedAt, delay);
+            } else if (!retryScan || !fromScan) {
+              // The untracked tail can share one final scan once all of it is due.
+              overflowAt = Math.max(overflowAt ?? 0, checkedAt + delay);
+            }
+          }
           if (fromScan) cursor = key.cursor ?? key.trackId;
           inFlight = null;
         }
         if (rows.length || restartScan) scanning = true;
         if (!scanning) cursor = '';
       } catch {
-        if (current()) { scanning = false; retry = true; }
+        if (current()) {
+          scanning = false;
+          if (!retryScan) {
+            resumeRead = true;
+            noteRetry(Date.now(), retryDelay);
+          }
+        }
       } finally {
         busy = false;
         if (current()) {
@@ -112,9 +192,10 @@ export function createMediaSync({ getSession, isCurrent, listUnknown, refresh, s
               timer = null;
               void run();
             }, 1000);
-          } else if (retry && !retried) {
-            retried = true;
-            retryTimer = setTimeout(scan, 60000);
+          } else {
+            if (retryScan) resumeRead = false;
+            retryScan = undefined;
+            scheduleRetry();
           }
         } else if (!stopped && (scanning || publications.size)) void run();
       }
@@ -126,27 +207,37 @@ export function createMediaSync({ getSession, isCurrent, listUnknown, refresh, s
     }
     const unsubscribeIndex = subscribeIndex(event => {
       if (event.type === 'closed') { reset(); cursor = ''; }
-      if (event.type === 'opened') scan();
+      if (event.type === 'opened') { deferred.clear(); scan(); }
       if (event.type === 'published' && isCurrent(event.session)) {
-        if (!online || !active) { cursor = ''; return; }
         const id = identity(event.mediaKey);
+        deferred.delete(id);
+        if (!online || !active) { cursor = ''; return; }
         if (id === inFlight?.id || publications.has(id)) return;
         if (publications.size < batchSize) publications.set(id, event.mediaKey);
-        else restartScan = true;
+        else {
+          restartScan = true;
+          if (retryScan) resumeRead = true;
+        }
         void run();
       }
     });
     const unsubscribeNetwork = subscribeNetwork(policy => {
       const wasOnline = online;
       online = policy?.isConnected !== false;
-      if (!online) reset();
-      else if (!wasOnline) scan();
+      if (wasOnline === online) return;
+      if (!online) reset(true);
+      else {
+        // Continue a partial scan with its existing deadlines. On a fresh
+        // pass invalidate old transport failures without walking the map.
+        if (!cursor) connection += 1;
+        scan();
+      }
     });
     const unsubscribeApp = subscribeAppState(state => {
       const wasActive = active;
       active = state === 'active';
       if (active === wasActive) return;
-      if (!active) reset();
+      if (!active) reset(true);
       else scan();
     });
     scan();

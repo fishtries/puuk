@@ -969,3 +969,191 @@ test('a late cancellation cannot start after a metadata-only ordering pass', asy
     scheduler.stop();
   }
 });
+
+test.each([429, 503, undefined])('sustained ticket failure (%s) backs off across queued tracks', async status => {
+  jest.useFakeTimers();
+  const f = setup();
+  const scheduler = createDownloadScheduler(f.dependencies);
+  try {
+    for (let i = 0; i < 500; i++) {
+      const id = String(i);
+      f.rows.set(id, { jobId: id, trackId: id, state: 'queued' });
+    }
+    f.resolve.mockRejectedValue(Object.assign(new Error('unavailable'), { status }));
+    await scheduler.wake();
+    for (const delay of [250, 1000, 5000, 15000, 30000]) {
+      const attempts = f.resolve.mock.calls.length;
+      f.advance(delay - 1);
+      await jest.advanceTimersByTimeAsync(delay - 1);
+      expect(f.resolve).toHaveBeenCalledTimes(attempts);
+      f.advance(1);
+      await jest.advanceTimersByTimeAsync(1);
+      expect(f.resolve).toHaveBeenCalledTimes(attempts + 2);
+    }
+    expect(f.resolve).toHaveBeenCalledTimes(12);
+    expect(f.index.listDownloadJobs).toHaveBeenCalledTimes(6);
+    expect(f.transport.start).not.toHaveBeenCalled();
+    f.resolve.mockImplementation(async id => f.ticket(id));
+    f.advance(30_000);
+    await jest.advanceTimersByTimeAsync(30_000);
+    expect(f.transport.start).toHaveBeenCalledTimes(2);
+  } finally {
+    scheduler.stop();
+    jest.useRealTimers();
+  }
+});
+
+test.each([false, true])('progress beside a pending receipt leaves its timer and journal alone (restart=%s)', async restart => {
+  jest.useFakeTimers({ doNotFake: ['setImmediate'] });
+  const f = setup();
+  const onTransferSnapshot = jest.fn();
+  let scheduler = createDownloadScheduler({ ...f.dependencies, onTransferSnapshot });
+  try {
+    await enqueue(scheduler, 'done');
+    await enqueue(scheduler, 'active');
+    f.complete();
+    const [done, active] = await f.transport.snapshot();
+    if (restart) {
+      scheduler.stop();
+      scheduler = createDownloadScheduler({ ...f.dependencies, onTransferSnapshot });
+    }
+    f.resolve.mockRejectedValueOnce(new Error('unavailable'));
+    await scheduler.wake();
+    expect(f.rows.get('job-done').state).toBe('verifying');
+    f.index.listDownloadJobs.mockClear();
+    f.index.reconcileTransfers.mockClear();
+    onTransferSnapshot.mockClear();
+    for (let i = 1; i <= 29; i++) {
+      f.advance(1000);
+      await jest.advanceTimersByTimeAsync(1000);
+      f.transport.snapshot.mockResolvedValueOnce([done, { ...active, bytesReceived: i }]);
+      await f.notify();
+    }
+    expect(onTransferSnapshot).toHaveBeenCalledTimes(29);
+    expect(f.index.listDownloadJobs).not.toHaveBeenCalled();
+    expect(f.index.reconcileTransfers).not.toHaveBeenCalled();
+    expect(f.index.publishVerifiedDownload).not.toHaveBeenCalled();
+    f.advance(1000);
+    await jest.advanceTimersByTimeAsync(1000);
+    expect(f.index.publishVerifiedDownload).toHaveBeenCalledTimes(1);
+    expect(f.rows.get('job-done').state).toBe('ready');
+  } finally {
+    scheduler.stop();
+    jest.useRealTimers();
+  }
+});
+
+test('a changed receipt during verification triggers recovery before its deadline', async () => {
+  const f = setup();
+  const scheduler = createDownloadScheduler(f.dependencies);
+  try {
+    await enqueue(scheduler);
+    f.complete();
+    f.resolve.mockRejectedValueOnce(new Error('unavailable'));
+    await f.notify();
+    expect(f.rows.get('job-track').state).toBe('verifying');
+    f.complete({ sha256: NEW });
+    await f.notify();
+    expect(f.rows.get('job-track').state).toBe('failed');
+    expect(f.transport.discard).toHaveBeenCalledWith('op-1');
+    expect(f.index.publishVerifiedDownload).not.toHaveBeenCalled();
+  } finally {
+    scheduler.stop();
+  }
+});
+
+test('fresh downloads can start behind a burst of retryable ticket errors', async () => {
+  jest.useFakeTimers();
+  const f = setup();
+  const scheduler = createDownloadScheduler(f.dependencies);
+  try {
+    for (const id of ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'])
+      f.rows.set(id, { jobId: id, trackId: id, state: 'queued' });
+    f.resolve.mockImplementation(async id => {
+      if (id < 'g') throw Object.assign(new Error('unavailable'), { status: 503 });
+      return f.ticket(id);
+    });
+    await scheduler.wake();
+    for (const delay of [250, 1000, 5000]) {
+      f.advance(delay);
+      await jest.advanceTimersByTimeAsync(delay);
+    }
+    const started = () => f.transport.start.mock.calls.map(([task]) => task.trackId);
+    expect(started()).toEqual(['g', 'h']);
+    expect(f.resolve).toHaveBeenCalledTimes(8);
+    f.resolve.mockImplementation(async id => f.ticket(id));
+    f.complete();
+    await scheduler.wake();
+    expect(started()).toEqual(['g', 'h', 'a']);
+  } finally {
+    scheduler.stop();
+    jest.useRealTimers();
+  }
+});
+
+test('ticket backoff still honors a priority retry and a new manual download', async () => {
+  const f = setup();
+  for (const id of ['a', 'b', 'c', 'reserve'])
+    f.rows.set(id, { jobId: id, trackId: id, state: 'queued' });
+  f.rows.set('d', { jobId: 'd', trackId: 'd', state: 'retry', attempt: 1, nextAttemptAt: 200 });
+  const orderJobs = async (_, jobs, time) => jobs
+    .filter(job => job.nextAttemptAt <= time)
+    .sort((a, b) => Number(b.trackId === 'reserve') - Number(a.trackId === 'reserve'));
+  const scheduler = createDownloadScheduler({ ...f.dependencies, orderJobs });
+  try {
+    f.resolve.mockRejectedValue(Object.assign(new Error('unavailable'), { status: 503 }));
+    await scheduler.wake();
+    f.advance(250);
+    await scheduler.wake();
+    f.advance(5000);
+    f.resolve.mockImplementation(async id => f.ticket(id));
+    await enqueue(scheduler, 'manual');
+    expect(f.transport.start.mock.calls.map(([task]) => task.trackId)).toEqual(['reserve', 'manual']);
+  } finally {
+    scheduler.stop();
+  }
+});
+
+test.each([
+  ['cancelled', 'manual'], ['failed', 'manual'],
+  ['cancelled', 'automatic'], ['failed', 'automatic'], ['cancelled', 'old session'],
+])('only an explicit current request releases the batch delay for a %s job (%s)', async (state, request) => {
+  jest.useFakeTimers();
+  const f = setup();
+  const scheduler = createDownloadScheduler(f.dependencies);
+  try {
+    const jobId = 'job-again';
+    f.rows.set(jobId, { jobId, trackId: 'again', state });
+    for (let i = 0; i < 14; i++) {
+      const id = String(i);
+      f.rows.set(id, { jobId: id, trackId: id, state: 'queued' });
+    }
+    f.resolve.mockRejectedValue(Object.assign(new Error('unavailable'), { status: 503 }));
+    await scheduler.wake();
+    for (const delay of [250, 1000, 5000, 15000]) {
+      f.advance(delay);
+      await jest.advanceTimersByTimeAsync(delay);
+    }
+    expect(f.resolve).toHaveBeenCalledTimes(10);
+    f.resolve.mockImplementation(async id => f.ticket(id));
+    const requestedBy = request === 'old session' ? { ...activation, activationId: 'expired' } : activation;
+    const restored = await scheduler.batchMutations(
+      () => scheduler.enqueue(activation, 'again', 'album:1'),
+      request === 'automatic' ? undefined : { requestedBy },
+    );
+    expect(restored).toEqual({ jobId });
+    await scheduler.wake();
+    if (request !== 'manual') {
+      f.advance(29999);
+      await jest.advanceTimersByTimeAsync(29999);
+      expect(f.transport.start).not.toHaveBeenCalled();
+      f.advance(1);
+      await jest.advanceTimersByTimeAsync(1);
+    }
+    expect(f.transport.start.mock.calls[0]?.[0].trackId).toBe('again');
+    expect(f.rows.get('9').state).toBe('retry');
+  } finally {
+    scheduler.stop();
+    jest.useRealTimers();
+  }
+});

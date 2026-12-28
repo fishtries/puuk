@@ -65,6 +65,7 @@ import {
 } from '../session';
 
 const mockFiles = new Map();
+let mockFileCreations = 0;
 let mockNextId = 0;
 let mockMediaMismatches;
 let mockDirectoryBytes;
@@ -115,6 +116,7 @@ jest.mock('expo-file-system', () => {
     },
     File: class {
       constructor(...parts) {
+        mockFileCreations += 1;
         this.uri = join(...parts);
       }
       create() {
@@ -1334,7 +1336,19 @@ test('reconnect repairs previously published Wave audio, then a cold offline sta
     online = true;
     listeners.forEach(fn => fn(get()));
     await new Promise(resolve => setImmediate(resolve));
-    expect(getOfflineCoverUri(url)).toMatch(/^file:.*covers.*jpg$/);
+    const cover = getOfflineCoverUri(url);
+    expect(cover).toMatch(/^file:.*covers.*jpg$/);
+    online = false;
+    listeners.forEach(fn => fn(get()));
+    mockFiles.set(cover, 0);
+    expect(getOfflineCoverUri(url)).toBeNull();
+    fetch.mockClear();
+    online = true;
+    listeners.forEach(fn => fn(get()));
+    await new Promise(resolve => setImmediate(resolve));
+    expect(getOfflineCoverUri(url)).toBe(cover);
+    const covers = fetch.mock.calls.map(([path]) => path).filter(path => path.includes('/cover/'));
+    expect(covers).toEqual([`/api/cover/${song.id}?size=512`]);
     online = false;
     listeners.forEach(fn => fn(get()));
     closeOfflineSession();
@@ -3391,5 +3405,197 @@ test('the SQLite column reader preserves job fields and finalizes statements on 
     expect(finalizeSync).toHaveBeenCalledTimes(2);
   } finally {
     prepare.mockRestore();
+  }
+});
+
+test.each(['binary', 'string', 'missing decoder', 'duplicate'])(
+  'a foreground 304 reuses only an exact private projection and repairs SQLite (%s)',
+  async mode => {
+    const session = await login('resume-' + mode, { ...owner, userId: 'resume-' + mode });
+    const db = await offlineDatabase();
+    const key = ownerKey(session.owner);
+    const runtime = require('../outbox/runtime');
+    const utils = process.getBuiltinModule('node:util');
+    const { TextEncoder, TextDecoder } = globalThis;
+    globalThis.TextEncoder = mode === 'string' ? undefined : utils.TextEncoder;
+    globalThis.TextDecoder = mode === 'missing decoder' ? undefined : utils.TextDecoder;
+    const tracks = Array.from({ length: 310 }, (_, i) => ({
+      ...track, id: 'test-' + i, title: 'Проверка 🎵\u0000, [ ] " ' + i + ' e\u0301'.repeat(i % 9 + 17),
+    }));
+    if (mode === 'duplicate') tracks.push({ ...tracks[0], title: 'last occurrence' });
+    let bodyKey = {};
+    const app = jest.spyOn(AppState, 'addEventListener').mockClear().mockReturnValue({ remove() {} });
+    const load = jest.spyOn(require('../../shared/api/conditionalJson'), 'fetchOutboxFavorites')
+      .mockImplementation(async () => ({ key: bodyKey, tracks: tracks.map(t => ({ ...t })), isCurrent: () => true }));
+    const api = jest.spyOn(require('../../shared/api/api'), 'authFetch')
+      .mockResolvedValue({ ok: true, json: async () => [] });
+    const prepare = jest.spyOn(require('../collectionSnapshot'), 'prepareCollection');
+    const stop = runtime.startOutboxSync();
+    const refresh = async () => {
+      app.mock.calls[0][1]('active');
+      return runtime.waitForOutboxDrain(session);
+    };
+    try {
+      const first = await runtime.waitForOutboxDrain(session);
+      const expected = new Map(first.savedSnapshot.byId);
+      expect(expected.size).toBe(310);
+      expect(prepare).toHaveBeenCalledTimes(1);
+      first.favorites[0].title = 'consumer edit';
+      first.savedSnapshot.byId.clear();
+      first.savedSnapshot.snapshot.fill?.(0);
+      db.runSync("UPDATE collection SET tracks='[]' WHERE owner=?", key);
+      db.runSync("UPDATE outbox_rating_snapshot SET favorites='[]' WHERE owner=?", key);
+      prepare.mockClear();
+      const second = await refresh();
+      expect(prepare).toHaveBeenCalledTimes(['duplicate', 'missing decoder'].includes(mode) ? 1 : 0);
+      expect(second.unchangedPlayback).toBe(false);
+      expect(second.savedSnapshot.updatedAt).toBeGreaterThan(first.savedSnapshot.updatedAt);
+      expect(second.savedSnapshot.byId).toEqual(expected);
+      expect(second.favorites).toEqual(tracks);
+      const saved = await readCollection(session, FAVORITES_COLLECTION);
+      expect(saved.tracks.map(t => t.title)).toEqual(tracks.map(t => t.title));
+      expect(JSON.stringify(saved)).not.toContain('private');
+      expect(JSON.parse(db.getFirstSync('SELECT favorites FROM outbox_rating_snapshot WHERE owner=?', key).favorites))
+        .toEqual(tracks.map(t => t.id));
+      second.savedSnapshot.byId.clear();
+      second.savedSnapshot.snapshot.fill?.(0);
+      expect((await refresh()).savedSnapshot.byId).toEqual(expected);
+      bodyKey = {};
+      tracks[1].title = 'Updated';
+      prepare.mockClear();
+      expect(JSON.parse((await refresh()).savedSnapshot.byId.get('test-1')).title).toBe('Updated');
+      expect(prepare).toHaveBeenCalledTimes(1);
+    } finally {
+      stop();
+      prepare.mockRestore();
+      api.mockRestore();
+      app.mockRestore();
+      load.mockRestore();
+      globalThis.TextEncoder = TextEncoder;
+      globalThis.TextDecoder = TextDecoder;
+    }
+  },
+);
+
+test('cover names follow the owner and the file still reflects every change', () => {
+  const { createHash } = process.getBuiltinModule('node:crypto');
+  const { offlineCoverFile } = require('../artworkFiles');
+  const hash = jest.spyOn(require('@noble/hashes/sha2.js'), 'sha256');
+  const profile = Object.freeze({ origin: 'https://library.test', userId: '1' });
+  const trackId = 'Artist 🎵 / 42';
+  const expected = account => {
+    const key = JSON.stringify([account.origin, account.userId, trackId]);
+    return Paths.document + '/puuk-offline/covers/' + createHash('sha256').update(key).digest('hex') + '.jpg';
+  };
+  try {
+    const file = offlineCoverFile(profile, trackId);
+    expect(file.uri).toBe(expected(profile));
+    file.create();
+    const next = offlineCoverFile(profile, trackId);
+    expect(next).not.toBe(file);
+    expect(next.exists).toBe(true);
+    file.delete();
+    expect(offlineCoverFile(profile, trackId).exists).toBe(false);
+    expect(hash).toHaveBeenCalledTimes(1);
+    for (const account of [{ ...profile, origin: 'https://other.test' }, { ...profile, userId: '2' }]) {
+      expect(offlineCoverFile(Object.freeze(account), trackId).uri).toBe(expected(account));
+    }
+    expect(offlineCoverFile(profile, trackId).uri).toBe(expected(profile));
+    expect(hash).toHaveBeenCalledTimes(3);
+    // A second pass only hashes the tail beyond the per-session bound.
+    for (let i = 1; i <= 2050; i++) offlineCoverFile(profile, String(i));
+    hash.mockClear();
+    for (let i = 1; i <= 2050; i++) offlineCoverFile(profile, String(i));
+    expect(hash).toHaveBeenCalledTimes(3);
+    const mutable = { ...profile };
+    expect(offlineCoverFile(mutable, trackId).uri).toBe(expected(mutable));
+    mutable.userId = '3';
+    expect(offlineCoverFile(mutable, trackId).uri).toBe(expected(mutable));
+  } finally {
+    hash.mockRestore();
+  }
+});
+
+test('a private cover reader rechecks the filesystem even if a writer moves the original', () => {
+  const { availableCoverUri, offlineCoverFile } = require('../artworkFiles');
+  const owner = Object.freeze({ origin: 'https://reader.test', userId: '1' });
+  const other = Object.freeze({ ...owner, userId: '2' });
+  const read = () => availableCoverUri(owner, 'a');
+  const writer = offlineCoverFile(owner, 'a');
+  const path = writer.uri;
+  const previous = mockFileCreations;
+  expect(read()).toBeNull();
+  writer.create();
+  expect(read()).toBeNull();
+  writer.writeSync(new Uint8Array([1, 2]));
+  expect(read()).toBe(path);
+  expect(mockFileCreations - previous).toBe(1);
+  expect(availableCoverUri(other, 'a')).toBeNull();
+  writer.moveSync(offlineCoverFile(owner, 'b'));
+  expect(read()).toBeNull();
+  expect(availableCoverUri(owner, 'b')).toBe(writer.uri);
+  const restored = offlineCoverFile(owner, 'a');
+  restored.writeSync(new Uint8Array([3]));
+  expect(read()).toBe(path);
+  restored.delete();
+  expect(read()).toBeNull();
+  writer.delete();
+});
+
+test('only a successful offline root lookup is reused within one runtime', () => {
+  for (const root of ['file:///first', 'file:///second']) {
+    jest.isolateModules(() => {
+      const fs = require('expo-file-system');
+      const read = jest.fn().mockImplementationOnce(() => { throw new Error('unavailable'); })
+        .mockReturnValue(root);
+      Object.defineProperty(fs.Paths, 'document', { configurable: true, get: read });
+      const storage = require('../storage');
+      expect(read).not.toHaveBeenCalled();
+      expect(storage.getOfflineRootUri).toThrow('unavailable');
+      expect(storage.getOfflineRootUri()).toBe(root + '/puuk-offline');
+      expect(storage.offlineFile('media/abc.mp3').uri).toBe(root + '/puuk-offline/media/abc.mp3');
+      expect(read).toHaveBeenCalledTimes(2);
+    });
+  }
+});
+
+test('reused session references still expire and reject a different profile or generation', async () => {
+  const { isOfflineSessionCurrent } = require('../session');
+  const session = await login('validity');
+  expect(isOfflineSessionCurrent(session)).toBe(true);
+  expect(isOfflineSessionCurrent({ ...session, owner: { ...session.owner } })).toBe(true);
+  expect(isOfflineSessionCurrent({ ...session, generation: 2 })).toBe(false);
+  expect(isOfflineSessionCurrent({ ...session, activationId: 'later' })).toBe(false);
+  expect(isOfflineSessionCurrent({ ...session, owner: { ...session.owner, userId: '2' } })).toBe(false);
+  const now = jest.spyOn(Date, 'now').mockReturnValue(Date.now() + 61_000);
+  try {
+    expect(isOfflineSessionCurrent(session)).toBe(false);
+    expect(isOfflineSessionCurrent(null)).toBe(false);
+  } finally {
+    now.mockRestore();
+  }
+});
+
+test.each(['fetch', 'body'])('the lyrics deadline includes a stalled %s', async stage => {
+  const api = require('../../shared/api/api');
+  const network = require('../../utils/networkPolicy');
+  const online = jest.spyOn(network, 'getCurrentNetworkPolicy').mockReturnValue({ isConnected: true });
+  const stalled = () => new Promise(() => {});
+  const fetch = jest.spyOn(api, 'authFetch').mockImplementation(async () =>
+    stage === 'fetch' ? stalled() : { ok: true, json: stalled });
+  jest.useFakeTimers();
+  try {
+    const result = readSelectedLyrics(null, 'deadline-' + stage, version);
+    await jest.advanceTimersByTimeAsync(9999);
+    const { signal, timeout } = fetch.mock.lastCall[1];
+    expect(timeout).toBe(0);
+    expect(signal.aborted).toBe(false);
+    await jest.advanceTimersByTimeAsync(1);
+    await expect(result).resolves.toEqual({ state: 'unknown' });
+    expect(signal.aborted).toBe(true);
+  } finally {
+    jest.useRealTimers();
+    fetch.mockRestore();
+    online.mockRestore();
   }
 });

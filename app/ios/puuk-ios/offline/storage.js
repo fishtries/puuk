@@ -2,8 +2,12 @@ import { Directory, File, Paths } from 'expo-file-system';
 import { Platform } from 'react-native';
 import { needsScheduleRead, retainedCollections, scheduledJob, versionRevisions } from './schema';
 
-export const getOfflineRootUri = () =>
-  new Directory(Paths.document, 'puuk-offline').uri;
+// Expo's document directory is fixed for this runtime. Recompute on the next
+// launch so an iOS container move never reuses a previous absolute path.
+let rootUri;
+export function getOfflineRootUri() {
+  return rootUri ??= new Directory(Paths.document, 'puuk-offline').uri;
+}
 export const offlineFile = (path) => {
   if (!/^(?:(?:staging|media)\/[a-f0-9-]+\.(?:part|mp3)|covers\/[a-f0-9]{64}\.jpg)$/.test(path)) {
     throw new Error('Invalid offline file path');

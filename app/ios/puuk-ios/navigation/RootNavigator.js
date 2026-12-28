@@ -14,7 +14,7 @@ import TrackEditScreen from '../features/library/TrackEditScreen';
 import ListeningHistoryScreen from '../features/library/ListeningHistoryScreen';
 import { LibraryListeningProvider } from '../features/library/LibraryListeningContext';
 import SearchTracksScreen from '../features/search/SearchTracksScreen';
-import { GenreMixFamilyScreen, GenreMixStylesScreen, GenreMixStyleScreen, measureGenreView } from '../features/search/GenreMixScreens';
+import { GenreMixFamilyScreen, GenreMixStylesScreen, GenreMixStyleScreen, GenreMotionProvider, measureGenreView } from '../features/search/GenreMixScreens';
 import GenrePillTransition from '../features/search/GenrePillTransition';
 import { SearchHistoryProvider } from '../features/search/useSearchHistory';
 import { TrackSwipeEdgesContext } from '../shared/components/TrackCard';
@@ -367,7 +367,7 @@ const RootNavigator = React.memo(function RootNavigator({
       <SearchHistoryProvider key={SERVER_URL} userId={currentUser?.id} serverUrl={SERVER_URL}>
         <View ref={viewport} collapsable={false} style={viewportStyle}
           onLayout={event => { viewportLayout.current = event.nativeEvent.layout; }}>
-          {screens}
+          <GenreMotionProvider expandProgress={expandProgress}>{screens}</GenreMotionProvider>
           {pill && <GenrePillTransition key={pill.id} transition={pill} onCovered={onPillCovered}
             onDismissed={dismissPill} onPosterError={abortPillReturn} />}
         </View>

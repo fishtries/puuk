@@ -14,7 +14,8 @@ const trackPath = trackId => `/api/tracks/${encodeURIComponent(trackId)}`;
 
 function fetchJson(endpoint, signal, options) {
   return boundedMediaOperation(async requestSignal => {
-    const response = await authFetch(endpoint, { ...options, signal: requestSignal });
+    // boundedMediaOperation owns one deadline for both the request and JSON.
+    const response = await authFetch(endpoint, { ...options, timeout: 0, signal: requestSignal });
     if (!response || response.ok === false ||
         (response.status != null && (response.status < 200 || response.status >= 300))) {
       throw new Error('Lyrics API request failed');
@@ -28,7 +29,8 @@ const provider = createLyricsProvider({
   getAuthGeneration: getAuthSessionGeneration,
   isOnline: () => getCurrentNetworkPolicy()?.isConnected !== false,
   fetchLyrics: (trackId, signal) => fetchJson(`${trackPath(trackId)}/lyrics`, signal, {
-    retry: 0, timeout: 10000,
+    // SQLite owns offline lyrics. Avoid a second cache of unresolved lookups.
+    retry: 0, timeout: 10000, headers: { 'Cache-Control': 'no-store' },
   }),
   fetchContentVersion: async (trackId, signal) => {
     const track = await fetchJson(`${trackPath(trackId)}?credits_only=true`, signal, {

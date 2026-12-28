@@ -2,7 +2,7 @@ import React from 'react';
 import TestRenderer, { act } from 'react-test-renderer';
 import { AccessibilityInfo, Animated, AppState, Image, ScrollView, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
 import { genreArtwork } from '../genreArtwork';
-import { GenreMixSearchSection, GenreMixFamilyScreen, GenreMixStylesScreen, GenreMixStyleScreen } from '../GenreMixScreens';
+import { GenreMixSearchSection, GenreMixFamilyScreen, GenreMixStylesScreen, GenreMixStyleScreen, GenreMotionProvider, GenreWaveCapsule } from '../GenreMixScreens';
 
 jest.mock('../../../shared/localization/useLanguage', () => {
   const { translateMessage } = jest.requireActual('../../../shared/localization/translations');
@@ -16,7 +16,62 @@ jest.mock('../../../shared/storage/settings', () => ({ getSettings: () => ({ lan
 
 jest.mock('react-native-safe-area-context', () => ({ useSafeAreaInsets: () => ({ top: 44, bottom: 34 }) }));
 
+let mockMoveCard;
+jest.mock('react-native-reanimated', () => ({
+  runOnJS: fn => fn,
+  useAnimatedReaction(prepare, react) {
+    const previous = require('react').useRef(null);
+    mockMoveCard = () => {
+      const next = prepare();
+      react(next, previous.current);
+      previous.current = next;
+    };
+  },
+}));
+
 describe('GenreMixSearchSection', () => {
+  test('pauses both focused genre effects only after the player covers the card', async () => {
+    const original = AppState.currentState;
+    AppState.currentState = 'active';
+    const reduce = jest.spyOn(AccessibilityInfo, 'isReduceMotionEnabled').mockResolvedValue(false);
+    const progress = { value: 0 };
+    const navigation = { isFocused: () => true, addListener: () => () => {} };
+    const move = n => act(() => { progress.value = n; mockMoveCard(); });
+    const family = { kind: 'family', id: 'ambient', name_en: 'Ambient', track_count: 1 };
+    const art = genreArtwork(family);
+    let tree;
+    try {
+      await act(async () => {
+        tree = TestRenderer.create(
+          <GenreMotionProvider expandProgress={progress}>
+            <GenreMixFamilyScreen route={{ params: { family } }} navigation={navigation} />
+            <GenreMixSearchSection catalog={{ families: [family] }} navigation={navigation} />
+          </GenreMotionProvider>,
+        );
+      });
+      const backdrop = tree.root.findByProps({ testID: 'genre-page-backdrop' });
+      const loop = () => backdrop.findAllByType(Image).some(image => image.props.source === art.loop);
+      const tile = () => tree.root.findByType(GenreWaveCapsule).props.isActive;
+      const layout = tree.root.findByProps({ accessibilityLabel: 'Ambient' }).props.onLayout;
+      act(() => layout({ nativeEvent: { layout: { y: 0, height: 100 } } }));
+      move(0.8);
+      expect([loop(), tile()]).toEqual([true, true]);
+      move(0);
+      expect([loop(), tile()]).toEqual([true, true]);
+      move(1);
+      expect([loop(), tile()]).toEqual([false, false]);
+      expect(backdrop.findAllByType(Image).some(image => image.props.source === art.still)).toBe(true);
+      move(0.7);
+      expect([loop(), tile()]).toEqual([true, true]);
+      move(1);
+      expect([loop(), tile()]).toEqual([false, false]);
+    } finally {
+      if (tree) act(() => tree.unmount());
+      reduce.mockRestore();
+      AppState.currentState = original;
+    }
+  });
+
   test('opens the selected family with the measured bounds of its pill', () => {
     const onOpen = jest.fn();
     const bounds = { x: 24, y: 180, width: 100, height: 142 };

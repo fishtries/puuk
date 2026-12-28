@@ -72,7 +72,7 @@ export function isOfflineSessionCurrent(session) {
     current &&
     session.activationId === current.activationId &&
     session.generation === current.generation &&
-    ownerKey(session.owner) === ownerKey(current.owner),
+    (session.owner === current.owner || ownerKey(session.owner) === ownerKey(current.owner)),
   );
 }
 

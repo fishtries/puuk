@@ -72,8 +72,9 @@ function reasonTrackIds(db, owner, kind, id, trackIds) {
 }
 
 function reconcile(session, db, owner, ids, files, retained) {
-  return batchBackgroundDownloads(() =>
-    withMediaKeyReader(read => reconcileTracks(session, db, owner, ids, read, files, retained)),
+  return batchBackgroundDownloads(
+    () => withMediaKeyReader(read => reconcileTracks(session, db, owner, ids, read, files, retained)),
+    retained?.includeExcluded ? { requestedBy: session } : undefined,
   );
 }
 
@@ -445,7 +446,9 @@ export function saveOfflineCollection(
       collectionId: id,
       snapshotChanged,
     });
-    await reconcile(session, db, owner, affected, files, selected ? { byId, kind, id } : null);
+    // Only an explicit album or playlist download restores excluded tracks.
+    const retained = selected ? { byId, kind, id, includeExcluded } : null;
+    await reconcile(session, db, owner, affected, files, retained);
     return isOfflineSessionCurrent(session);
   });
 }

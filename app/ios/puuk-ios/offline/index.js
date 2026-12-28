@@ -153,18 +153,21 @@ export function saveCollection(
   session,
   key,
   { title, tracks },
-  { captureRetention = false, guard = () => true } = {},
+  { captureRetention = false, guard = () => true, projection } = {},
 ) {
   return withOfflineIndex(session, false, async (db, owner) => {
     const { kind, collectionId } = key;
     const current = () => isOfflineSessionCurrent(session) && guard();
     if (!current()) return false;
-    const prepared = await prepareCollection(tracks, tracks, {
+    // The outbox can supply a private sanitized projection of this exact
+    // response. Keep the full write, revision and notification on resume.
+    const reuse = captureRetention && key === FAVORITES_COLLECTION && projection;
+    const prepared = reuse || await prepareCollection(tracks, tracks, {
       normalize: displayTrack,
       current,
     });
     if (!prepared || !current()) return false;
-    const snapshot = bindJson(prepared.snapshot);
+    const snapshot = reuse ? prepared.snapshot : bindJson(prepared.snapshot);
     let updatedAt;
     db.withTransactionSync(() => {
       updatedAt = nextCollectionRevision(db, owner, kind, String(collectionId));

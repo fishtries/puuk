@@ -307,3 +307,265 @@ test('a failed repair retries once while online, without a retry loop', async ()
     jest.useRealTimers();
   }
 });
+
+test('empty provider responses survive short iOS interruptions and retry only once after ten minutes', async () => {
+  jest.useFakeTimers();
+  const t = setup();
+  const rows = Array.from({ length: 101 }, (_, i) => ({ ...t.key, trackId: String(i).padStart(3, '0') }));
+  t.listUnknown.mockImplementation(async (_, cursor, limit) =>
+    rows.filter(row => row.trackId > cursor).slice(0, limit));
+  t.refresh.mockResolvedValue({ state: 'unknown', retryLater: true });
+  const stop = t.start();
+  try {
+    await jest.advanceTimersByTimeAsync(62_000);
+    expect(t.refresh).toHaveBeenCalledTimes(101);
+    for (const state of ['inactive', 'background']) {
+      t.app(state);
+      t.app('active');
+      await jest.advanceTimersByTimeAsync(10_000);
+      expect(t.refresh).toHaveBeenCalledTimes(101);
+    }
+    await jest.advanceTimersByTimeAsync(519_999);
+    expect(t.refresh).toHaveBeenCalledTimes(101);
+    await jest.advanceTimersByTimeAsync(1);
+    expect(t.refresh).toHaveBeenCalledTimes(151);
+    await jest.advanceTimersByTimeAsync(1_800_000);
+    expect(t.refresh).toHaveBeenCalledTimes(202);
+  } finally {
+    stop();
+    jest.useRealTimers();
+  }
+});
+
+test('new versions, republication and activation can immediately repair a previous miss', async () => {
+  jest.useFakeTimers();
+  const t = setup();
+  t.refresh.mockResolvedValue({ state: 'unknown', retryLater: true });
+  const stop = t.start();
+  try {
+    await flush();
+    const changed = { ...t.key, contentVersion: 'b'.repeat(64) };
+    t.listUnknown.mockImplementation(async () => [changed]);
+    t.app('background');
+    t.app('active');
+    await flush();
+    expect(t.refresh.mock.calls.map(call => call[1])).toEqual([t.key, changed]);
+    const publish = () => t.index({ type: 'published', session: t.session, mediaKey: changed });
+    publish();
+    await flush();
+    t.app('inactive');
+    publish();
+    t.app('active');
+    await flush();
+    t.index({ type: 'closed' });
+    t.index({ type: 'opened' });
+    await flush();
+    expect(t.refresh.mock.calls.map(call => call[1])).toEqual([t.key, changed, changed, changed, changed]);
+  } finally {
+    stop();
+    jest.useRealTimers();
+  }
+});
+
+test('a transient publication failure gets a prompt retry beside deferred empty responses', async () => {
+  jest.useFakeTimers();
+  const t = setup();
+  const fresh = { ...t.key, trackId: 'fresh' };
+  t.refresh.mockResolvedValueOnce({ state: 'unknown', retryLater: true })
+    .mockRejectedValueOnce(new Error('timeout'));
+  const stop = t.start();
+  try {
+    await jest.advanceTimersByTimeAsync(10_000);
+    t.listUnknown.mockImplementation(async () => [t.key, fresh]);
+    t.index({ type: 'published', session: t.session, mediaKey: fresh });
+    await jest.advanceTimersByTimeAsync(59_999);
+    expect(t.refresh).toHaveBeenCalledTimes(2);
+    await jest.advanceTimersByTimeAsync(1);
+    expect(t.refresh.mock.calls.map(call => call[1])).toEqual([t.key, fresh, fresh]);
+    await jest.advanceTimersByTimeAsync(529_999);
+    expect(t.refresh).toHaveBeenCalledTimes(3);
+    await jest.advanceTimersByTimeAsync(1);
+    expect(t.refresh.mock.calls.map(call => call[1])).toEqual([t.key, fresh, fresh, t.key]);
+    await jest.advanceTimersByTimeAsync(1_800_000);
+    expect(t.refresh).toHaveBeenCalledTimes(4);
+  } finally {
+    stop();
+    jest.useRealTimers();
+  }
+});
+
+test('a mixed scan retries each unresolved track once on its own schedule', async () => {
+  jest.useFakeTimers();
+  const t = setup();
+  const rows = ['temporary', 'empty', 'changing'].map(trackId => ({ ...t.key, trackId }));
+  t.listUnknown.mockImplementation(async () => rows.slice());
+  const calls = [];
+  t.refresh.mockImplementation(async (_, { trackId }) => {
+    const again = calls.includes(trackId);
+    calls.push(trackId);
+    if (trackId === 'temporary') throw new Error('timeout');
+    return { state: 'unknown', retryLater: trackId === 'empty' || again };
+  });
+  const stop = t.start();
+  try {
+    await jest.advanceTimersByTimeAsync(60_000);
+    expect(calls).toEqual(['temporary', 'empty', 'changing', 'temporary', 'changing']);
+    await jest.advanceTimersByTimeAsync(540_000);
+    expect(calls.slice(5)).toEqual(['empty']);
+    await jest.advanceTimersByTimeAsync(1_800_000);
+    expect(calls).toHaveLength(6);
+  } finally {
+    stop();
+    jest.useRealTimers();
+  }
+});
+
+test.each(['foreground', 'reconnect'])('%s during a long scan keeps pending retries before the saved cursor', async event => {
+  jest.useFakeTimers();
+  const t = setup();
+  const rows = Array.from({ length: 52 }, (_, i) => ({
+    ...t.key, trackId: String(i).padStart(3, '0'),
+  }));
+  t.listUnknown.mockImplementation(async (_, cursor, limit) =>
+    rows.filter(row => row.trackId > cursor).slice(0, limit));
+  t.refresh.mockResolvedValueOnce({ state: 'unknown', retryLater: true })
+    .mockRejectedValueOnce(new Error('timeout'))
+    .mockResolvedValue({ state: 'ready' });
+  const stop = t.start();
+  try {
+    await jest.advanceTimersByTimeAsync(10);
+    expect(t.refresh).toHaveBeenCalledTimes(50);
+    if (event === 'foreground') {
+      t.app('background');
+      t.app('active');
+    } else {
+      t.network(false);
+      t.network(true);
+    }
+    await jest.advanceTimersByTimeAsync(10_000);
+    expect(t.refresh).toHaveBeenCalledTimes(52);
+    await jest.advanceTimersByTimeAsync(60_000);
+    expect(t.refresh.mock.calls.slice(52).map(call => call[1])).toEqual([rows[1]]);
+    await jest.advanceTimersByTimeAsync(1_800_000);
+    expect(t.refresh.mock.calls.slice(52).map(call => call[1])).toEqual([rows[1], rows[0]]);
+  } finally {
+    stop();
+    jest.useRealTimers();
+  }
+});
+
+test('short iOS interruptions do not restart a wave of failed network requests', async () => {
+  jest.useFakeTimers();
+  const t = setup();
+  const rows = Array.from({ length: 101 }, (_, i) => ({
+    ...t.key, trackId: String(i).padStart(3, '0'),
+  }));
+  t.listUnknown.mockImplementation(async (_, cursor, limit) =>
+    rows.filter(row => row.trackId > cursor).slice(0, limit));
+  t.refresh.mockRejectedValue(new Error('timeout'));
+  const stop = t.start();
+  try {
+    await jest.advanceTimersByTimeAsync(5_000);
+    for (const state of ['inactive', 'background']) {
+      t.app(state);
+      t.app('active');
+      await jest.advanceTimersByTimeAsync(10_000);
+      expect(t.refresh).toHaveBeenCalledTimes(rows.length);
+    }
+    await jest.advanceTimersByTimeAsync(37_000);
+    expect(t.refresh).toHaveBeenCalledTimes(151);
+    t.app('inactive');
+    t.app('active');
+    await jest.advanceTimersByTimeAsync(1_800_000);
+    expect(t.refresh.mock.calls.map(call => call[1])).toEqual([...rows, ...rows]);
+  } finally {
+    stop();
+    jest.useRealTimers();
+  }
+});
+
+test('a burst during a retry still discovers publications outside the priority queue', async () => {
+  jest.useFakeTimers();
+  const t = setup();
+  const key = i => ({ ...t.key, trackId: String(i).padStart(3, '0') });
+  const rows = Array.from({ length: 51 }, (_, i) => key(i + 100));
+  t.listUnknown.mockImplementation(async (_, cursor, limit) =>
+    rows.filter(row => row.trackId > cursor).slice(0, limit));
+  t.refresh.mockRejectedValue(new Error('timeout'));
+  const stop = t.start();
+  try {
+    await jest.advanceTimersByTimeAsync(61_500);
+    const fresh = Array.from({ length: 52 }, (_, i) => key(i));
+    rows.unshift(...fresh);
+    for (const mediaKey of fresh) t.index({ type: 'published', session: t.session, mediaKey });
+    await jest.advanceTimersByTimeAsync(1_800_000);
+    const hits = t.refresh.mock.calls.map(call => call[1].trackId).sort();
+    expect(hits).toEqual(rows.flatMap(row => [row.trackId, row.trackId]));
+  } finally {
+    stop();
+    jest.useRealTimers();
+  }
+});
+
+test('a freed retry slot never gives an overflow track a third request', async () => {
+  jest.useFakeTimers();
+  const t = setup();
+  const size = 16_385;
+  const hits = new Uint8Array(size);
+  t.listUnknown.mockImplementation(async (_, cursor, limit) => {
+    const batch = [];
+    for (let i = cursor === '' ? 0 : Number(cursor) + 1; batch.length < limit && i < size; i++) {
+      if (i === 0 && hits[0] === 2) continue;
+      batch.push({ ...t.key, trackId: String(i) });
+    }
+    return batch;
+  });
+  t.refresh.mockImplementation(async (_, { trackId }) => {
+    hits[trackId]++;
+    if (trackId === '0' && hits[0] === 2) return { state: 'ready' };
+    return { state: 'unknown', retryLater: Number(trackId) % 2 === 0 };
+  });
+  const stop = t.start();
+  try {
+    await jest.advanceTimersByTimeAsync(4_000_000);
+    expect(hits.every(count => count === 2)).toBe(true);
+  } finally {
+    stop();
+    jest.useRealTimers();
+  }
+});
+
+test('reconnecting retries network failures immediately without repeating completed empty lookups', async () => {
+  jest.useFakeTimers();
+  const t = setup();
+  const other = { ...t.key, trackId: 'other' };
+  let recovered = false;
+  let saved = false;
+  t.listUnknown.mockImplementation(async () => saved ? [t.key] : [t.key, other]);
+  t.refresh.mockImplementation(async (_, key) => {
+    if (key === t.key) return { state: 'unknown', retryLater: true };
+    if (!recovered) throw new Error('timeout');
+    saved = true;
+    return { state: 'ready' };
+  });
+  const stop = t.start();
+  try {
+    await jest.advanceTimersByTimeAsync(2_000);
+    t.network(false);
+    recovered = true;
+    t.network(true);
+    await flush();
+    for (let i = 0; i < 5; i++) {
+      t.network(false);
+      t.network(true);
+      await flush();
+    }
+    await jest.advanceTimersByTimeAsync(597_999);
+    expect(t.refresh.mock.calls.map(call => call[1])).toEqual([t.key, other, other]);
+    await jest.advanceTimersByTimeAsync(1_800_000);
+    expect(t.refresh.mock.calls.map(call => call[1])).toEqual([t.key, other, other, t.key]);
+  } finally {
+    stop();
+    jest.useRealTimers();
+  }
+});

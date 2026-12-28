@@ -207,6 +207,35 @@ describe('FullPlayerModal - Native Pop-up button & swapped order', () => {
     }
   });
 
+  it('runs the exact progress clock only while the lyrics controls include a progress bar', async () => {
+    const fetch = jest.spyOn(api, 'authFetch').mockResolvedValue({
+      ok: true, json: async () => ({ lyrics: '[00:01.00]First line' }),
+    });
+    let renderer;
+    try {
+      await act(async () => {
+        renderer = TestRenderer.create(<FullPlayerModal isPlayerVisible currentTrack={mockTrack} />);
+      });
+      const clockVisible = () => renderer.root.findByType('PlaybackProgressClock').props.isPlayerVisible;
+      const compact = value => renderer.root.findByType('AppleLyricsView').props.onLyricsCompactChange(value);
+      await act(async () => renderer.root.findByType('PlayerControls').props.onToggleLyrics());
+      expect(clockVisible()).toBe(true);
+      const controls = () => renderer.root.findByType('PlayerControls').props;
+      const lyrics = () => renderer.root.findByType('AppleLyricsView').props;
+      act(() => controls().setIsSliding(true));
+      expect(lyrics().isControlsInteractionActive).toBe(true);
+      act(() => controls().setIsSliding(false));
+      expect(lyrics().isControlsInteractionActive).toBe(false);
+      act(() => compact(true));
+      expect(clockVisible()).toBe(false);
+      act(() => compact(false));
+      expect(clockVisible()).toBe(true);
+    } finally {
+      if (renderer) await act(async () => renderer.unmount());
+      fetch.mockRestore();
+    }
+  });
+
   it('starts the lyrics morph and rotation in the press handler, including when switching from queue', async () => {
     const { withTiming } = require('react-native-reanimated');
     const fetch = jest.spyOn(api, 'authFetch').mockResolvedValue({

@@ -19,6 +19,7 @@ import {
   StyleSheet,
   Platform,
   Alert,
+  useAnimatedValue,
 } from 'react-native';
 import { initialWindowMetrics } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
@@ -167,6 +168,7 @@ const FullPlayerModal = ({
 
   const [isLyricsCompact, setIsLyricsCompact] = useState(false);
   const [isSpeedControlOpen, setIsSpeedControlOpen] = useState(false);
+  const [isScrubbingLyrics, setIsScrubbingLyrics] = useState(false);
   const isEffectivelyCompact = isLyricsView && isLyricsCompact;
   const exitCompactModeRef = useRef(null);
   const handleExitCompactMode = useCallback((fn) => {
@@ -190,7 +192,7 @@ const FullPlayerModal = ({
   // === REANIMATED СОСТОЯНИЯ (работают в нативном потоке) ===
   const isSlidingShared = useSharedValue(false);
   const sliderWidthShared = useSharedValue(1);
-  const slideProgressShared = useSharedValue(0);
+  const playbackProgress = useAnimatedValue(0, { useNativeDriver: true });
   const durationShared = useSharedValue(0);
 
   useEffect(() => {
@@ -1150,8 +1152,8 @@ const FullPlayerModal = ({
       >
         <View style={styles.container} pointerEvents="auto">
           <PlaybackProgressClock player={progressPlayer} currentTime={currentTime}
-            duration={duration} isPlayerVisible={isPlayerVisible}
-            isSlidingShared={isSlidingShared} slideProgressShared={slideProgressShared} />
+            duration={duration} isPlayerVisible={isPlayerVisible && !isEffectivelyCompact}
+            isSlidingShared={isSlidingShared} playbackProgress={playbackProgress} />
           <AmbientBackground
             currentTrack={currentTrack}
             nextTrack={preparePanels ? effectiveNextTrack : null}
@@ -1195,7 +1197,7 @@ const FullPlayerModal = ({
             isEffectivelyCompact={isEffectivelyCompact}
             onLyricsCompactChange={setIsLyricsCompact}
             onRegisterResetTimer={handleRegisterResetTimer}
-            isControlsInteractionActive={isSpeedControlOpen}
+            isControlsInteractionActive={isSpeedControlOpen || isScrubbingLyrics}
           />
 
           <Animated.View
@@ -1427,9 +1429,10 @@ const FullPlayerModal = ({
                 isLyricsView={isLyricsView}
                 hasLyrics={hasLyrics || isLyricsView}
                 isQueueVisible={isQueueVisible}
+                setIsSliding={isLyricsView ? setIsScrubbingLyrics : undefined}
                 isSlidingShared={isSlidingShared}
                 sliderWidthShared={sliderWidthShared}
-                slideProgressShared={slideProgressShared}
+                playbackProgress={playbackProgress}
                 durationShared={durationShared}
                 bottomSwipeGesture={bottomSwipeGesture}
                 exitCompactMode={triggerExitCompactMode}

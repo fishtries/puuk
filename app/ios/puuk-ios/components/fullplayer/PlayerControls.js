@@ -51,7 +51,7 @@ const PlayerControls = ({
   setSlideValue,
   isSlidingShared,
   sliderWidthShared,
-  slideProgressShared,
+  playbackProgress,
   durationShared,
   slideValue,
   bottomSwipeGesture,
@@ -369,7 +369,7 @@ const PlayerControls = ({
                   duration={duration}
                   isSlidingShared={isSlidingShared}
                   sliderWidthShared={sliderWidthShared}
-                  slideProgressShared={slideProgressShared}
+                  playbackProgress={playbackProgress}
                   durationShared={durationShared}
                   slideValue={slideValue}
                   isEffectivelyCompact={isEffectivelyCompact}
