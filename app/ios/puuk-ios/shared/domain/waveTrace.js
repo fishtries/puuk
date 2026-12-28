@@ -2,6 +2,7 @@ import { translateMessage } from '../localization/translations';
 
 const actions = {
   start: 'waveActionStart',
+  vibe_start: 'waveActionVibeStart',
   append: 'waveActionAppend',
   sync: 'waveActionSync',
   resume: 'waveActionResume',
@@ -11,6 +12,13 @@ const actions = {
 };
 
 const sources = {
+  wave: 'waveSourceWave',
+  favorites: 'waveSourceFavorites',
+  discoveries: 'waveSourceDiscoveries',
+  artist: 'waveSourceArtist',
+  other: 'waveSourceOther',
+  vault: 'waveSourceVault',
+  recent: 'waveSourceRecent',
   current: 'waveSourceCurrent',
   taste: 'waveSourceTaste',
   group: 'waveSourceGroup',

@@ -8,9 +8,9 @@ import { getSettings, updateSetting } from '../../shared/storage/settings';
 import {
   enforceStorageBudget, readStorageBudget, setBudgetCache, updateNativeTransferProgress,
 } from '../budget';
-import { readOfflineWaveStatus, readWaveQueue, saveWaveQueue, selectLocalWaveTracks, startOfflineWave, WAVE_REASON } from '../wave';
+import { readOfflineWaveStatus, readVibeExclusions, readWaveQueue, saveWaveQueue, selectLocalWaveTracks, startOfflineWave, WAVE_REASON } from '../wave';
 import { listRetentionReasons, reconcileRetention, refreshSavedCollection, saveOfflineCollection, setRetentionReason } from '../collections';
-import { setLocalRating } from '../outbox/runtime';
+import { recordStarted, setLocalRating } from '../outbox/runtime';
 import { offlineDatabase, offlineFile } from '../storage';
 import { startOfflineArtwork, getOfflineCoverUri } from '../artwork';
 import { startLyricsSync, readSelectedLyrics } from '../lyrics';
@@ -1389,6 +1389,55 @@ test('reconnect repairs previously published Wave audio, then a cold offline sta
     artwork(); lyrics();
     fetch.mockRestore(); get.mockRestore(); subscribe.mockRestore();
   }
+});
+
+test('v2 restores a pending page and manual copies in one owner-scoped snapshot, then clears it on legacy start', async () => {
+  const user = { ...owner, userId: 'vibe-queue' };
+  const session = await login('v2', user);
+  const current = { id: 'A', vibeSessionId: 'flow', stream_url: 'secret' };
+  const manual = { id: 'M', queueOrigin: 'manual' };
+  const automatic = { id: 'B', vibeSessionId: 'flow', wave_trace: { source: 'other', anchor_id: 'seed' } };
+  const vibe = {
+    session_id: 'flow', vibe: 'other', cursor: 'cursor-1',
+    pending: { request_id: 'request', cursor: 'cursor-1', events: [{ event_id: 'old' }] },
+    events: [{ event_id: 'later' }], removedIds: ['removed'],
+  };
+  await saveWaveQueue(session, { current, future: [manual, manual, automatic], history: [], vibe });
+  closeOfflineSession();
+  mockReopenDatabase();
+  const restored = await login('v2', user, 2);
+  const saved = await readWaveQueue(restored);
+  expect(saved.vibe).toEqual(vibe);
+  expect(saved.current).toEqual({ id: 'A', vibeSessionId: 'flow' });
+  expect(saved.future).toEqual([manual, manual, automatic]);
+  expect(saved.reserve).toEqual(saved.future);
+  const db = await offlineDatabase();
+  db.execSync("CREATE TEMP TRIGGER fail_reserve BEFORE INSERT ON wave_reserve BEGIN SELECT RAISE(ABORT, 'full'); END;");
+  try {
+    await expect(saveWaveQueue(restored, {
+      current: automatic, history: [current], future: [], vibe: { ...vibe, cursor: 'cursor-2', pending: null },
+    })).rejects.toThrow('full');
+    expect(await readWaveQueue(restored)).toEqual(saved);
+  } finally {
+    db.execSync('DROP TRIGGER fail_reserve');
+  }
+  await saveWaveQueue(restored, { current, future: saved.future, history: [] });
+  expect((await readWaveQueue(restored)).vibe).toBeUndefined();
+  const other = await login('v2-other', { ...user, userId: 'other-vibe' }, 3);
+  expect(await readWaveQueue(other)).toBeNull();
+});
+
+test('v2 discovery exclusions include unsynced plays, likes and saved music, but never unheard Wave downloads', async () => {
+  const session = await login('discovery', { ...owner, userId: 'vibe-exclusions' });
+  await setLocalRating(session, { id: 'liked' }, 'like');
+  await setLocalRating(session, { id: 'disliked' }, 'dislike');
+  await recordStarted(session, {
+    trackId: 'heard', playbackId: 'play', context: 'manual', occurredAt: '2026-12-27T16:10:00Z',
+  });
+  await setRetentionReason(session, { id: 'unheard' }, WAVE_REASON, true);
+  await setRetentionReason(session, { id: 'saved' }, { kind: 'playlist', collectionId: 'mine' }, true);
+  expect(await readVibeExclusions(session, true)).toEqual(new Set(['liked', 'disliked', 'heard', 'saved']));
+  expect(await readVibeExclusions(session, false)).toEqual(new Set(['disliked']));
 });
 
 test('the last synced recommendations lead the offline queue before the neighbour plan arrives', async () => {

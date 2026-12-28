@@ -20,6 +20,7 @@ import {
 } from './downloads/runtime';
 import { getLocalDislikeIds, getLocalRatingIds } from './outbox/runtime';
 import { offlineDatabase } from './storage';
+import { retainedCollections } from './schema';
 import { offlineCoverFile } from './artworkFiles';
 import {
   getOfflineSession,
@@ -50,14 +51,17 @@ const recentLimit = 50;
 const queueLimit = 400;
 let activeMode;
 let suppressed = new Set();
+const initialized = new WeakSet();
 
 async function database(session) {
   if (!isOfflineSessionCurrent(session)) return null;
   const db = await offlineDatabase();
   if (!isOfflineSessionCurrent(session)) return null;
+  if (initialized.has(db)) return db;
   db.execSync(`
     CREATE TABLE IF NOT EXISTS wave_state (
-      owner TEXT PRIMARY KEY, current_track TEXT, future TEXT NOT NULL, history TEXT NOT NULL
+      owner TEXT PRIMARY KEY, current_track TEXT, future TEXT NOT NULL, history TEXT NOT NULL,
+      vibe_session TEXT
     );
     CREATE TABLE IF NOT EXISTS wave_openings (
       owner TEXT PRIMARY KEY, track_ids TEXT NOT NULL
@@ -66,6 +70,9 @@ async function database(session) {
       owner TEXT PRIMARY KEY, future TEXT NOT NULL
     );
   `);
+  if (!db.getFirstSync("SELECT 1 FROM pragma_table_info('wave_state') WHERE name='vibe_session'"))
+    db.execSync('ALTER TABLE wave_state ADD COLUMN vibe_session TEXT');
+  initialized.add(db);
   return db;
 }
 
@@ -83,10 +90,29 @@ export async function readWaveQueue(session = getOfflineSession()) {
         openingIds: JSON.parse(row.opening_ids ?? '[]'),
         future: JSON.parse(row.future),
         history: JSON.parse(row.history),
+        ...(row.vibe_session && { vibe: JSON.parse(row.vibe_session) }),
         reserve: JSON.parse(row.reserve_future ?? row.future),
         localFuture: row.reserve_future != null && row.reserve_future !== row.future,
       }
     : null;
+}
+
+// Server history cannot see plays still in the outbox. Only user collections
+// count as library items here, since the Wave also downloads unheard audio.
+export async function readVibeExclusions(session, discoveries) {
+  if (!session) return new Set();
+  if (!discoveries) return getLocalDislikeIds(session);
+  const { favorites, dislikes } = await getLocalRatingIds(session);
+  const db = await database(session);
+  if (!db) return new Set();
+  retainedCollections.ensure(db);
+  const owner = ownerKey(session.owner);
+  const rows = await db.getAllAsync(
+    `SELECT DISTINCT track_id FROM outbox_entry WHERE owner=? AND kind IN ('history','feedback')
+     UNION ALL SELECT DISTINCT track_id FROM retention_reason WHERE owner=? AND kind<>'wave'`,
+    owner, owner,
+  );
+  return new Set([...dislikes, ...rows.map(row => row.track_id), ...favorites]);
 }
 
 // Every completed download can trigger priority selection. Only planning
@@ -120,6 +146,7 @@ async function readWaveReserve(session) {
 function waveSnapshotTrack(track) {
   const dto = displayTrack(track);
   if (dto && track.queueOrigin === 'manual') dto.queueOrigin = 'manual';
+  if (dto && track.vibeSessionId) dto.vibeSessionId = track.vibeSessionId;
   if (dto && track.wave_trace) {
     const { action, source, anchor_id, anchor_title, mix_position, server_position, start_position } = track.wave_trace;
     dto.wave_trace = { action, source, anchor_id, anchor_title, mix_position, server_position, start_position };
@@ -129,10 +156,12 @@ function waveSnapshotTrack(track) {
 
 export async function saveWaveQueue(
   session,
-  { current, future, history },
+  { current, future, history, vibe },
   { updateReserve = true, opening = false } = {},
 ) {
   if (!current) return false;
+  // Capture the pending request together with this queue, before any await.
+  const context = vibe ? JSON.stringify(vibe) : null;
   const db = await database(session);
   if (!db) return false;
   const owner = ownerKey(session.owner);
@@ -153,14 +182,17 @@ export async function saveWaveQueue(
   const reserve = updateReserve ? saved[1] : oldReserve ?? '[]';
   if (
     !opening && previous &&
-    oldReserve === reserve &&
+    oldReserve === reserve && previous.vibe_session === context &&
     [previous.current_track, previous.future, previous.history].every(
       (entry, i) => entry === saved[i],
     )
   )
     return true;
   db.withTransactionSync(() => {
-    db.runSync('INSERT OR REPLACE INTO wave_state VALUES (?,?,?,?)', owner, ...saved);
+    db.runSync(
+      'INSERT OR REPLACE INTO wave_state (owner,current_track,future,history,vibe_session) VALUES (?,?,?,?,?)',
+      owner, ...saved, context,
+    );
     if (opening) {
       const ids = JSON.parse(previous?.opening_ids ?? '[]').filter(key => key !== id(current));
       db.runSync('INSERT OR REPLACE INTO wave_openings VALUES (?,?)', owner, JSON.stringify([...ids, id(current)].slice(-24)));

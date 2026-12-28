@@ -15,7 +15,8 @@ import { resolveLockScreenCover } from '../../shared/media/CoverImage';
 import { createOfflineOutbox } from '../../offline/outbox';
 import { recordOutcome, recordStarted } from '../../offline/outbox/runtime';
 import { createOfflineId } from '../../offline/session';
-import { selectLocalWaveTracks } from '../../offline/wave';
+import { readVibeExclusions, readWaveQueue, saveWaveQueue, selectLocalWaveTracks } from '../../offline/wave';
+import { queueKey } from '../../utils/queueIdentity';
 import { updateSetting } from '../../shared/storage/settings';
 
 const mockSession = { owner: { userId: 1, origin: 'https://puuk.app' }, activationId: 'a', generation: 1 };
@@ -39,15 +40,18 @@ jest.mock('../../offline/session', () => ({
 jest.mock('../../offline/outbox/runtime', () => ({
   startOutboxSync: () => () => {},
   getLocalDislikeIds: async () => new Set(),
+  getRatingOverlay: async () => [],
+  setLocalRating: async (_, track, rating) => ({ trackId: track.id, rating }),
   recordStarted: jest.fn().mockResolvedValue(),
   recordOutcome: jest.fn().mockResolvedValue(),
 }));
 jest.mock('../../offline/wave', () => ({
   LOCAL_WAVE_BATCH_SIZE: 12,
+  readVibeExclusions: jest.fn(async () => new Set()),
   readWaveQueue: jest.fn(),
   selectLocalWaveTracks: jest.fn(),
   waveTrackDuration: (track) => track.duration || 0,
-  saveWaveQueue: async () => true,
+  saveWaveQueue: jest.fn(async () => true),
   setWavePlaybackMode: () => {},
 }));
 
@@ -284,6 +288,9 @@ describe('usePlayerController with accepted real coordinator', () => {
     mockAuthListeners.clear();
     mockActiveSession = mockSession;
     mockAcquirePlayable.mockResolvedValue(null);
+    readWaveQueue.mockReset().mockResolvedValue(null);
+    readVibeExclusions.mockReset().mockResolvedValue(new Set());
+    saveWaveQueue.mockReset().mockResolvedValue(true);
     selectLocalWaveTracks.mockReset().mockResolvedValue({ tracks: [], reserveIds: new Set() });
     let playId = 0;
     createOfflineId.mockImplementation(() => `play-${++playId}`);
@@ -1989,5 +1996,415 @@ describe('usePlayerController with accepted real coordinator', () => {
     await act(async () => { await controller.startGenreMix({ kind: 'family', id: 'empty' }); await flush(); });
     expect(controller.genreError).toEqual({ code: 'empty', retryable: false });
     expect(controller.upNextQueue.map(item => item.id)).toEqual(['D']);
+  });
+
+  describe('v2 Wave sessions', () => {
+    const page = (body, ids, cursor = 'page-1') => ({
+      ok: true,
+      json: async () => ({
+        ...body,
+        next_cursor: ids.length ? cursor : null,
+        status: ids.length ? 'ready' : 'exhausted',
+        tracks: ids.map(id => ({
+          ...track(id),
+          wave_trace: { source: body.vibe, anchor_id: 'seed' },
+        })),
+      }),
+    });
+    const respond = (ids, cursor) => authFetch.mockImplementationOnce(async (_, { body }) => page(body, ids, cursor));
+    const start = async (vibe, artistId) => {
+      let result;
+      await act(async () => { result = await controller.startWave({ vibe, artistId }); await flush(); });
+      return result;
+    };
+    const next = async () => {
+      await act(async () => { await controller.fetchNextTrack(); await flush(); });
+    };
+    const bodies = () => authFetch.mock.calls.map(([, options]) => options.body);
+    const queue = () => controller.upNextQueue.map(t => t.id);
+    const finish = async () => {
+      await act(async () => {
+        mockPlayer.emit({ nativeEvent: 'finish', playing: false, didJustFinish: true, currentTime: 100 });
+        await flush();
+      });
+    };
+
+    test.each(['wave', 'favorites', 'artist', 'other', 'discoveries', 'vault', 'recent'])(
+      '%s keeps the same cursor chain and feedback across thirty songs',
+      async vibe => {
+        await select('Days');
+        const artist = vibe === 'artist' ? 'vacations-id' : null;
+        for (let p = 0; p < 5; p++) {
+          respond(Array.from({ length: 8 }, (_, i) => String(8 * p + i)), 'page-' + (p + 1));
+        }
+        expect(await start(vibe, artist)).toBe(true);
+        expect(queue()).toHaveLength(7);
+        await progress(0.1);
+        await act(async () => { await controller.handleToggleLike(controller.currentTrack, false); });
+        await finish();
+        await next();
+        for (let i = 2; i < 30; i++) {
+          expect(controller.currentTrack.id).toBe(String(i));
+          if (i < 29) await finish();
+        }
+        const requests = bodies();
+        expect(requests).toHaveLength(5);
+        expect(new Set(requests.map(b => b.request_id)).size).toBe(5);
+        requests.forEach((body, i) => {
+          expect(body).toMatchObject({
+            session_id: requests[0].session_id, vibe, artist_id: artist,
+            cursor: i ? 'page-' + i : null, limit: 8,
+          });
+        });
+        expect(requests[0].current_id).toBe('Days');
+        expect(requests[1].queued_ids).toEqual(['6', '7']);
+        expect(requests[1].events.slice(0, 3).map(e => [e.track_id, e.kind])).toEqual([
+          ['0', 'like'], ['0', 'finish'], ['1', 'skip'],
+        ]);
+        expect(authFetch.mock.calls.every(([url]) => url === '/api/wave/v2/page')).toBe(true);
+        expect(selectLocalWaveTracks).not.toHaveBeenCalled();
+      },
+    );
+
+    test.each(['page', 'ticket'])('manual copies survive a v2 opening during the %s', async phase => {
+      await select('previous');
+      let pending, release;
+      if (phase === 'page') {
+        authFetch.mockImplementationOnce((_, { body }) => new Promise(resolve => {
+          release = () => resolve(page(body, ['A', 'B', 'C', 'copy']));
+        }));
+      } else {
+        respond(['A', 'B', 'C', 'copy']);
+        const ticket = holdNextTicket();
+        release = () => ticket.release();
+      }
+      await act(async () => { pending = controller.startWave({ vibe: 'favorites' }); await flush(); });
+      let keys;
+      await act(async () => {
+        keys = [controller.queueControls.enqueue(track('copy')), controller.queueControls.enqueue(track('copy'))];
+        await flush();
+      });
+      await advance(1000);
+      expect(selectLocalWaveTracks).not.toHaveBeenCalled();
+      if (phase === 'ticket') await act(async () => { nativeCommand('pause'); });
+      await act(async () => { release(); expect(await pending).toBe(true); await flush(); });
+      expect(controller.currentTrack.id).toBe('A');
+      expect(queue()).toEqual(['copy', 'copy', 'B', 'C']);
+      expect(controller.upNextQueue.slice(0, 2).map(queueKey)).toEqual(keys);
+      expect(controller.currentPlayback.intent).toBe(phase === 'ticket' ? 'pause' : 'play');
+      expect(saveWaveQueue.mock.lastCall[1].vibe.events).toEqual([]);
+      expect(authFetch).toHaveBeenCalledTimes(1);
+    });
+
+    test('a v2 opening is attributed to Wave and paused or repeated playback never fabricates skip', async () => {
+      respond(['A', 'B', 'C', 'D']);
+      respond([], null);
+      await start('recent');
+      await progress(0.1);
+      await act(async () => { controller.togglePlayPause(); await flush(); });
+      expect(controller.currentPlayback.intent).toBe('pause');
+      await act(async () => {
+        await controller.togglePlayPause();
+        controller.queueControls.cycleRepeatMode();
+        controller.queueControls.cycleRepeatMode();
+      });
+      await finish();
+      expect(controller.currentTrack.id).toBe('A');
+      expect(recordOutcome).toHaveBeenCalledWith(mockSession, expect.objectContaining({
+        context: 'wave', waveSearchId: expect.any(String), waveOpening: true, outcome: 'finish',
+      }));
+      expect(authFetch).toHaveBeenCalledTimes(1);
+      await act(async () => { controller.queueControls.cycleRepeatMode(); });
+      await progress(0.1);
+      await finish();
+      expect(controller.currentTrack.id).toBe('B');
+      expect(bodies()[1].events.map(e => e.kind)).toEqual(['finish', 'finish']);
+      expect(selectLocalWaveTracks).not.toHaveBeenCalled();
+    });
+
+    test('terminal playback errors select only local session audio without reporting skips', async () => {
+      respond(['A', 'B', 'C', 'D']);
+      await start('vault');
+      await progress(0.1);
+      mockReadPlayableIds.mockResolvedValue(new Set(['B']));
+      mockAcquirePlayable.mockImplementation(async (_, id) => id === 'B' ? { uri: 'file:///B', release() {} } : null);
+      await act(async () => {
+        mockCoordinator._terminateWithError(new PlaybackError('fixture', { type: 'play_error' }));
+        await flush();
+      });
+      expect(controller.currentTrack.id).toBe('B');
+      expect(recordOutcome).not.toHaveBeenCalled();
+      expect(saveWaveQueue.mock.lastCall[1].vibe.events).toEqual([]);
+      expect(selectLocalWaveTracks).not.toHaveBeenCalled();
+    });
+
+    test('a failed opening ticket uses a verified song from that page, without a legacy Wave timer', async () => {
+      respond(['A', 'B', 'C', 'D', 'E']);
+      mockReadPlayableIds.mockResolvedValue(new Set(['C']));
+      mockAcquirePlayable.mockImplementation(async (_, id) => id === 'C' ? { uri: 'file:///C', release() {} } : null);
+      const ticket = holdNextTicket();
+      let pending;
+      await act(async () => { pending = controller.startWave({ vibe: 'discoveries' }); await flush(); });
+      await advance(1000);
+      expect(authFetch).toHaveBeenCalledTimes(1);
+      expect(controller.currentTrack.id).toBe('A');
+      await act(async () => { ticket.fail(); expect(await pending).toBe(true); await flush(); });
+      expect(controller.currentPlayback).toMatchObject({ trackId: 'C', source: 'local', error: null });
+      expect(queue()).toEqual(['B', 'D', 'E']);
+      expect(saveWaveQueue.mock.lastCall[1].vibe.events).toEqual([]);
+      expect(selectLocalWaveTracks).not.toHaveBeenCalled();
+      expect(authFetch).toHaveBeenCalledTimes(1);
+    });
+
+    test('a failed v2 switch leaves the previous queue resumable without playing the failed ticket', async () => {
+      respond(['A', 'B', 'C', 'D']);
+      await start('recent');
+      const before = saveWaveQueue.mock.lastCall[1].vibe.session_id;
+      const ticket = holdNextTicket();
+      mockReadPlayableIds.mockResolvedValue(new Set());
+      respond(['other', 'other-2']);
+      let pending;
+      await act(async () => { pending = controller.startWave({ vibe: 'other' }); await flush(); });
+      await act(async () => { ticket.fail(); expect(await pending).toEqual({ error: 'unavailable' }); await flush(); });
+      expect(controller.currentTrack.id).toBe('A');
+      expect(queue()).toEqual(['B', 'C', 'D']);
+      expect(saveWaveQueue.mock.lastCall[1].vibe.session_id).toBe(before);
+      await act(async () => { await controller.togglePlayPause(); await flush(); });
+      expect(controller.currentPlayback).toMatchObject({ trackId: 'A', intent: 'play' });
+      expect(authFetch).toHaveBeenCalledTimes(2);
+      expect(selectLocalWaveTracks).not.toHaveBeenCalled();
+    });
+
+    test('a page survives manual edits, skip and pause, without attributing inserted copies', async () => {
+      respond(['A', 'B', 'C', 'D']);
+      let release;
+      authFetch.mockImplementationOnce((_, { body }) => new Promise(resolve => {
+        release = () => resolve(page(body, ['manual', 'E', 'F', 'G'], 'page-2'));
+      }));
+      respond([], null);
+      expect(await start('other')).toBe(true);
+      await next();
+      expect(bodies()).toHaveLength(2);
+      await act(async () => {
+        controller.queueControls.enqueue(track('manual'), 'next');
+        controller.queueControls.enqueue(track('manual'), 'next');
+      });
+      await next();
+      await act(async () => { await controller.handleToggleLike(controller.currentTrack, false); });
+      await act(async () => { controller.togglePlayPause(); release(); await flush(); });
+      expect(controller.currentPlayback.intent).toBe('pause');
+      expect(controller.currentTrack.id).toBe('manual');
+      expect(queue()).toEqual(['manual', 'C', 'D', 'E', 'F', 'G']);
+      await next();
+      await next();
+      await next();
+      await next();
+      expect(bodies()[2].events.map(e => e.track_id)).toEqual(['B', 'C', 'D']);
+      expect(selectLocalWaveTracks).not.toHaveBeenCalled();
+    });
+
+    test('a late append respects manual moves and removals while the next ticket is installing', async () => {
+      respond(['A', 'B', 'C', 'D']);
+      let deliver;
+      authFetch.mockImplementationOnce((_, { body }) => new Promise(resolve => {
+        deliver = () => resolve(page(body, ['E', 'F', 'G'], 'page-2'));
+      }));
+      expect(await start('recent')).toBe(true);
+      const ticket = holdNextTicket();
+      let advancing;
+      await act(async () => { advancing = controller.fetchNextTrack(); await flush(); });
+      expect(controller.currentTrack.id).toBe('B');
+      const [c, d] = controller.upNextQueue.map(queueKey);
+      await act(async () => {
+        controller.queueControls.move(d, c);
+        controller.queueControls.enqueue(track('manual'), 'last');
+        controller.queueControls.remove(c);
+        deliver();
+        await flush();
+      });
+      expect(queue()).toEqual(['D', 'manual', 'E', 'F', 'G']);
+      expect(queueKey(controller.upNextQueue[0])).toBe(d);
+      await act(async () => { ticket.release(); await advancing; await flush(); });
+      expect(controller.currentTrack.id).toBe('B');
+      expect(queue()).toEqual(['D', 'manual', 'E', 'F', 'G']);
+      expect(saveWaveQueue.mock.lastCall[1].vibe.removedIds).toContain('C');
+      expect(authFetch).toHaveBeenCalledTimes(2);
+    });
+
+    test('a stale reply cannot move another vibe or drop duplicate manual additions', async () => {
+      respond(['A', 'B', 'C', 'D']);
+      let release;
+      authFetch.mockImplementationOnce((_, { body }) => new Promise(resolve => {
+        release = () => resolve(page(body, ['old'], 'old-cursor'));
+      }));
+      respond(['X', 'Y', 'Z', 'W'], 'new-cursor');
+      await start('discoveries');
+      await next();
+      let keys;
+      await act(async () => {
+        keys = [controller.queueControls.enqueue(track('manual')), controller.queueControls.enqueue(track('manual'))];
+      });
+      expect(await start('other')).toBe(true);
+      await act(async () => { release(); await flush(); });
+      expect(controller.currentTrack.id).toBe('X');
+      expect(queue()).toEqual(['manual', 'manual', 'Y', 'Z', 'W']);
+      expect(controller.upNextQueue.slice(0, 2).map(queueKey)).toEqual(keys);
+      expect(saveWaveQueue.mock.lastCall[1].vibe).toMatchObject({ cursor: 'new-cursor', vibe: 'other' });
+      expect(bodies()[2].queued_ids).toEqual(['manual']);
+    });
+
+    test('discovery exclusions are capped on the wire and rechecked in full after edits', async () => {
+      await select('history');
+      await select('now');
+      const known = new Set(Array.from({ length: 550 }, (_, i) => 'known-' + i));
+      readVibeExclusions.mockResolvedValue(known);
+      respond(['known-549', 'A', 'B', 'C', 'D', 'E']);
+      respond(['F', 'G', 'H'], 'page-2');
+      expect(await start('discoveries')).toBe(true);
+      expect(controller.currentTrack.id).toBe('A');
+      expect(bodies()[0].exclude_ids).toHaveLength(512);
+      expect(bodies()[0].exclude_ids).toContain('history');
+      expect(bodies()[0].current_id).toBe('now');
+      await act(async () => { controller.queueControls.remove(queueKey(controller.upNextQueue[1])); });
+      await next();
+      expect(bodies()[1].exclude_ids).toContain('C');
+      expect(queue()).toEqual(['D', 'E', 'F', 'G', 'H']);
+      expect(readVibeExclusions).toHaveBeenCalledTimes(2);
+      expect(readVibeExclusions).toHaveBeenLastCalledWith(mockSession, true);
+    });
+
+    test.each([409, 410])('a terminal %s keeps the buffer and stops refills', async status => {
+      const warning = jest.spyOn(console, 'warn').mockImplementation(() => {});
+      try {
+        respond(['A', 'B', 'C', 'D']);
+        authFetch.mockResolvedValueOnce({ ok: false, status });
+        await start('vault');
+        await next();
+        expect(queue()).toEqual(['C', 'D']);
+        await finish();
+        await finish();
+        await finish();
+        await advance(60000);
+        expect(controller.currentPlayback.intent).toBe('pause');
+        expect(authFetch).toHaveBeenCalledTimes(2);
+        expect(selectLocalWaveTracks).not.toHaveBeenCalled();
+      } finally {
+        warning.mockRestore();
+      }
+    });
+
+    test('a pending legacy opening timer cannot steal playback while v2 is starting', async () => {
+      authFetch.mockResolvedValueOnce({ ok: true, json: async () => [track('legacy')] });
+      await act(async () => { await controller.startWave(); await flush(); });
+      const before = selectLocalWaveTracks.mock.calls.length;
+      let pending, release;
+      authFetch.mockImplementationOnce((_, { body }) => new Promise(resolve => {
+        release = () => resolve(page(body, ['A', 'B', 'C', 'D']));
+      }));
+      await act(async () => { pending = controller.startWave({ vibe: 'recent' }); await flush(); });
+      await advance(1000);
+      expect(selectLocalWaveTracks).toHaveBeenCalledTimes(before);
+      expect(controller.currentTrack.id).toBe('legacy');
+      await act(async () => { release(); expect(await pending).toBe(true); await flush(); });
+      expect(controller.currentTrack.id).toBe('A');
+      expect(queue()).toEqual(['B', 'C', 'D']);
+    });
+
+    test('retry after a lost reply replays the original body, keeping later events for the following page', async () => {
+      const warning = jest.spyOn(console, 'warn').mockImplementation(() => {});
+      try {
+        respond(['A', 'B', 'C', 'D']);
+        authFetch.mockResolvedValueOnce({ ok: false, status: 503 });
+        respond(['E', 'F', 'G'], 'page-2');
+        respond([], null);
+        await start('vault');
+        await next();
+        const lost = JSON.parse(JSON.stringify(bodies()[1]));
+        expect(saveWaveQueue.mock.lastCall[1].vibe.pending).toEqual(lost);
+        await next();
+        await advance(30000);
+        expect(bodies()[2]).toEqual(lost);
+        await next();
+        await next();
+        expect(bodies()[3].cursor).toBe('page-2');
+        expect(bodies()[3].events.map(e => e.track_id)).toEqual(['B', 'C', 'D']);
+        await next();
+        await next();
+        await finish();
+        expect(controller.currentPlayback.intent).toBe('pause');
+        expect(authFetch).toHaveBeenCalledTimes(4);
+        expect(selectLocalWaveTracks).not.toHaveBeenCalled();
+      } finally {
+        warning.mockRestore();
+      }
+    });
+
+    test('restoring a paused Wave waits for Play and resends a persisted request with the same id', async () => {
+      respond(['A', 'B', 'C', 'D']);
+      authFetch.mockImplementationOnce(() => new Promise(() => {}));
+      await start('favorites');
+      await next();
+      const saved = JSON.parse(JSON.stringify(saveWaveQueue.mock.lastCall[1]));
+      expect(saved.vibe.pending).toEqual(bodies()[1]);
+      await act(async () => { renderer.unmount(); await flush(); });
+      readWaveQueue.mockResolvedValueOnce(saved);
+      respond(['E', 'F', 'G'], 'page-2');
+      await act(async () => { renderer = TestRenderer.create(<Harness />); await flush(); });
+      await act(async () => { expect(await controller.restoreSavedWave(mockSession, saved.current)).toBe(true); });
+      expect(controller.currentTrack.id).toBe('B');
+      expect(queue()).toEqual(['C', 'D']);
+      expect(authFetch).toHaveBeenCalledTimes(2);
+      await act(async () => { await controller.togglePlayPause(); await flush(); });
+      expect(bodies()[2]).toEqual(bodies()[1]);
+      expect(queue()).toEqual(['C', 'D', 'E', 'F', 'G']);
+      expect(saveWaveQueue.mock.lastCall[1].vibe.pending).toBeNull();
+    });
+
+    test('offline uses only a playable occurrence from the active queue, keeping unplayable manual copies', async () => {
+      respond(['A', 'B', 'C', 'D']);
+      await start('recent');
+      await act(async () => { controller.queueControls.enqueue(track('manual'), 'next'); });
+      mockCurrentNetworkPolicy = { isConnected: false };
+      mockReadPlayableIds.mockResolvedValue(new Set(['C']));
+      mockAcquirePlayable.mockImplementation(async (_, id) => id === 'C' ? { uri: 'file:///C', release() {} } : null);
+      await next();
+      expect(controller.currentTrack.id).toBe('C');
+      expect(queue()).toEqual(['manual', 'B', 'D']);
+      await next();
+      expect(controller.currentPlayback.intent).toBe('pause');
+      expect(selectLocalWaveTracks).not.toHaveBeenCalled();
+      expect(authFetch).toHaveBeenCalledTimes(1);
+      expect(await start('vault')).toEqual({ error: 'offline' });
+      expect(queue()).toEqual(['manual', 'B', 'D']);
+    });
+
+    test('a failed or superseded explicit start never launches a different source', async () => {
+      await select('old');
+      authFetch.mockResolvedValueOnce({ ok: false, status: 404 });
+      expect(await start('artist', 'artist-id')).toEqual({ error: 'unsupported' });
+      respond([]);
+      expect(await start('favorites')).toEqual({ error: 'exhausted' });
+      expect(controller.currentTrack.id).toBe('old');
+      expect(selectLocalWaveTracks).not.toHaveBeenCalled();
+      let release, pending;
+      authFetch.mockImplementationOnce(() => new Promise(resolve => {
+        release = () => resolve({ ok: false, status: 405 });
+      }));
+      await act(async () => { pending = controller.startWave({ vibe: 'wave' }); await flush(); });
+      respond(['X', 'Y', 'Z', 'W']);
+      expect(await start('other')).toBe(true);
+      await act(async () => { release(); expect(await pending).toBe(false); await flush(); });
+      expect(controller.currentTrack.id).toBe('X');
+      expect(selectLocalWaveTracks).not.toHaveBeenCalled();
+      expect(authFetch).toHaveBeenCalledTimes(4);
+    });
+
+    test('the plain Wave alone falls back on older servers', async () => {
+      authFetch.mockResolvedValueOnce({ ok: false, status: 405 });
+      authFetch.mockResolvedValueOnce({ ok: true, json: async () => [track('legacy')] });
+      expect(await start('wave')).toBe(true);
+      expect(controller.currentTrack.id).toBe('legacy');
+      expect(authFetch.mock.calls[1][0]).toContain('/api/wave/queue?');
+    });
   });
 });
