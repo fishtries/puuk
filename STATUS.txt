@@ -1,0 +1,8 @@
+STATUS=SUCCESS
+IPA_SIZE=90M
+SHA256=2ad71883831bc57972d31a19b63a055387ac0bf6caced7f08a31de4af36d8a34  Puuk-unsigned.ipa
+JOB_STATUS=success
+RUN_ID=52410694407
+RUN_NUMBER=143
+COMMIT=cacac581fcc43928bb1bb19d4475f06cda77e98c
+LOGS=https://github.com/fishtries/puuk/actions/runs/52410694407
